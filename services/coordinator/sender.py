@@ -10,10 +10,13 @@
 """
 
 import json
+import logging
 import os
 import shlex
 import subprocess
 from typing import Protocol, runtime_checkable
+
+logger = logging.getLogger("coordinator")
 
 DEFAULT_SEND_CMD = "botmux send --chat-id {chat_id} {text}"
 DEFAULT_REPLY_CMD = "botmux send --into {root} {text}"
@@ -22,8 +25,19 @@ DEFAULT_SEED_SEND_CMD = (
     "--msg-type text --text {text} --as bot"
 )
 DEFAULT_REACTION_CMD = (
-    "lark-cli im reactions create --message-id {msg_id} "
+    "lark-cli --profile sa-router im reactions create --message-id {msg_id} "
     "--data {reaction_body} --as bot"
+)
+DEFAULT_PROBE_CHAT_CMD = (
+    "lark-cli --profile sa-router im +chat-messages-list --chat-id {chat_id} "
+    "--order desc --page-size 20 --no-reactions --as bot"
+)
+DEFAULT_PROBE_MSG_CMD = (
+    "lark-cli --profile sa-router im +messages-get --message-id {message_id} --as bot"
+)
+DEFAULT_PROBE_THREAD_CMD = (
+    "lark-cli --profile sa-router im +threads-messages-list --thread {thread_id} "
+    "--order desc --page-size 20 --no-reactions --as bot"
 )
 
 _TIMEOUT_SECONDS = 30
@@ -203,3 +217,105 @@ class LarkCliSender:
                 argv, 0, f"无法从输出提取 message_id: {stdout[:200]}"
             )
         return msg_id
+
+
+def _extract_msg_text(raw: dict) -> str:
+    content = raw.get("content")
+    if isinstance(content, dict):
+        return str(content.get("text") or "")
+    if isinstance(content, str):
+        try:
+            decoded = json.loads(content)
+            if isinstance(decoded, dict) and "text" in decoded:
+                return str(decoded.get("text") or "")
+        except ValueError:
+            pass
+        return content
+    return ""
+
+
+class LarkCliMsgProbe:
+    """通用外发对账探针:支持 dispatch / top_level / relay / decision / notify。"""
+
+    def _run_json(self, env_key: str, default: str, **kw) -> dict | None:
+        template = os.environ.get(env_key, default)
+        argv = [a for a in shlex.split(template.format(**kw)) if a]
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("probe 子进程失败: %s", e)
+            return None
+        if proc.returncode != 0:
+            logger.warning("probe rc=%s stderr=%s", proc.returncode, proc.stderr[:160])
+            return None
+        try:
+            raw = json.loads(proc.stdout)
+        except ValueError:
+            return None
+        if isinstance(raw, dict) and raw.get("ok") is False:
+            return None
+        return raw.get("data", raw) if isinstance(raw, dict) else None
+
+    @staticmethod
+    def _match_message(messages: list, needle: str) -> str | None:
+        for msg in messages:
+            if not isinstance(msg, dict) or msg.get("deleted"):
+                continue
+            sender_type = str((msg.get("sender") or {}).get("sender_type") or "")
+            if sender_type and sender_type not in ("bot", "app"):
+                continue
+            if needle and needle in _extract_msg_text(msg):
+                mid = msg.get("message_id")
+                if isinstance(mid, str) and mid:
+                    return mid
+        return None
+
+    def find_seed(self, group_chat_id: str, taskid: str) -> str | None:
+        if not group_chat_id or not taskid:
+            return None
+        data = self._run_json(
+            "SA_PROBE_CHAT_CMD", DEFAULT_PROBE_CHAT_CMD,
+            chat_id=shlex.quote(group_chat_id),
+        )
+        if not isinstance(data, dict):
+            return None
+        msgs = data.get("messages", data.get("items", [])) or []
+        return self._match_message(msgs, f"[{taskid}]")
+
+    def find_sent(self, kind: str, payload: dict, taskid: str) -> str | None:
+        if kind == "dispatch":
+            return self.find_seed(payload.get("chat_id", ""), taskid)
+        if kind == "top_level":
+            chat_id = payload.get("chat_id", "")
+            text = str(payload.get("text") or "").strip()
+            needle = f"[{taskid}]" if f"[{taskid}]" in text else text[:32]
+            if not chat_id or not needle:
+                return None
+            data = self._run_json(
+                "SA_PROBE_CHAT_CMD", DEFAULT_PROBE_CHAT_CMD,
+                chat_id=shlex.quote(chat_id),
+            )
+            if not isinstance(data, dict):
+                return None
+            return self._match_message(data.get("messages", data.get("items", [])) or [], needle)
+        if kind in ("relay", "decision", "notify"):
+            root = str(payload.get("root") or "").strip()
+            text = str(payload.get("text") or "").strip()
+            needle = text[:32]
+            if not root or not needle:
+                return None
+            root_msg = self._run_json(
+                "SA_PROBE_MSG_CMD", DEFAULT_PROBE_MSG_CMD,
+                message_id=shlex.quote(root),
+            )
+            thread_id = (root_msg or {}).get("thread_id") if isinstance(root_msg, dict) else None
+            if not thread_id:
+                return None
+            data = self._run_json(
+                "SA_PROBE_THREAD_CMD", DEFAULT_PROBE_THREAD_CMD,
+                thread_id=shlex.quote(str(thread_id)),
+            )
+            if not isinstance(data, dict):
+                return None
+            return self._match_message(data.get("messages", data.get("items", [])) or [], needle)
+        return None

@@ -6,11 +6,22 @@ needs_reconcile 行在重发前必须先对账(防止重复话题/重复回投)�
 """
 
 import json
+import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-OUTBOX_KINDS = {"dispatch", "relay", "decision", "notify", "reaction"}
+logger = logging.getLogger("coordinator")
+
+OUTBOX_KINDS = {"dispatch", "relay", "decision", "notify", "reaction", "top_level"}
+MAX_ATTEMPTS = 10
+BASE_RETRY_SECONDS = 30
+MAX_RETRY_SECONDS = 1800
+
+
+def retry_delay_seconds(attempts: int) -> int:
+    """指数退避(30s 起步,上限 30min)。"""
+    return min(BASE_RETRY_SECONDS * (2 ** max(attempts, 0)), MAX_RETRY_SECONDS)
 
 
 def _now() -> str:
@@ -30,9 +41,11 @@ class OutboxRow:
     needs_reconcile: bool
     created_at: str
     updated_at: str
+    last_error: str | None = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "OutboxRow":
+        keys = row.keys()
         return cls(
             id=row["id"],
             taskid=row["taskid"],
@@ -45,6 +58,7 @@ class OutboxRow:
             needs_reconcile=bool(row["needs_reconcile"]),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            last_error=row["last_error"] if "last_error" in keys else None,
         )
 
 
@@ -94,14 +108,45 @@ def mark_failed_attempt(
     outbox_id: int,
     next_retry_at: str,
     needs_reconcile: bool = False,
+    error: str | None = None,
+    max_attempts: int = MAX_ATTEMPTS,
 ) -> None:
-    """记一次失败:attempts+1,排下次重试;明确失败可清除发送前对账标记。"""
+    """记一次失败:attempts+1,排下次重试;达到上限且确定失败则转 dead 死信。"""
+    row = conn.execute(
+        "SELECT attempts, taskid, kind FROM outbox WHERE id=?", (outbox_id,)
+    ).fetchone()
+    new_attempts = (row["attempts"] + 1) if row else 1
+    if not needs_reconcile and new_attempts >= max_attempts:
+        conn.execute(
+            "UPDATE outbox SET status='dead', attempts=?, next_retry_at=NULL,"
+            " needs_reconcile=0, last_error=?, updated_at=? WHERE id=?",
+            (new_attempts, (error or "")[:500] or None, _now(), outbox_id),
+        )
+        conn.commit()
+        logger.critical(
+            "outbox 行 %s(task=%s, kind=%s) 连续失败 %s 次转入 dead 死信: %s",
+            outbox_id, row["taskid"] if row else "?",
+            row["kind"] if row else "?", new_attempts, (error or "")[:200],
+        )
+        return
     conn.execute(
         "UPDATE outbox SET attempts=attempts+1, next_retry_at=?,"
-        " needs_reconcile=?, updated_at=? WHERE id=?",
-        (next_retry_at, 1 if needs_reconcile else 0, _now(), outbox_id),
+        " needs_reconcile=?, last_error=?, updated_at=? WHERE id=?",
+        (next_retry_at, 1 if needs_reconcile else 0,
+         (error or "")[:500] or None, _now(), outbox_id),
     )
     conn.commit()
+
+
+def revive_dead(conn: sqlite3.Connection, outbox_id: int) -> bool:
+    """人工/运维重新激活一条 dead 死信行(重置 attempts=0,立即待发)。"""
+    cur = conn.execute(
+        "UPDATE outbox SET status='pending', attempts=0, next_retry_at=NULL,"
+        " needs_reconcile=0, updated_at=? WHERE id=? AND status='dead'",
+        (_now(), outbox_id),
+    )
+    conn.commit()
+    return cur.rowcount == 1
 
 
 def defer(conn: sqlite3.Connection, outbox_id: int, next_retry_at: str) -> None:

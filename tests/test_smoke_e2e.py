@@ -50,12 +50,16 @@ class TestFullLifecycleInProcess:
         t = get_task(conn, r.taskid)
         assert t.status == "running" and t.decisions[-1]["text"].startswith("拍板")
 
-        # 5) 设计 bot 完成
+        # 5) 设计 bot 完成(带文档进入 awaiting_user_review,验收后 done)
         co.handle_report({
             "event_id": "ev_r2", "taskid": r.taskid, "outcome": "completed",
             "phase": "designing", "source_msg_id": "om_9", "doc_version": "3",
             "payload": {"summary": "方案定稿", "doc_links": ["https://d/1"]},
         })
+        co.process_due_outbox()
+        assert get_task(conn, r.taskid).status == "awaiting_user_review"
+        assert get_task(conn, r.taskid).doc_links == ["https://d/1"]
+        co.accept_review(r.taskid)
         co.process_due_outbox()
         assert get_task(conn, r.taskid).status == "done"
 

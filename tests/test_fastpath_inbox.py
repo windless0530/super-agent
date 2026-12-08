@@ -261,6 +261,8 @@ def test_negative_and_isolated_go_never_confirm(server):
     assert status == 200 and body["action"] == "get"
     assert co.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 2
     assert co.conn.execute("SELECT COUNT(*) FROM outbox WHERE kind='dispatch'").fetchone()[0] == 0
+    # 孤立「开工」经 outbox 可靠回投(不再绕过 outbox 直发)
+    co.process_due_outbox()
     assert "对应任务" in sender.replies[-1]["text"]
     assert "话题" in sender.replies[-1]["text"]
 
@@ -298,8 +300,18 @@ def test_clarification_new_task_gets_independent_thread_root(server):
     assert get_task(co.conn, old_taskid).status == "clarifying"
     new_task = get_task(co.conn, body["taskid"])
     assert new_task.status == "awaiting_go"
-    assert new_task.thread_a_msg_id == "om_new_task"
     assert new_task.title == "支付重连调研"
+    # 新任务经 top_level 独立开话题,发送后回填真实 thread_a_msg_id(不与原话题串单)
+    co.process_due_outbox()
+    new_task = get_task(co.conn, body["taskid"])
+    assert new_task.thread_a_msg_id is not None
+    assert new_task.thread_a_msg_id != "om_old"
+    # 在新话题回复「开工」能精确确认新任务
+    status, confirmed = _inbox(url, _event("om_go_new", new_task.thread_a_msg_id, "开工"))
+    assert status == 200 and confirmed["action"] == "confirm"
+    assert confirmed["taskid"] == new_task.taskid
+    assert get_task(co.conn, new_task.taskid).status == "running"
+    assert get_task(co.conn, old_taskid).status == "clarifying"
 
 
 def test_awaiting_go_modification_uses_accumulated_context(server):

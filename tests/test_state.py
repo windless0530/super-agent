@@ -26,7 +26,8 @@ def test_illegal_transitions_rejected():
         ("clarifying", "done"),
         ("received", "report_pending"),
         ("report_pending", "clarifying"),
-        ("awaiting_go", "done"),
+        ("awaiting_decision", "done"),
+        ("awaiting_user_review", "clarifying"),
     ]:
         with pytest.raises(InvalidTransition):
             validate_transition(*pair)
@@ -35,10 +36,18 @@ def test_illegal_transitions_rejected():
 def test_awaiting_go_transitions():
     for pair in (("received", "awaiting_go"),
                  ("awaiting_go", "received"),
-                 ("awaiting_go", "running")):
+                 ("awaiting_go", "running"),
+                 ("awaiting_go", "done")):
         validate_transition(*pair)
     with pytest.raises(InvalidTransition):
         validate_transition("awaiting_go", "awaiting_go")
+
+
+def test_awaiting_user_review_transitions():
+    for pair in (("report_pending", "awaiting_user_review"),
+                 ("awaiting_user_review", "done"),
+                 ("awaiting_user_review", "running")):
+        validate_transition(*pair)
 
 
 def test_same_status_rejected():

@@ -25,6 +25,14 @@ DEFAULT_THREAD_CMD = (
     "lark-cli --profile sa-router im +threads-messages-list --thread {thread_id} "
     "--order asc --page-size 50 --no-reactions --as bot {page_token_arg}"
 )
+DEFAULT_GET_MSG_CMD = (
+    "lark-cli --profile sa-router im +messages-get --message-id {message_id} --as bot"
+)
+MAX_RECENT_IDS = 200
+
+
+class PermanentInboxError(RuntimeError):
+    """确定性拒绝(400/409/422):记录告警并跳过该消息,不得阻塞后续游标。"""
 
 
 def _parse_time(value) -> datetime | None:
@@ -123,6 +131,12 @@ class LarkCliMessageReader:
             page_token_arg=self._page_token_arg(page_token),
         )
 
+    def get_message(self, message_id: str) -> dict:
+        return self._run(
+            os.environ.get("SA_IM_GET_MSG_CMD", DEFAULT_GET_MSG_CMD),
+            message_id=shlex.quote(message_id),
+        )
+
 
 class CursorStore:
     """JSON 游标;同目录临时文件 + os.replace 保证原子替换。"""
@@ -146,29 +160,51 @@ class CursorStore:
         threads = data.get("threads", {})
         return dict(threads) if isinstance(threads, dict) else {}
 
-    def save(self, cursor: str, threads: dict[str, str] | None = None) -> None:
+    def load_recent(self) -> list[str]:
+        if not self.path.exists():
+            return []
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        recent = data.get("recent_msg_ids", [])
+        return [str(x) for x in recent][-MAX_RECENT_IDS:] if isinstance(recent, list) else []
+
+    def save(self, cursor: str, threads: dict[str, str] | None = None,
+             recent_ids: list[str] | None = None) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
-        payload = {"cursor": cursor}
+        payload: dict = {"cursor": cursor}
         if threads is not None:
             payload["threads"] = threads
+        if recent_ids is not None:
+            payload["recent_msg_ids"] = list(recent_ids)[-MAX_RECENT_IDS:]
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, self.path)
 
 
 class HttpInbox:
-    def __init__(self, base_url):
-        self.url = base_url.rstrip("/") + "/inbox"
+    def __init__(self, base_url, token: str | None = None):
+        self.base_url = base_url.rstrip("/")
+        self.url = self.base_url + "/inbox"
+        self.token = token if token is not None else os.environ.get("SA_CONTROL_TOKEN", "")
+
+    def _headers(self, content_type: str | None = None) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if content_type:
+            headers["Content-Type"] = content_type
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        return headers
 
     def __call__(self, event: dict) -> dict:
         req = urllib.request.Request(
             self.url, data=json.dumps(event, ensure_ascii=False).encode(),
-            headers={"Content-Type": "application/json"}, method="POST",
+            headers=self._headers("application/json"), method="POST",
         )
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 body = json.loads(resp.read() or b"{}")
         except urllib.error.HTTPError as e:
+            if e.code in (400, 409, 422):
+                raise PermanentInboxError(f"inbox HTTP {e.code}") from e
             raise RuntimeError(f"inbox HTTP {e.code}") from e
         except (urllib.error.URLError, OSError, TimeoutError) as e:
             raise RuntimeError(f"inbox 不可达: {type(e).__name__}") from e
@@ -176,39 +212,79 @@ class HttpInbox:
             raise RuntimeError("inbox 未受理")
         return body
 
+    def active_threads(self) -> set[str] | None:
+        req = urllib.request.Request(
+            self.base_url + "/threads/active",
+            headers=self._headers(), method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                body = json.loads(resp.read() or b"{}")
+        except Exception:  # noqa: BLE001 — 查询失败时保留现有 threads,不误删
+            return None
+        roots = body.get("root_msg_ids")
+        return set(roots) if isinstance(roots, list) else None
+
 
 def sync_once(reader, post, *, chat_id: str, start: str, bot_ids: tuple[str, ...],
-              round_started: str, threads: dict[str, str] | None = None) -> str:
-    """读取 chat 新根消息并展开已知 thread;失败时不推进游标。"""
+              round_started: str, threads: dict[str, str] | None = None,
+              recent_ids: list[str] | None = None,
+              active_roots: set[str] | None = None) -> str:
+    """读取 chat 新根消息并展开活跃 thread;临时失败不推进游标,4xx 隔离跳过。"""
     threads = threads if threads is not None else {}
     start_dt = _parse_time(start)
     round_dt = _parse_time(round_started)
     if start_dt is None or round_dt is None:
         raise ValueError("非法 IM 游标时间")
     latest = start_dt
-    saw_current = False
+    saw_new = False
+    seen_set = set(recent_ids) if recent_ids is not None else set()
+
+    if active_roots is not None:
+        # 剪枝已终态超时的历史 thread,保持 O(活跃任务数)
+        for tid in [k for k, root in threads.items() if root not in active_roots]:
+            threads.pop(tid, None)
+        known_roots = set(threads.values())
+        if hasattr(reader, "get_message"):
+            for root_id in sorted(active_roots - known_roots):
+                try:
+                    msg = reader.get_message(root_id)
+                except Exception:  # noqa: BLE001
+                    continue
+                if isinstance(msg, dict) and msg.get("thread_id"):
+                    threads[msg["thread_id"]] = root_id
 
     def consume(raw):
-        nonlocal latest, saw_current
+        nonlocal latest, saw_new
         created = _parse_time(raw.get("create_time"))
         if created is None or created < start_dt:
             return
-        saw_current = True
+        msg_id = str(raw.get("message_id") or "")
+        if msg_id and msg_id in seen_set:
+            return
+        saw_new = True
         latest = max(latest, created)
         event = normalize_message(raw, bot_ids)
-        if event is None:
-            return
-        event = dict(event)
-        event.pop("_create_time")
-        event["chat_id"] = chat_id
-        post(event)
+        if event is not None:
+            event = dict(event)
+            event.pop("_create_time")
+            event["chat_id"] = chat_id
+            try:
+                post(event)
+            except PermanentInboxError as e:
+                logger.error("消息 %s 被 /inbox 确定性拒绝(%s),隔离跳过以免阻塞游标",
+                             msg_id, e)
+        if msg_id and recent_ids is not None:
+            seen_set.add(msg_id)
+            recent_ids.append(msg_id)
 
     page_token = None
     while True:
         page = reader.list_messages(chat_id, start, page_token)
         for raw in page.get("messages", page.get("items", [])) or []:
             if raw.get("thread_id") and raw.get("message_id"):
-                threads[raw["thread_id"]] = raw["message_id"]
+                if active_roots is None or raw["message_id"] in active_roots or raw["message_id"] not in seen_set:
+                    threads[raw["thread_id"]] = raw["message_id"]
             consume(raw)
         if not page.get("has_more"):
             break
@@ -231,7 +307,7 @@ def sync_once(reader, post, *, chat_id: str, start: str, bot_ids: tuple[str, ...
             if not page_token:
                 break
 
-    if saw_current:
+    if saw_new:
         overlap = max(start_dt, latest - timedelta(seconds=2))
         return overlap.isoformat()
     return max(start_dt, round_dt - timedelta(seconds=2)).isoformat()
@@ -243,14 +319,21 @@ def watch_loop(reader, post, *, chat_id, bot_ids, cursor_store,
     stop = stop or threading.Event()
     cursor = cursor_store.load(now())
     threads = cursor_store.load_threads()
+    recent_ids = cursor_store.load_recent()
     backoff = 1.0
     while not stop.is_set():
         try:
+            active_roots = post.active_threads() if hasattr(post, "active_threads") else None
+            round_threads = dict(threads)
+            round_recent = list(recent_ids)
             next_cursor = sync_once(
                 reader, post, chat_id=chat_id, start=cursor,
-                bot_ids=bot_ids, round_started=now(), threads=threads,
+                bot_ids=bot_ids, round_started=now(), threads=round_threads,
+                recent_ids=round_recent, active_roots=active_roots,
             )
-            cursor_store.save(next_cursor, threads)
+            threads = round_threads
+            recent_ids = round_recent[-MAX_RECENT_IDS:]
+            cursor_store.save(next_cursor, threads, recent_ids)
             cursor = next_cursor
             wait = interval
             backoff = 1.0

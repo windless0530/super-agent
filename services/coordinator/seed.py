@@ -42,8 +42,8 @@ def render_seed(
         f"[{taskid}] {title}\n"
         f"类型:{type_name} | 参与角色:{roles_text} | 评审轮数上限:{rounds_limit}\n"
         f"{brief_text}\n"
-        "完成协议:完成或分歧升级时 @Router,并经 sactl report 写登记表,"
-        "附产物文档链接。\n"
+        "完成协议:完成或分歧升级时仅经 sactl report 写登记表,"
+        "附产物文档链接(上报失败且重试耗尽时再 @Router 兜底)。\n"
         f"三轮规则:评审意见与执行方回应各计一轮;第 {rounds_limit} 轮仍未一致的"
         "分歧点必须升级(分歧卡片 + sactl report escalated),禁止进入下一轮。"
     )

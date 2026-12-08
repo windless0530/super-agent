@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS outbox (
     next_retry_at   TEXT,
     sent_msg_id     TEXT,
     needs_reconcile INTEGER NOT NULL DEFAULT 0,
+    last_error      TEXT,
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL
 );
@@ -98,6 +99,17 @@ CREATE TABLE IF NOT EXISTS role_members (
     role   TEXT PRIMARY KEY,
     mention TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_tasks_thread_a
+    ON tasks(thread_a_chat_id, thread_a_msg_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_status
+    ON tasks(status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_outbox_pending_due
+    ON outbox(status, next_retry_at, id);
+CREATE INDEX IF NOT EXISTS idx_outbox_task_kind
+    ON outbox(taskid, kind);
+CREATE INDEX IF NOT EXISTS idx_inbox_task_time
+    ON inbox_events(taskid, received_at);
 """
 
 # 默认类型注册表;group_chat_id 待 P0 实测建群后回填
@@ -110,7 +122,7 @@ _DEFAULT_TASK_TYPES = [
 
 
 def connect(path: str) -> sqlite3.Connection:
-    """打开连接并设置 WAL 与外键;row_factory 用 sqlite3.Row。
+    """打开连接并设置 WAL、busy_timeout 与外键;row_factory 用 sqlite3.Row。
 
     check_same_thread=False:HTTP 服务线程与推进线程共享连接,
     串行化由调用方(cli.serve 的全局锁)保证——单写者原则。
@@ -118,13 +130,17 @@ def connect(path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 
 def init_schema(conn: sqlite3.Connection) -> None:
-    """幂等建表。"""
+    """幂等建表与向后兼容的加法迁移。"""
     conn.executescript(_DDL)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(outbox)").fetchall()}
+    if "last_error" not in cols:
+        conn.execute("ALTER TABLE outbox ADD COLUMN last_error TEXT")
     conn.commit()
 
 

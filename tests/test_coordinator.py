@@ -200,7 +200,9 @@ class TestReport:
         assert get_task(conn, taskid).status == "report_pending"
         co.process_due_outbox()
         t = get_task(conn, taskid)
-        assert t.status == "done"
+        # 带产物文档的 completed 先进入 awaiting_user_review,供文档评论回路监控
+        assert t.status == "awaiting_user_review"
+        assert t.doc_links == ["https://d/1"]
         # 回投到 thread A(router 单聊,根消息 = thread_a_msg_id)
         relay = sender.replies[-1]
         assert relay["chat_id"] == ROUTER_CHAT
@@ -208,6 +210,9 @@ class TestReport:
         assert taskid in relay["text"] and "completed" in relay["text"]
         assert "方案完成" in relay["text"]
         assert "https://d/1" in relay["text"]
+        # 用户验收后进入终态 done
+        co.accept_review(taskid)
+        assert get_task(conn, taskid).status == "done"
 
     def test_escalated_report_awaits_decision(self, env):
         conn, sender, probe, co = env

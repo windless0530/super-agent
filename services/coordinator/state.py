@@ -16,6 +16,7 @@ STATUS = {
     "running",
     "report_pending",
     "awaiting_decision",
+    "awaiting_user_review",
     "done",
 }
 
@@ -25,10 +26,11 @@ TRANSITIONS: dict[str, set[str]] = {
     # received→running 仅保留给旧 dispatch 的崩溃恢复;新派单必须经 awaiting_go。
     "received": {"clarifying", "awaiting_go", "running"},
     "clarifying": {"received"},
-    "awaiting_go": {"received", "running"},
+    "awaiting_go": {"received", "running", "done"},
     "running": {"report_pending"},
-    "report_pending": {"running", "done", "awaiting_decision"},
+    "report_pending": {"running", "done", "awaiting_decision", "awaiting_user_review"},
     "awaiting_decision": {"running"},
+    "awaiting_user_review": {"done", "running"},
     "done": set(),
 }
 

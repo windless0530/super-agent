@@ -167,7 +167,7 @@ def test_add_reaction_uses_p0_verified_api(monkeypatch, sender):
     calls = _patch_run(monkeypatch, lambda argv: FakeCompleted(stdout="{}"))
     sender.add_reaction("oc_g", "om_1", "Get")
     argv = calls[0]
-    assert argv[:4] == ["lark-cli", "im", "reactions", "create"]
+    assert argv[:6] == ["lark-cli", "--profile", "sa-router", "im", "reactions", "create"]
     assert "--message-id" in argv and "om_1" in argv
     assert '--data' in argv
     assert '{"reaction_type": {"emoji_type": "Get"}}' in argv

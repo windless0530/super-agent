@@ -23,6 +23,7 @@ _THRESHOLDS = {
     "running": timedelta(hours=4),
     "report_pending": timedelta(minutes=10),
     "awaiting_decision": timedelta(hours=24),
+    "awaiting_user_review": timedelta(days=7),
 }
 
 
@@ -39,17 +40,17 @@ def _parse_iso(s: str) -> datetime:
 
 
 def _backfill_sent_dispatches(conn) -> int:
-    """崩溃窗口恢复:dispatch 行已 sent 但任务仍 received → 补 CAS。
+    """崩溃窗口恢复:dispatch 行已 sent 但 topic_root_msg_id 未落 → 幂等补写。
 
-    不变式:dispatch 行 status='sent' 意味着种子消息已发出且 msg_id 已存,
-    用它幂等补做 received→running + topic_root/active_role 写回,绝不重发。
+    覆盖旧流(status='received')与新确认流(confirm_task 先置 status='running'),
+    绝不重发种子消息。
     """
     fixed = 0
     rows = conn.execute(
         "SELECT o.taskid, o.sent_msg_id, o.payload FROM outbox o"
         " JOIN tasks t ON t.taskid = o.taskid"
         " WHERE o.kind='dispatch' AND o.status='sent'"
-        " AND t.status='received' AND t.topic_root_msg_id IS NULL"
+        " AND t.status IN ('received', 'running') AND t.topic_root_msg_id IS NULL"
     ).fetchall()
     for row in rows:
         payload = json.loads(row["payload"])
@@ -61,8 +62,11 @@ def _backfill_sent_dispatches(conn) -> int:
         if payload.get("active_role"):
             fields["active_role"] = payload["active_role"]
         try:
-            cas_update(conn, task.taskid, task.version,
-                       status="running", **fields)
+            if task.status == "received":
+                cas_update(conn, task.taskid, task.version,
+                           status="running", **fields)
+            else:
+                cas_update(conn, task.taskid, task.version, **fields)
             fixed += 1
         except Exception:  # noqa: BLE001 — 状态已被并发推进等,以现状为准
             continue
@@ -82,16 +86,42 @@ def _backfill_sent_relays(conn) -> int:
     for row in rows:
         payload = json.loads(row["payload"])
         outcome = payload.get("outcome")
-        status = {"completed": "done", "escalated": "awaiting_decision"}.get(outcome)
-        if status is None:
-            continue
         task = get_task(conn, row["taskid"])
         if task is None:
+            continue
+        if outcome == "completed":
+            has_docs = bool(payload.get("has_docs")) or bool(task.doc_links)
+            status = "awaiting_user_review" if has_docs else "done"
+        elif outcome == "escalated":
+            status = "awaiting_decision"
+        else:
             continue
         try:
             cas_update(conn, task.taskid, task.version, status=status)
             fixed += 1
         except Exception:  # noqa: BLE001 — 并发推进后以登记表现状为准
+            continue
+    return fixed
+
+
+def _backfill_sent_top_level(conn) -> int:
+    """top_level 独立话题已发出但 thread_a_msg_id 未落时幂等补写。"""
+    fixed = 0
+    rows = conn.execute(
+        "SELECT o.taskid, o.sent_msg_id FROM outbox o"
+        " JOIN tasks t ON t.taskid=o.taskid"
+        " WHERE o.kind='top_level' AND o.status='sent'"
+        " AND o.sent_msg_id IS NOT NULL AND t.thread_a_msg_id IS NULL"
+    ).fetchall()
+    for row in rows:
+        task = get_task(conn, row["taskid"])
+        if task is None:
+            continue
+        try:
+            cas_update(conn, task.taskid, task.version,
+                       thread_a_msg_id=row["sent_msg_id"])
+            fixed += 1
+        except Exception:  # noqa: BLE001
             continue
     return fixed
 
@@ -114,14 +144,23 @@ def scan_stuck(conn, now: str) -> list[dict]:
     return stuck
 
 
-def reconcile(conn, sender, now: str) -> ReconcileReport:
-    """启动/定时对账:崩溃窗口恢复 + 重发到期 outbox + 检出卡死任务(只报告)。"""
-    co = Coordinator(conn, sender)
-    _backfill_sent_dispatches(conn)
-    _backfill_sent_relays(conn)
+def reconcile(conn, sender, now: str, *, co: Coordinator | None = None,
+              db_lock=None) -> ReconcileReport:
+    """启动/定时对账:崩溃窗口恢复 + 重发到期 outbox + 检出卡死任务(只报告)。
+
+    传入已有 co 时复用其 db_lock 与 probe,避免与常驻线程并发操作同一连接。
+    """
+    if co is None:
+        co = Coordinator(conn, sender, db_lock=db_lock)
+    lock = co.db_lock
+    with lock:
+        _backfill_sent_dispatches(conn)
+        _backfill_sent_relays(conn)
+        _backfill_sent_top_level(conn)
     # needs_reconcile 行与普通 pending 行统一交给 process_due_outbox;
-    # 其内部对 needs_reconcile 行执行 probe 对账(无 probe 时安全滞留)
+    # 其内部只在短事务持 co.db_lock,发送在锁外执行
     resent = co.process_due_outbox(now=now)
-    tasks = list_non_terminal(conn)
-    stuck = scan_stuck(conn, now)
+    with lock:
+        tasks = list_non_terminal(conn)
+        stuck = scan_stuck(conn, now)
     return ReconcileReport(non_terminal=len(tasks), resent=resent, stuck=stuck)

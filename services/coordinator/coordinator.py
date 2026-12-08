@@ -80,6 +80,20 @@ class MsgProbe(Protocol):
     def find_seed(self, group_chat_id: str, taskid: str) -> str | None: ...
 
 
+def _format_disputes(disputes: list) -> str:
+    lines = ["分歧清单(请拍板):"]
+    for idx, card in enumerate(disputes, 1):
+        if isinstance(card, dict):
+            lines.append(
+                f"{idx}. A: {card.get('viewpoint_a', '')} | B: {card.get('viewpoint_b', '')}\n"
+                f"   依据: {card.get('evidence', '')} | 影响: {card.get('impact', '')}"
+                f" | 建议: {card.get('suggestion', '')}"
+            )
+        else:
+            lines.append(f"{idx}. {card}")
+    return "\n".join(lines)
+
+
 class Coordinator:
     def __init__(
         self,
@@ -120,20 +134,20 @@ class Coordinator:
             if commit:
                 self.conn.commit()
             return IngestResult(taskid=claim.prev_taskid, new=False)
-        # 孤儿占位恢复(claim 已入库但 taskid 未回填):
-        # ① 任务其实已建(create 提交后、bind 前崩溃)→ 按 thread_a_msg_id 找回;
-        # ② 任务未建(claim 后、create 前崩溃)→ 继续建。
-        orphan = self.conn.execute(
-            "SELECT taskid FROM tasks WHERE thread_a_msg_id=?",
-            (thread_root_msg_id or message_id,),
-        ).fetchone()
-        if orphan is not None:
-            bind_taskid(self.conn, event_id, orphan[0], commit=commit)
-            return IngestResult(taskid=orphan[0], new=False)
+        # 仅在孤儿占位(claim 已存在但 taskid 未回填)时按 thread_a_msg_id 找回已有任务;
+        # 全新消息(claim.new=True)绝不得误绑到同话题旧任务(如 RD 派生 DEV)。
+        if not claim.new and not claim.prev_taskid:
+            orphan = self.conn.execute(
+                "SELECT taskid FROM tasks WHERE thread_a_msg_id=?",
+                (thread_root_msg_id or message_id,),
+            ).fetchone()
+            if orphan is not None:
+                bind_taskid(self.conn, event_id, orphan[0], commit=commit)
+                return IngestResult(taskid=orphan[0], new=False)
         task = create_task(
             self.conn, type=task_type, title=title,
             message_id=message_id, event_id=event_id,
-            thread_a_msg_id=thread_root_msg_id or message_id,
+            thread_a_msg_id=thread_root_msg_id if thread_root_msg_id is not None else message_id,
             thread_a_chat_id=thread_chat_id,
             payload={"text": text},
             placeholder=allow_placeholder_type,
@@ -256,24 +270,40 @@ class Coordinator:
         )
         if not claim.new:
             return {"accepted": False, "duplicate": True}
-        # 单事务:claim + CAS + 入队,失败整体回滚(C3)
+        # 单事务:claim + CAS(持久化 doc_links/repo_commit/worktree) + 入队,失败整体回滚(C3)
         try:
-            rounds = (event.get("payload") or {}).get("rounds") or {}
+            payload_data = event.get("payload") or {}
+            rounds = payload_data.get("rounds") or {}
             merged = dict(task.rounds_by_phase)
             for phase, n in rounds.items():
                 merged[phase] = n
+            doc_links = [str(u).strip() for u in (payload_data.get("doc_links") or []) if str(u).strip()]
+            merged_docs = list(task.doc_links)
+            for link in doc_links:
+                if link not in merged_docs:
+                    merged_docs.append(link)
+            update_fields: dict = {
+                "phase": event["phase"],
+                "rounds_by_phase": merged,
+                "doc_links": merged_docs,
+            }
+            if payload_data.get("repo_commit"):
+                update_fields["repo_commit"] = str(payload_data["repo_commit"])
+            if payload_data.get("worktree"):
+                update_fields["worktree"] = str(payload_data["worktree"])
             task = cas_update(
                 self.conn, task.taskid, task.version,
                 status="report_pending",
-                phase=event["phase"],
-                rounds_by_phase=merged,
                 commit=False,
+                **update_fields,
             )
-            summary = (event.get("payload") or {}).get("summary") or task.title
-            doc_links = (event.get("payload") or {}).get("doc_links") or []
+            summary = payload_data.get("summary") or task.title
             relay_text = f"任务 [{task.taskid}] {event['outcome']}: {summary}"
             if doc_links:
                 relay_text += "\n" + "\n".join(doc_links)
+            disputes = payload_data.get("disputes") or []
+            if event["outcome"] == "escalated" and disputes:
+                relay_text += "\n" + _format_disputes(disputes)
             outbox.enqueue(
                 self.conn, taskid=task.taskid, kind="relay",
                 payload={
@@ -281,6 +311,7 @@ class Coordinator:
                     "root": task.thread_a_msg_id,
                     "text": relay_text,
                     "outcome": event["outcome"],
+                    "has_docs": bool(merged_docs),
                     "report_event_id": event["event_id"],
                 },
                 commit=False,
@@ -291,12 +322,25 @@ class Coordinator:
             raise
         return {"accepted": True, "taskid": task.taskid, "status": "report_pending"}
 
-    # ---------- 决策与澄清 ----------
+    # ---------- 决策、验收、派生与澄清 ----------
 
-    def relay_decision(self, taskid: str, decision_text: str) -> None:
+    def relay_decision(self, taskid: str, decision_text: str, *,
+                       message_id: str | None = None,
+                       notify_thread_a: bool = False) -> dict:
+        """单事务:awaiting_decision → running + 记录决策 + 入队转发至工场话题。"""
+        decision_text = str(decision_text or "").strip()
+        if not decision_text:
+            raise InvalidClarified("缺少 decision")
         task = get_task(self.conn, taskid)
         if task is None:
             raise TaskNotFound(taskid)
+        if message_id:
+            seen = self.conn.execute(
+                "SELECT 1 FROM inbox_events WHERE event_id=?",
+                (f"decision:{message_id}",),
+            ).fetchone()
+            if seen is not None:
+                return {"ok": True, "taskid": taskid, "state": task.status, "duplicate": True}
         if task.status != "awaiting_decision":
             # 拍板只对 awaiting_decision 生效;report_pending 期提前拍板
             # 会借道 report_pending→running 产生半程迁移,必须拒绝
@@ -304,43 +348,245 @@ class Coordinator:
                 {"accepted": False, "reason": "not_awaiting_decision",
                  "status": task.status}
             )
-        task = cas_update(self.conn, taskid, task.version, status="running")
-        task = cas_update(
-            self.conn, taskid, task.version, decisions=list(task.decisions) + [{"text": decision_text}]
-        )
-        outbox.enqueue(
-            self.conn, taskid=taskid, kind="decision",
-            payload={
-                "chat_id": task.group_chat_id,
-                "root": task.topic_root_msg_id,
-                "text": decision_text,
-                "mentions": [task.active_role] if task.active_role else [],
-            },
-        )
+        try:
+            if message_id:
+                claim = claim_event(
+                    self.conn, event_id=f"decision:{message_id}",
+                    message_id=f"decision:{message_id}", kind="decision",
+                    payload={"taskid": taskid, "decision": decision_text},
+                    commit=False,
+                )
+                if not claim.new:
+                    self.conn.rollback()
+                    return {"ok": True, "taskid": taskid, "state": task.status, "duplicate": True}
+                bind_taskid(self.conn, f"decision:{message_id}", taskid, commit=False)
+            task = cas_update(
+                self.conn, taskid, task.version,
+                status="running",
+                decisions=list(task.decisions) + [{"text": decision_text}],
+                commit=False,
+            )
+            outbox.enqueue(
+                self.conn, taskid=taskid, kind="decision",
+                payload={
+                    "chat_id": task.group_chat_id,
+                    "root": task.topic_root_msg_id,
+                    "text": decision_text,
+                    "mentions": [task.active_role] if task.active_role else [],
+                },
+                commit=False,
+            )
+            if notify_thread_a and task.thread_a_msg_id:
+                outbox.enqueue(
+                    self.conn, taskid=taskid, kind="relay",
+                    payload={
+                        "chat_id": task.thread_a_chat_id or "",
+                        "root": task.thread_a_msg_id,
+                        "text": f"已收到拍板并转达至工场话题，任务 [{taskid}] 继续推进。",
+                        "outcome": None,
+                    },
+                    commit=False,
+                )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return {"ok": True, "taskid": taskid, "state": "running", "duplicate": False}
 
-    def set_clarifying(self, taskid: str, question: str) -> None:
+    def accept_review(self, taskid: str, note: str = "用户已验收") -> dict:
+        """单事务:awaiting_user_review → done + 确认回投。"""
         task = get_task(self.conn, taskid)
         if task is None:
             raise TaskNotFound(taskid)
-        cas_update(self.conn, taskid, task.version, status="clarifying")
-        outbox.enqueue(
-            self.conn, taskid=taskid, kind="relay",
-            payload={
-                "chat_id": task.thread_a_chat_id or "",
-                "root": task.thread_a_msg_id,
-                "text": question,
-                "outcome": None,
-            },
-        )
+        if task.status == "done":
+            return {"ok": True, "taskid": taskid, "state": "done", "duplicate": True}
+        if task.status != "awaiting_user_review":
+            raise ReportRejected(
+                {"ok": False, "reason": "not_awaiting_user_review", "status": task.status}
+            )
+        try:
+            task = cas_update(
+                self.conn, taskid, task.version,
+                status="done",
+                decisions=list(task.decisions) + [{"text": note}],
+                commit=False,
+            )
+            if task.thread_a_msg_id:
+                outbox.enqueue(
+                    self.conn, taskid=taskid, kind="relay",
+                    payload={
+                        "chat_id": task.thread_a_chat_id or "",
+                        "root": task.thread_a_msg_id,
+                        "text": f"任务 [{taskid}] 已验收完成并归档。",
+                        "outcome": None,
+                    },
+                    commit=False,
+                )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return {"ok": True, "taskid": taskid, "state": "done", "duplicate": False}
+
+    def cancel_task(self, taskid: str, note: str = "用户取消") -> dict:
+        """单事务:awaiting_go → done(取消)。"""
+        task = get_task(self.conn, taskid)
+        if task is None:
+            raise TaskNotFound(taskid)
+        if task.status == "done":
+            return {"ok": True, "taskid": taskid, "state": "done", "duplicate": True}
+        if task.status != "awaiting_go":
+            raise ConfirmRejected(
+                {"ok": False, "reason": "not_awaiting_go", "status": task.status}
+            )
+        try:
+            task = cas_update(
+                self.conn, taskid, task.version,
+                status="done",
+                decisions=list(task.decisions) + [{"text": note}],
+                commit=False,
+            )
+            if task.thread_a_msg_id:
+                outbox.enqueue(
+                    self.conn, taskid=taskid, kind="relay",
+                    payload={
+                        "chat_id": task.thread_a_chat_id or "",
+                        "root": task.thread_a_msg_id,
+                        "text": f"任务 [{taskid}] 已取消。",
+                        "outcome": None,
+                    },
+                    commit=False,
+                )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return {"ok": True, "taskid": taskid, "state": "done", "duplicate": False}
+
+    def derive_dev_task(
+        self,
+        parent_taskid: str,
+        *,
+        event_id: str,
+        message_id: str,
+        text: str,
+        chat_id: str,
+        root_msg_id: str,
+    ) -> dict:
+        """从已完成的调研任务派生关联 parent_task_id 的 DEV 任务,开独立 thread A 待确认。"""
+        import json
+        from .seed import render_verdict
+
+        parent = get_task(self.conn, parent_taskid)
+        if parent is None:
+            raise TaskNotFound(parent_taskid)
+        ptrow = self.conn.execute(
+            "SELECT can_dev FROM task_types WHERE type_code=?", (parent.type,)
+        ).fetchone()
+        if ptrow is None or not ptrow["can_dev"]:
+            raise ConfirmRejected({"ok": False, "reason": "cannot_derive_dev",
+                                   "type": parent.type})
+        dtrow = self.conn.execute(
+            "SELECT name, group_chat_id, roles, rounds_limit FROM task_types"
+            " WHERE type_code='DEV' AND enabled=1"
+        ).fetchone()
+        if dtrow is None or not dtrow["group_chat_id"]:
+            raise ConfirmRejected({"ok": False, "reason": "group_not_configured",
+                                   "type": "DEV"})
+        roles = json.loads(dtrow["roles"])
+        dev_title = f"实现:{parent.title}"[:60]
+        docs_line = ("\n关联方案文档:\n" + "\n".join(parent.doc_links)) if parent.doc_links else ""
+        context_text = f"基于调研任务 [{parent.taskid}] {parent.title} 开始开发实现。{docs_line}\n用户补充: {text}"
+        try:
+            child = create_task(
+                self.conn,
+                type="DEV",
+                title=dev_title,
+                message_id=message_id,
+                event_id=event_id,
+                thread_a_msg_id=None,
+                thread_a_chat_id=chat_id,
+                parent_task_id=parent.taskid,
+                payload={"text": context_text},
+                commit=False,
+            )
+            child = cas_update(
+                self.conn, child.taskid, child.version,
+                status="awaiting_go",
+                doc_links=list(parent.doc_links),
+                commit=False,
+            )
+            bind_taskid(self.conn, event_id, child.taskid, commit=False)
+            if parent.status == "awaiting_user_review":
+                cas_update(
+                    self.conn, parent.taskid, parent.version,
+                    status="done",
+                    decisions=list(parent.decisions) + [{"text": f"转开发:{child.taskid}"}],
+                    commit=False,
+                )
+            verdict_text = render_verdict(
+                taskid=child.taskid, title=dev_title, type_name=dtrow["name"],
+                roles=roles, rounds_limit=dtrow["rounds_limit"], context=context_text,
+            )
+            outbox.enqueue(
+                self.conn, taskid=child.taskid, kind="top_level",
+                payload={"chat_id": chat_id, "text": verdict_text},
+                commit=False,
+            )
+            outbox.enqueue(
+                self.conn, taskid=parent.taskid, kind="relay",
+                payload={
+                    "chat_id": chat_id,
+                    "root": root_msg_id,
+                    "text": f"已基于 [{parent.taskid}] 派生开发任务 [{child.taskid}]，请在新话题下回复「开工」确认派单。",
+                    "outcome": None,
+                },
+                commit=False,
+            )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return {"ok": True, "taskid": child.taskid, "parent_task_id": parent.taskid,
+                "state": "awaiting_go"}
+
+    def set_clarifying(self, taskid: str, question: str, *, top_level: bool = False) -> None:
+        """单事务:received → clarifying + 澄清问题入队。"""
+        task = get_task(self.conn, taskid)
+        if task is None:
+            raise TaskNotFound(taskid)
+        try:
+            cas_update(self.conn, taskid, task.version, status="clarifying", commit=False)
+            if top_level or not task.thread_a_msg_id:
+                outbox.enqueue(
+                    self.conn, taskid=taskid, kind="top_level",
+                    payload={"chat_id": task.thread_a_chat_id or "", "text": question},
+                    commit=False,
+                )
+            else:
+                outbox.enqueue(
+                    self.conn, taskid=taskid, kind="relay",
+                    payload={
+                        "chat_id": task.thread_a_chat_id or "",
+                        "root": task.thread_a_msg_id,
+                        "text": question,
+                        "outcome": None,
+                    },
+                    commit=False,
+                )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
 
     def apply_clarified(self, taskid: str, answer_note: str) -> None:
-        """澄清答复落库并回到 received(可再次 /route 派单)。"""
+        """单事务:澄清答复落库并回到 received(可再次 /route 派单)。"""
         task = get_task(self.conn, taskid)
         if task is None:
             raise TaskNotFound(taskid)
-        task = cas_update(self.conn, taskid, task.version, status="received")
         cas_update(
             self.conn, taskid, task.version,
+            status="received",
             decisions=list(task.decisions) + [{"text": answer_note}],
         )
 
@@ -350,8 +596,8 @@ class Coordinator:
         1. 校验前置(taskid/answer 非空、任务存在、状态必须 clarifying)——
            任何拒绝都不触碰 inbox,重试不被 duplicate 假成功吞掉;
         2. claim + 落库/建新任务同一事务,异常整体回滚,崩溃窗口不烧 message_id;
-        3. is_new 分支用派生 message_id(clarify-answer:<id>),避免与 clarify
-           占位行撞 message_id UNIQUE 导致新任务丢失 kind='task' inbox 行。
+        3. is_new 分支用派生 inbox message_id 避免 UNIQUE 冲突,但 thread_a_msg_id
+           保留真实飞书消息 id(或 None 待 top_level 回填),绝不写伪造字符串。
         """
         taskid = str(event.get("taskid") or "").strip()
         answer = str(event.get("answer") or "").strip()
@@ -364,8 +610,6 @@ class Coordinator:
         task = get_task(self.conn, taskid)
         if task is None:
             raise TaskNotFound(taskid)
-        # 真重复(同 message_id 已成功处理过)在状态门之前返回:
-        # 占位行只在成功事务里落库,存在即表示首次处理已完成
         if message_id:
             seen = self.conn.execute(
                 "SELECT 1 FROM inbox_events WHERE event_id=?",
@@ -388,32 +632,80 @@ class Coordinator:
                     commit=False,
                 )
                 if not claim.new:
-                    self.conn.rollback()  # 纯读判定,无未提交写
+                    self.conn.rollback()
                     return {"ok": True, "taskid": taskid,
                             "state": task.status, "duplicate": True}
             if is_new:
                 msg_key = (f"clarify-answer:{message_id}" if message_id
                            else f"clarify-new:{taskid}:{answer[:32]}")
+                real_root = str(event.get("root_msg_id") or "").strip() or None
                 r = self.ingest_task(
                     event_id=f"msg:{msg_key}", message_id=msg_key,
                     text=answer, task_type="PENDING", title=answer[:60],
-                    thread_chat_id=event.get("chat_id") or None,
-                    thread_root_msg_id=msg_key,
+                    thread_chat_id=event.get("chat_id") or task.thread_a_chat_id or None,
+                    thread_root_msg_id=real_root,
                     allow_placeholder_type=True, commit=False,
                 )
                 self.conn.commit()
                 return {"ok": True, "new_taskid": r.taskid, "duplicate": not r.new}
-            t = cas_update(self.conn, taskid, task.version,
-                           status="received", commit=False)
-            cas_update(self.conn, taskid, t.version,
-                       decisions=list(task.decisions) + [{"text": answer}],
-                       commit=False)
+            cas_update(
+                self.conn, taskid, task.version,
+                status="received",
+                decisions=list(task.decisions) + [{"text": answer}],
+                commit=False,
+            )
             self.conn.commit()
         except Exception:
             self.conn.rollback()
             raise
         return {"ok": True, "taskid": taskid, "state": "received",
                 "duplicate": False}
+
+    def record_comment_notify(self, event: dict) -> dict:
+        """单写者收口:comment_inbox 去重落库 + outbox(notify) 同事务提交。"""
+        import json
+
+        taskid = str(event.get("taskid") or "").strip()
+        doc_token = str(event.get("doc_token") or "").strip()
+        reply_id = str(event.get("reply_id") or "").strip()
+        content_hash = str(event.get("content_hash") or "").strip()
+        kind = str(event.get("kind") or "").strip()
+        if not (taskid and doc_token and reply_id and content_hash and kind):
+            raise InvalidClarified("缺少必填评论通知字段(taskid/doc_token/reply_id/content_hash/kind)")
+        task = get_task(self.conn, taskid)
+        if task is None:
+            raise TaskNotFound(taskid)
+        notify_text = str(event.get("notify_text") or "").strip()
+        if notify_text and (not task.group_chat_id or not task.topic_root_msg_id):
+            return {"ok": True, "inserted": False, "notified": False, "reason": "missing_topic_anchor"}
+        payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+        try:
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO comment_inbox"
+                " (reply_id, content_hash, kind, taskid, doc_token, payload, first_seen_at)"
+                " VALUES (?,?,?,?,?,?,datetime('now'))",
+                (reply_id, content_hash, kind, taskid, doc_token,
+                 json.dumps(payload, ensure_ascii=False)),
+            )
+            inserted = cur.rowcount == 1
+            notified = False
+            if inserted and notify_text:
+                outbox.enqueue(
+                    self.conn, taskid=taskid, kind="notify",
+                    payload={
+                        "chat_id": task.group_chat_id,
+                        "root": task.topic_root_msg_id,
+                        "text": notify_text,
+                        "mentions": [task.active_role] if task.active_role else [],
+                    },
+                    commit=False,
+                )
+                notified = True
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return {"ok": True, "inserted": inserted, "notified": notified}
 
     # ---------- outbox 推进 ----------
 
@@ -439,7 +731,21 @@ class Coordinator:
                         )
                     continue
                 # probe 可能访问网络,不得阻塞 HTTP 的数据库锁。
-                found = self.probe.find_seed(payload.get("chat_id", ""), row.taskid)
+                if hasattr(self.probe, "find_sent"):
+                    found = self.probe.find_sent(row.kind, payload, row.taskid)
+                elif row.kind == "dispatch":
+                    found = self.probe.find_seed(payload.get("chat_id", ""), row.taskid)
+                else:
+                    logger.error(
+                        "outbox 行 %s(kind=%s)needs_reconcile 但当前 probe 仅支持 dispatch,安全滞留",
+                        row.id, row.kind,
+                    )
+                    with self.db_lock:
+                        outbox.defer(
+                            self.conn, row.id,
+                            next_retry_at=_plus_seconds(now, RETRY_DELAY_SECONDS),
+                        )
+                    continue
                 if found:
                     with self.db_lock:
                         outbox.mark_sent(self.conn, row.id, found)
@@ -456,20 +762,24 @@ class Coordinator:
                 continue
             try:
                 sent_msg_id = self._send(row.kind, payload)
-            except AmbiguousSendError:
+            except AmbiguousSendError as e:
+                delay = outbox.retry_delay_seconds(row.attempts)
                 with self.db_lock:
                     outbox.mark_failed_attempt(
                         self.conn, row.id,
-                        next_retry_at=_plus_seconds(now, RETRY_DELAY_SECONDS),
+                        next_retry_at=_plus_seconds(now, delay),
                         needs_reconcile=True,
+                        error=str(e),
                     )
                 continue
             except SendError as e:
                 logger.warning("outbox 行 %s 发送失败: %s", row.id, e)
+                delay = outbox.retry_delay_seconds(row.attempts)
                 with self.db_lock:
                     outbox.mark_failed_attempt(
                         self.conn, row.id,
-                        next_retry_at=_plus_seconds(now, RETRY_DELAY_SECONDS),
+                        next_retry_at=_plus_seconds(now, delay),
+                        error=str(e),
                     )
                 continue
             with self.db_lock:
@@ -491,6 +801,10 @@ class Coordinator:
         if kind in ("decision", "notify"):
             return self.sender.send_reply(
                 payload["chat_id"], payload["root"], payload["text"], mentions
+            )
+        if kind == "top_level":
+            return self.sender.send_top_level(
+                payload["chat_id"], payload["text"], mentions
             )
         if kind == "reaction":
             self.sender.add_reaction(
@@ -514,13 +828,24 @@ class Coordinator:
                     cas_update(self.conn, taskid, task.version, status="running", **fields)
                 else:
                     cas_update(self.conn, taskid, task.version, **fields)
+            elif kind == "top_level":
+                task = get_task(self.conn, taskid)
+                if task is None or task.thread_a_msg_id:
+                    return
+                cas_update(self.conn, taskid, task.version, thread_a_msg_id=sent_msg_id)
             elif kind == "relay":
                 outcome = payload.get("outcome")
                 if outcome == "completed":
                     task = get_task(self.conn, taskid)
-                    cas_update(self.conn, taskid, task.version, status="done")
+                    if task is None:
+                        return
+                    has_docs = bool(payload.get("has_docs")) or bool(task.doc_links)
+                    target = "awaiting_user_review" if has_docs else "done"
+                    cas_update(self.conn, taskid, task.version, status=target)
                 elif outcome == "escalated":
                     task = get_task(self.conn, taskid)
+                    if task is None:
+                        return
                     cas_update(self.conn, taskid, task.version, status="awaiting_decision")
         except (InvalidTransition, TaskNotFound):
             # 状态已被并发推进(如重复回投竞态):消息已发出,以登记表现状为准

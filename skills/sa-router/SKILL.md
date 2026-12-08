@@ -56,5 +56,6 @@ sactl confirm --taskid <taskid>
 ## 参考
 
 - 完成与升级协议见 sa-report。
-- 类型注册表只读来源:sa-coordinator `GET /tasks`;运维回填经 `sactl types`。
-- sactl 退出码:0=成功或重复;3=确定性拒绝(422/409);4=不可达(可重试)。
+- 类型注册表只读来源:sa-coordinator `GET /types`;任务详情经 `sactl task show <taskid>`;运维回填经 `sactl types`。
+- 拍板决策兜底转发经 `sactl decision --taskid <id> --decision "<拍板内容>"`。
+- sactl 退出码:0=成功或重复;3=确定性拒绝(401/403/404/409/422);4=不可达(可重试)。

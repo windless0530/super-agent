@@ -30,21 +30,37 @@ def _base_url(args_url: str | None) -> str:
     return (args_url or os.environ.get("SA_COORDINATOR_URL") or DEFAULT_URL).rstrip("/")
 
 
-def _post(url: str, body: dict) -> tuple[int, dict]:
+def _auth_token(role: str) -> str:
+    if role == "control":
+        return os.environ.get("SA_CONTROL_TOKEN", "")
+    return os.environ.get("SA_WORKER_TOKEN") or os.environ.get("SA_CONTROL_TOKEN", "")
+
+
+def _headers(role: str, content_type: str | None = None) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if content_type:
+        headers["Content-Type"] = content_type
+    token = _auth_token(role)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _post(url: str, body: dict, *, role: str = "worker") -> tuple[int, dict]:
     """带重试的 POST;返回 (http_status, body)。重试耗尽抛最后异常。"""
     last_exc = None
     for attempt in range(RETRIES):
         try:
             req = urllib.request.Request(
                 url, data=json.dumps(body, ensure_ascii=False).encode(),
-                headers={"Content-Type": "application/json; charset=utf-8"},
+                headers=_headers(role, "application/json; charset=utf-8"),
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=10) as resp:
                 return resp.status, json.loads(resp.read() or b"{}")
         except urllib.error.HTTPError as e:
-            # 422/409 是确定性拒绝(报文不合法/任务非 running):不重试
-            if e.code in (422, 409):
+            # 401/403/404/409/413/422 是确定性拒绝:不重试
+            if e.code in (401, 403, 404, 409, 413, 422):
                 return e.code, json.loads(e.read() or b"{}")
             last_exc = e
         except (urllib.error.URLError, OSError, TimeoutError) as e:
@@ -54,9 +70,15 @@ def _post(url: str, body: dict) -> tuple[int, dict]:
     raise last_exc
 
 
-def _get(url: str) -> dict:
-    with urllib.request.urlopen(url, timeout=10) as resp:
-        return json.loads(resp.read() or b"{}")
+def _get(url: str, *, role: str = "worker") -> tuple[int, dict]:
+    req = urllib.request.Request(url, headers=_headers(role), method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403, 404):
+            return e.code, json.loads(e.read() or b"{}")
+        raise
 
 
 def cmd_report(args) -> int:
@@ -79,7 +101,7 @@ def cmd_report(args) -> int:
     except Exception as e:  # noqa: BLE001
         print(f"sactl: 不可达 {url}: {e}", file=sys.stderr)
         return 4
-    if status in (422, 409):
+    if status in (401, 403, 404, 409, 413, 422):
         print(f"sactl: 被拒绝: {body.get('error') or body.get('reason')}", file=sys.stderr)
         return 3
     print(json.dumps(body, ensure_ascii=False))
@@ -89,10 +111,13 @@ def cmd_report(args) -> int:
 def cmd_task(args) -> int:
     url = _base_url(args.url) + f"/tasks?taskid={args.taskid}"
     try:
-        body = _get(url)
+        status, body = _get(url, role="worker")
     except Exception as e:  # noqa: BLE001
         print(f"sactl: 不可达 {url}: {e}", file=sys.stderr)
         return 4
+    if status in (401, 403, 404):
+        print(f"sactl: 被拒绝: {body.get('error') or status}", file=sys.stderr)
+        return 3
     print(json.dumps(body, ensure_ascii=False, indent=2))
     return 0
 
@@ -109,11 +134,11 @@ def cmd_ingest(args) -> int:
         body["sender_open_id"] = args.sender_open_id
     url = _base_url(args.url) + "/ingest"
     try:
-        status, resp = _post(url, body)
+        status, resp = _post(url, body, role="control")
     except Exception as e:  # noqa: BLE001
         print(f"sactl: 不可达 {url}: {e}", file=sys.stderr)
         return 4
-    if status in (422, 409):
+    if status in (401, 403, 409, 413, 422):
         print(f"sactl: 被拒绝: {resp.get('error') or resp.get('reason')}", file=sys.stderr)
         return 3
     print(json.dumps(resp, ensure_ascii=False))
@@ -135,11 +160,11 @@ def cmd_route(args) -> int:
     body = {"taskid": args.taskid, **verdict}
     url = _base_url(args.url) + "/route"
     try:
-        status, resp = _post(url, body)
+        status, resp = _post(url, body, role="control")
     except Exception as e:  # noqa: BLE001
         print(f"sactl: 不可达 {url}: {e}", file=sys.stderr)
         return 4
-    if status in (422, 409):
+    if status in (401, 403, 409, 413, 422):
         print(f"sactl: 被拒绝: {resp.get('error') or resp.get('reason')}", file=sys.stderr)
         return 3
     print(json.dumps(resp, ensure_ascii=False))
@@ -150,11 +175,29 @@ def cmd_confirm(args) -> int:
     """确认 awaiting_go 任务并派单;重复确认幂等。"""
     url = _base_url(args.url) + "/confirm"
     try:
-        status, resp = _post(url, {"taskid": args.taskid})
+        status, resp = _post(url, {"taskid": args.taskid}, role="control")
     except Exception as e:  # noqa: BLE001
         print(f"sactl: 不可达 {url}: {e}", file=sys.stderr)
         return 4
-    if status in (422, 409):
+    if status in (401, 403, 409, 413, 422):
+        print(f"sactl: 被拒绝: {resp.get('error') or resp.get('reason')}", file=sys.stderr)
+        return 3
+    print(json.dumps(resp, ensure_ascii=False))
+    return 0
+
+
+def cmd_decision(args) -> int:
+    """将 thread A 拍板决策转发至工场话题(awaiting_decision → running)。"""
+    body = {"taskid": args.taskid, "decision": args.decision}
+    if args.message_id:
+        body["message_id"] = args.message_id
+    url = _base_url(args.url) + "/decision"
+    try:
+        status, resp = _post(url, body, role="control")
+    except Exception as e:  # noqa: BLE001
+        print(f"sactl: 不可达 {url}: {e}", file=sys.stderr)
+        return 4
+    if status in (401, 403, 409, 413, 422):
         print(f"sactl: 被拒绝: {resp.get('error') or resp.get('reason')}", file=sys.stderr)
         return 3
     print(json.dumps(resp, ensure_ascii=False))
@@ -162,7 +205,6 @@ def cmd_confirm(args) -> int:
 
 
 def _types_conn(db_path: str | None):
-    import os
     import sqlite3
     path = db_path or os.environ.get("SA_DB") or "registry/tasks.db"
     if not os.path.exists(path):
@@ -170,17 +212,45 @@ def _types_conn(db_path: str | None):
         raise SystemExit(4)
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 
 def cmd_types(args) -> int:
-    """类型注册表运维:set-group 回填群、set-member 回填 mention 令牌、show 查看。"""
+    """类型注册表运维:优先走 HTTP 单写者接口;显式传 --db 时支持离线初始化。"""
     if args.action == "set-group" and not (args.arg1 and args.arg2):
         print("sactl: set-group 需要 <type_code> <chat_id>", file=sys.stderr)
         return 3
     if args.action == "set-member" and not (args.arg1 and args.arg2):
         print("sactl: set-member 需要 <role> <mention>", file=sys.stderr)
         return 3
+    use_http = bool(args.url or (not args.db and os.environ.get("SA_COORDINATOR_URL")))
+    if use_http:
+        base = _base_url(args.url)
+        try:
+            if args.action == "show":
+                status, resp = _get(base + "/types", role="worker")
+                if status in (401, 403, 404):
+                    print(f"sactl: 被拒绝: {resp.get('error') or status}", file=sys.stderr)
+                    return 3
+                print(json.dumps(resp.get("types", []), ensure_ascii=False, indent=2))
+                return 0
+            payload = (
+                {"action": "set-group", "type_code": args.arg1, "chat_id": args.arg2}
+                if args.action == "set-group"
+                else {"action": "set-member", "role": args.arg1, "mention": args.arg2}
+            )
+            status, resp = _post(base + "/types", payload, role="control")
+        except Exception as e:  # noqa: BLE001
+            print(f"sactl: 不可达 {base}/types: {e}", file=sys.stderr)
+            return 4
+        if status in (401, 403, 409, 413, 422):
+            print(f"sactl: 被拒绝: {resp.get('error') or resp.get('reason')}", file=sys.stderr)
+            return 3
+        print(f"ok: {args.arg1} -> {args.arg2}")
+        return 0
     conn = _types_conn(args.db)
     try:
         if args.action == "set-group":
@@ -205,12 +275,12 @@ def cmd_types(args) -> int:
             return 0
         # show
         rows = []
+        members = {m["role"]: m["mention"] for m in conn.execute(
+            "SELECT role, mention FROM role_members")}
         for r in conn.execute(
             "SELECT type_code, name, group_chat_id, roles, rounds_limit,"
             " needs_doc, can_dev, enabled FROM task_types ORDER BY type_code"
         ):
-            members = {m["role"]: m["mention"] for m in conn.execute(
-                "SELECT role, mention FROM role_members")}
             row = dict(r)
             row["roles"] = json.loads(row["roles"])
             row["members"] = {k: v for k, v in members.items()
@@ -234,11 +304,11 @@ def cmd_clarified(args) -> int:
         body["root_msg_id"] = args.root_msg_id
     url = _base_url(args.url) + "/clarified"
     try:
-        status, resp = _post(url, body)
+        status, resp = _post(url, body, role="control")
     except Exception as e:  # noqa: BLE001
         print(f"sactl: 不可达 {url}: {e}", file=sys.stderr)
         return 4
-    if status in (422, 409):
+    if status in (401, 403, 409, 413, 422):
         print(f"sactl: 被拒绝: {resp.get('error') or resp.get('reason')}", file=sys.stderr)
         return 3
     print(json.dumps(resp, ensure_ascii=False))
@@ -286,6 +356,13 @@ def main(argv=None) -> int:
     p.add_argument("--url")
     p.set_defaults(func=cmd_confirm)
 
+    p = sub.add_parser("decision", help="提交 awaiting_decision 拍板决策并转发工场")
+    p.add_argument("--taskid", required=True)
+    p.add_argument("--decision", required=True)
+    p.add_argument("--message-id")
+    p.add_argument("--url")
+    p.set_defaults(func=cmd_decision)
+
     p = sub.add_parser("clarified", help="澄清答复上报(可再路由或转新任务)")
     p.add_argument("--taskid", required=True)
     p.add_argument("--answer", required=True)
@@ -297,13 +374,14 @@ def main(argv=None) -> int:
     p.add_argument("--url")
     p.set_defaults(func=cmd_clarified)
 
-    p = sub.add_parser("types", help="类型注册表运维(本地库)")
+    p = sub.add_parser("types", help="类型注册表运维(优先 HTTP,显式 --db 走本地库)")
     p.add_argument("action", choices=["set-group", "set-member", "show"])
     p.add_argument("arg1", nargs="?",
                    help="set-group=type_code / set-member=role")
     p.add_argument("arg2", nargs="?",
                    help="set-group=chat_id / set-member=mention(ou_xxx:显示名)")
-    p.add_argument("--db", help="registry/tasks.db 路径(默认环境变量 SA_DB)")
+    p.add_argument("--db", help="离线本地 registry/tasks.db 路径")
+    p.add_argument("--url", help="coordinator HTTP 地址")
     p.set_defaults(func=cmd_types)
 
     args = parser.parse_args(argv)
