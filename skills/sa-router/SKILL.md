@@ -27,11 +27,12 @@ sactl ingest --message-id <om_xxx> --chat-id <oc_xxx> --root-msg-id <om_root> --
 
 ```bash
 sactl route --taskid <taskid> --json '<verdict>'
-# 明确时响应 state=awaiting_go:结论卡已入队,尚未派单
+# 调研类(RD/RS,auto_dispatch=1)直接 state=running 自动派单并回执
+# 开发类(DEV,auto_dispatch=0)响应 state=awaiting_go:结论卡已入队,尚未派单
 # 歧义时 state=clarifying;409 not_routeable=已处理,勿盲目重试
 ```
 
-4. 明确 verdict 后,提醒用户在对应 thread A 回「开工」。**不要直接派单**。
+4. 开发类(`DEV`)明确 verdict 后,提醒用户在对应 thread A 回「开工」;调研类(`RD/RS`)已自动派单。**禁止绕过 DEV 的 `awaiting_go` 门禁**。
 5. 澄清答复经 `sactl clarified --taskid <id> --answer "<原文>" --message-id <om_xxx>` 记录;若确属新任务,加 `--new-task --chat-id <oc> --root-msg-id <om_root>` 后对新 taskid 重新判定。
 
 ## 确认派单

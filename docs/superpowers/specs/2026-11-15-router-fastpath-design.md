@@ -7,8 +7,11 @@
 ## 目标
 
 1. 用户消息发出后 **≤5 秒**看到 Get 表情(确定性层,无 LLM)。
-2. 意图判定正常路径 **≤10 秒**出结论卡(deepseek-flash 直连,固定 prompt)。
-3. 派单前有**用户确认门**:router 出「理解 + 执行计划」卡,用户在对应 thread A 回「开工」才 dispatch。
+2. 意图判定正常路径 **≤10 秒**完成路由(deepseek-flash 直连,固定 prompt)。
+3. **差异化派单门禁(2026-12-09 修订)**:
+   - **调研类任务(`RD` / `RS`,`task_types.auto_dispatch=1`)**:明确 verdict 后**直接自动派单**至调研工场开话题,并在 thread A 回执已派单,不再要求用户多说一次「开工」;
+   - **开发类任务(`DEV`,`task_types.auto_dispatch=0`)**:保留 `awaiting_go` 开工确认门禁,出「理解 + 执行计划」结论卡,等用户在对应 thread A 显式回复「开工」才派单;
+   - **调研转开发**:方案完成回投(`awaiting_user_review` / `done`)后,用户在调研 thread A 显式回复「**开工**」,创建**独立开发任务(`DEV`,关联 `parent_task_id`、继承方案文档、另开独立 thread A)**并立即派单至开发工场(与原调研任务完全分开);若回复「开始实现/转开发」,则创建独立 `DEV` 任务停在 `awaiting_go` 等待「开工」。
 4. 种子话题在话题列表可见(用飞书原生 text 消息,不用 botmux 卡片)。
 
 ## 非目标(本期不做)
@@ -29,12 +32,14 @@
      ├─ 绑定 awaiting_go + 其他文字   → 修改原任务,重新 verdict
      └─ 无绑定新消息                  → 新任务 verdict
  → verdict(coordinator 内直连 deepseek-flash,固定 system prompt + 规范上下文)
-     ├─ 歧义 → 澄清问题 relay(thread A)
-     └─ 明确 → 结论卡 relay + 状态 awaiting_go
- → 用户在对应 thread A 回「开工」→ dispatch(现有 outbox 种子路径)→ 工场话题
+     ├─ 歧义 → 澄清问题 relay(thread A,状态 clarifying)
+     ├─ 明确且 auto_dispatch=1(RD/RS) → 直接 running + dispatch 种子至调研工场 + thread A 已派单回执
+     └─ 明确且 auto_dispatch=0(DEV)   → 结论卡 relay + 状态 awaiting_go
+ → 用户在 DEV 话题回「开工」→ dispatch(现有 outbox 种子路径)→ 开发工场话题
+ → 调研完成(awaiting_user_review/done)后用户在调研 thread A 回「开工」→ 派生独立 DEV 任务(独立 thread A)并立即派单开发工场
 ```
 
-router 的 botmux Claude 会话退出 happy path,仅保留日常寒暄与异常恢复兜底;无论经新 `/inbox` 还是旧 `/route`,明确 verdict 都只能到 `awaiting_go`,不能绕过确认门。
+router 的 botmux Claude 会话退出 happy path 并已停用(外发统一走 `lark-cli --profile sa-router`);`auto_dispatch` 由 `task_types` 配置控制:`RD/RS` 路由后直接自动派单,`DEV` 严格经 `awaiting_go` 开工确认门。
 
 ## 组件与接口
 

@@ -58,40 +58,38 @@ def test_send_seed_uses_native_text_profile_and_mentions(monkeypatch, sender):
     assert argv.count("--chat-id") == 1
 
 
-def test_send_top_level_builds_p0_verified_command(monkeypatch, sender):
+def test_send_top_level_uses_native_lark_cli_by_default(monkeypatch, sender):
+    monkeypatch.delenv("SA_SEND_CMD", raising=False)
     calls = _patch_run(
         monkeypatch,
-        lambda argv: FakeCompleted(stdout='{"messageId": "om_9"}'),
+        lambda argv: FakeCompleted(stdout='{"ok":true,"data":{"message_id":"om_9"}}'),
     )
     msg_id = sender.send_top_level("oc_g", "种子文本", mentions=("ou_design:设计",))
     argv = calls[0]
     assert msg_id == "om_9"
-    assert argv[:2] == ["botmux", "send"]
-    assert "--bot" not in argv  # botmux 3.59.10 send 不支持 --bot
-    assert "--text" not in argv  # 正文是位置参数
-    assert "--chat-id" in argv and "oc_g" in argv
-    assert "--top-level" in argv
-    assert "种子文本" in argv
-    assert "--mention" in argv and "ou_design:设计" in argv
-    assert "--no-mention" not in argv
+    assert argv[:5] == ["lark-cli", "--profile", "sa-router", "im", "+messages-send"]
+    assert argv[argv.index("--chat-id") + 1] == "oc_g"
+    assert '<at user_id="ou_design">设计</at>' in argv[argv.index("--text") + 1]
+    assert "--session-id" not in argv
 
 
-def test_send_reply_uses_into_for_historical_thread(monkeypatch, sender):
+def test_send_reply_uses_native_lark_cli_reply_in_thread(monkeypatch, sender):
+    monkeypatch.delenv("SA_REPLY_CMD", raising=False)
     calls = _patch_run(
         monkeypatch,
-        lambda argv: FakeCompleted(stdout='{"messageId": "om_r"}'),
+        lambda argv: FakeCompleted(stdout='{"ok":true,"data":{"message_id":"om_r"}}'),
     )
-    msg_id = sender.send_reply("oc_g", "om_root", "回投文本")
+    msg_id = sender.send_reply("oc_g", "om_root", "回投文本", mentions=("ou_design:设计",))
     assert msg_id == "om_r"
     argv = calls[0]
-    assert "--into" in argv and "om_root" in argv
-    assert "--reply-to" not in argv
-    assert "--chat-id" not in argv  # --into 不可与 --chat-id 混用
-    assert "回投文本" in argv and "--text" not in argv
-    assert "--no-mention" in argv
+    assert argv[:5] == ["lark-cli", "--profile", "sa-router", "im", "+messages-reply"]
+    assert argv[argv.index("--message-id") + 1] == "om_root"
+    assert "--reply-in-thread" in argv
+    assert '<at user_id="ou_design">设计</at>' in argv[argv.index("--text") + 1]
 
 
-def test_send_uses_explicit_session_when_configured(monkeypatch, sender):
+def test_send_uses_explicit_session_when_botmux_template_configured(monkeypatch, sender):
+    monkeypatch.setenv("SA_SEND_CMD", "botmux send --chat-id {chat_id} {text}")
     monkeypatch.setenv("SA_BOTMUX_SESSION_ID", "session-full-uuid")
     calls = _patch_run(
         monkeypatch,
@@ -107,11 +105,11 @@ def test_send_reply_does_not_inherit_top_level_chat_id(monkeypatch, sender):
     monkeypatch.delenv("SA_REPLY_CMD", raising=False)
     calls = _patch_run(
         monkeypatch,
-        lambda argv: FakeCompleted(stdout='{"messageId": "om_r"}'),
+        lambda argv: FakeCompleted(stdout='{"ok":true,"data":{"message_id":"om_r"}}'),
     )
     sender.send_reply("oc_g", "om_root", "回投文本")
     argv = calls[0]
-    assert "--into" in argv and "om_root" in argv
+    assert "--message-id" in argv and "om_root" in argv
     assert "--chat-id" not in argv
 
 

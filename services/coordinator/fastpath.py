@@ -92,7 +92,7 @@ class Fastpath:
                 or (prepared.action in ("confirm", "cancel") and task.status == "awaiting_go")
                 or (prepared.action == "decision" and task.status == "awaiting_decision")
                 or (prepared.action == "accept" and task.status == "awaiting_user_review")
-                or (prepared.action == "derive_dev"
+                or (prepared.action in ("derive_dev", "derive_dev_go")
                     and task.status in ("awaiting_user_review", "done"))
             )
             if not retryable:
@@ -130,7 +130,7 @@ class Fastpath:
             return {"ok": True, "action": "accept", "taskid": prepared.taskid,
                     "duplicate": prepared.duplicate, **result}
 
-        if prepared.action == "derive_dev":
+        if prepared.action in ("derive_dev", "derive_dev_go"):
             with self.db_lock:
                 try:
                     result = self.co.derive_dev_task(
@@ -140,6 +140,7 @@ class Fastpath:
                         text=event["text"],
                         chat_id=event["chat_id"],
                         root_msg_id=event["root_msg_id"],
+                        auto_confirm=(prepared.action == "derive_dev_go"),
                     )
                 except ConfirmRejected as e:
                     reason = e.body.get("reason")
@@ -161,7 +162,7 @@ class Fastpath:
                     return {"ok": True, "action": "get", "taskid": prepared.taskid,
                             "duplicate": prepared.duplicate, "reason": reason}
             self.wake_outbox()
-            return {"ok": True, "action": "derive_dev", "duplicate": prepared.duplicate, **result}
+            return {"ok": True, "action": prepared.action, "duplicate": prepared.duplicate, **result}
 
         if prepared.action == "get":
             if not prepared.duplicate:
@@ -212,10 +213,14 @@ class Fastpath:
         if task.status == "awaiting_user_review":
             if text in _ACCEPT_WORDS:
                 return "accept"
+            if text == "开工":
+                return "derive_dev_go"
             if any(k in text for k in _DERIVE_DEV_KEYWORDS):
                 return "derive_dev"
             return "control"
         if task.status == "done":
+            if text == "开工":
+                return "derive_dev_go"
             if any(k in text for k in _DERIVE_DEV_KEYWORDS):
                 return "derive_dev"
             return "control"
@@ -240,7 +245,8 @@ class Fastpath:
                     taskid = bound.taskid
                     bind_taskid(self.co.conn, f"msg:{event['message_id']}", taskid,
                                 commit=False)
-                    if kind in ("confirm", "cancel", "decision", "accept", "derive_dev"):
+                    if kind in ("confirm", "cancel", "decision", "accept",
+                                "derive_dev", "derive_dev_go"):
                         action = kind
                         react = True
                     elif kind == "revise":
@@ -318,7 +324,8 @@ class Fastpath:
         action = {
             "task": "ingest", "revise": "ingest", "clarify": "clarified",
             "confirm": "confirm", "cancel": "cancel", "decision": "decision",
-            "accept": "accept", "derive_dev": "derive_dev", "control": "get",
+            "accept": "accept", "derive_dev": "derive_dev",
+            "derive_dev_go": "derive_dev_go", "control": "get",
         }.get(kind, "get")
         if task is not None and task.status == "received":
             action = "clarified" if kind == "clarify" else "ingest"

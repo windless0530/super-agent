@@ -304,6 +304,14 @@ class Coordinator:
             disputes = payload_data.get("disputes") or []
             if event["outcome"] == "escalated" and disputes:
                 relay_text += "\n" + _format_disputes(disputes)
+            elif event["outcome"] == "completed" and merged_docs:
+                tmeta = self.conn.execute(
+                    "SELECT can_dev FROM task_types WHERE type_code=?", (task.type,)
+                ).fetchone()
+                if tmeta and tmeta["can_dev"]:
+                    relay_text += "\n后续操作:可在文档直接评论;回「验收」归档;回「开工」将创建独立开发任务并派单至开发工场。"
+                else:
+                    relay_text += "\n后续操作:可在文档直接评论;回「验收」归档完成。"
             outbox.enqueue(
                 self.conn, taskid=task.taskid, kind="relay",
                 payload={
@@ -472,10 +480,15 @@ class Coordinator:
         text: str,
         chat_id: str,
         root_msg_id: str,
+        auto_confirm: bool = False,
     ) -> dict:
-        """从已完成的调研任务派生关联 parent_task_id 的 DEV 任务,开独立 thread A 待确认。"""
+        """从已完成调研任务派生独立 DEV 任务(关联 parent_task_id,独立 thread A)。
+
+        - auto_confirm=True(用户在调研 thread A 显式回复「开工」):直接 running + 派单开发工场;
+        - auto_confirm=False(用户回复「开始实现/转开发」):进入 awaiting_go,等在新 DEV 话题回「开工」。
+        """
         import json
-        from .seed import render_verdict
+        from .seed import render_dispatched_notice, render_seed, render_verdict
 
         parent = get_task(self.conn, parent_taskid)
         if parent is None:
@@ -497,6 +510,7 @@ class Coordinator:
         dev_title = f"实现:{parent.title}"[:60]
         docs_line = ("\n关联方案文档:\n" + "\n".join(parent.doc_links)) if parent.doc_links else ""
         context_text = f"基于调研任务 [{parent.taskid}] {parent.title} 开始开发实现。{docs_line}\n用户补充: {text}"
+        target_state = "running" if auto_confirm else "awaiting_go"
         try:
             child = create_task(
                 self.conn,
@@ -512,7 +526,7 @@ class Coordinator:
             )
             child = cas_update(
                 self.conn, child.taskid, child.version,
-                status="awaiting_go",
+                status=target_state,
                 doc_links=list(parent.doc_links),
                 commit=False,
             )
@@ -524,13 +538,42 @@ class Coordinator:
                     decisions=list(parent.decisions) + [{"text": f"转开发:{child.taskid}"}],
                     commit=False,
                 )
-            verdict_text = render_verdict(
-                taskid=child.taskid, title=dev_title, type_name=dtrow["name"],
-                roles=roles, rounds_limit=dtrow["rounds_limit"], context=context_text,
-            )
+            if auto_confirm:
+                mention_rows = {
+                    r["role"]: r["mention"]
+                    for r in self.conn.execute("SELECT role, mention FROM role_members")
+                }
+                mentions = tuple(mention_rows.get(role, role) for role in roles)
+                self.dispatch(
+                    child.taskid,
+                    seed_text=render_seed(
+                        taskid=child.taskid, title=dev_title, type_name=dtrow["name"],
+                        roles=roles, rounds_limit=dtrow["rounds_limit"],
+                        brief=context_text,
+                    ),
+                    mentions=mentions,
+                    commit=False,
+                )
+                top_text = render_dispatched_notice(
+                    taskid=child.taskid, title=dev_title, type_name=dtrow["name"],
+                    roles=roles, rounds_limit=dtrow["rounds_limit"], context=context_text,
+                )
+                parent_reply = (
+                    f"已基于 [{parent.taskid}] 创建独立开发任务 [{child.taskid}] 并派单至开发工场，"
+                    "后续进展将在新话题同步。"
+                )
+            else:
+                top_text = render_verdict(
+                    taskid=child.taskid, title=dev_title, type_name=dtrow["name"],
+                    roles=roles, rounds_limit=dtrow["rounds_limit"], context=context_text,
+                )
+                parent_reply = (
+                    f"已基于 [{parent.taskid}] 派生独立开发任务 [{child.taskid}]，"
+                    "请在新话题下回复「开工」确认派单。"
+                )
             outbox.enqueue(
                 self.conn, taskid=child.taskid, kind="top_level",
-                payload={"chat_id": chat_id, "text": verdict_text},
+                payload={"chat_id": chat_id, "text": top_text},
                 commit=False,
             )
             outbox.enqueue(
@@ -538,7 +581,7 @@ class Coordinator:
                 payload={
                     "chat_id": chat_id,
                     "root": root_msg_id,
-                    "text": f"已基于 [{parent.taskid}] 派生开发任务 [{child.taskid}]，请在新话题下回复「开工」确认派单。",
+                    "text": parent_reply,
                     "outcome": None,
                 },
                 commit=False,
@@ -548,7 +591,7 @@ class Coordinator:
             self.conn.rollback()
             raise
         return {"ok": True, "taskid": child.taskid, "parent_task_id": parent.taskid,
-                "state": "awaiting_go"}
+                "state": target_state}
 
     def set_clarifying(self, taskid: str, question: str, *, top_level: bool = False) -> None:
         """单事务:received → clarifying + 澄清问题入队。"""

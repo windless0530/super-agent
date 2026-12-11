@@ -55,13 +55,11 @@ def test_clarified_returns_task_to_received(server):
     assert task["status"] == "received"
     decisions = json.loads(task["decisions"])
     assert decisions[-1]["text"] == "验收:重连成功率 > 99%"
-    # 回到 received 后可以再次 /route 派单
+    # 回到 received 后可以再次 /route 派单(RD 自动派单直接 running)
     status, body = _post(url, "/route", {
         "taskid": taskid, "ambiguous": False,
         "task_type": "RD", "title": "支付重连方案调研",
     })
-    assert status == 200 and body["state"] == "awaiting_go"
-    status, body = _post(url, "/confirm", {"taskid": taskid})
     assert status == 200 and body["state"] == "running"
 
 

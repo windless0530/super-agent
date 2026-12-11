@@ -95,21 +95,22 @@ def test_lark_reader_command_and_success_envelope(monkeypatch):
         captured["kwargs"] = kwargs
         return SimpleNamespace(returncode=0, stdout=json.dumps({
             "ok": True,
-            "data": {"messages": [raw_message()], "has_more": False},
+            "data": {"items": [raw_message()], "has_more": False},
         }), stderr="")
 
     monkeypatch.setattr(iw.subprocess, "run", run)
     page = iw.LarkCliMessageReader().list_messages(
         "oc_control", iso_second(), page_token="next page",
     )
-    assert page["messages"][0]["message_id"] == "om_1"
+    assert page["items"][0]["message_id"] == "om_1"
     argv = captured["argv"]
-    assert argv[:5] == ["lark-cli", "--profile", "sa-router", "im", "+chat-messages-list"]
-    assert "--order" in argv and argv[argv.index("--order") + 1] == "asc"
-    assert "--no-reactions" in argv
-    assert argv[argv.index("--chat-id") + 1] == "oc_control"
-    assert argv[argv.index("--start") + 1] == iso_second()
-    assert argv[argv.index("--page-token") + 1] == "next page"
+    assert argv[:6] == ["lark-cli", "--profile", "sa-router", "api", "GET", "/open-apis/im/v1/messages"]
+    params = json.loads(argv[argv.index("--params") + 1])
+    assert params["container_id_type"] == "chat"
+    assert params["container_id"] == "oc_control"
+    assert params["start_time"] == "1800000000"
+    assert params["sort_type"] == "ByCreateTimeAsc"
+    assert params["page_token"] == "next page"
     assert captured["kwargs"]["timeout"] == 30
 
 
@@ -120,17 +121,35 @@ def test_thread_reader_uses_ascending_paged_shortcut(monkeypatch):
     def run(argv, **kwargs):
         calls.append(argv)
         return SimpleNamespace(returncode=0, stdout=json.dumps({
-            "ok": True, "data": {"messages": [], "has_more": False},
+            "ok": True, "data": {"items": [], "has_more": False},
         }), stderr="")
 
     monkeypatch.setattr(iw.subprocess, "run", run)
     iw.LarkCliMessageReader().list_thread_messages("omt_1", "cursor 2")
     argv = calls[0]
-    assert argv[:5] == ["lark-cli", "--profile", "sa-router", "im", "+threads-messages-list"]
-    assert argv[argv.index("--thread") + 1] == "omt_1"
-    assert argv[argv.index("--order") + 1] == "asc"
-    assert argv[argv.index("--page-token") + 1] == "cursor 2"
-    assert "--no-reactions" in argv
+    assert argv[:6] == ["lark-cli", "--profile", "sa-router", "api", "GET", "/open-apis/im/v1/messages"]
+    params = json.loads(argv[argv.index("--params") + 1])
+    assert params["container_id_type"] == "thread"
+    assert params["container_id"] == "omt_1"
+    assert params["sort_type"] == "ByCreateTimeAsc"
+    assert params["page_token"] == "cursor 2"
+
+
+def test_normalize_raw_openapi_body_content_and_ms_timestamp():
+    iw = load_module()
+    raw = {
+        "message_id": "om_api_1",
+        "msg_type": "text",
+        "body": {"content": json.dumps({"text": "字节今晚的全员邮件应该如何解读"}, ensure_ascii=False)},
+        "create_time": "1796739981358",
+        "sender": {"id": "ou_u1", "sender_type": "user"},
+        "deleted": False,
+    }
+    ev = iw.normalize_message(raw, ("ou_router",))
+    assert ev["message_id"] == "om_api_1"
+    assert ev["text"] == "字节今晚的全员邮件应该如何解读"
+    assert ev["sender_open_id"] == "ou_u1"
+    assert ev["_create_time"].startswith("2026-12-08T14:26:21.358")
 
 
 def test_lark_reader_rejects_error_envelope(monkeypatch):

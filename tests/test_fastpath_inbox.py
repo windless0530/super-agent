@@ -17,11 +17,12 @@ from tests.test_coordinator import FakeSender
 
 
 CLEAR_RD = {"ambiguous": False, "task_type": "RD", "title": "支付重连调研"}
+CLEAR_DEV = {"ambiguous": False, "task_type": "DEV", "title": "支付重连开发"}
 
 
 class FakeVerdict:
     def __init__(self, results=None, events=None):
-        self.results = list(results or [CLEAR_RD])
+        self.results = list(results or [CLEAR_DEV])
         self.calls = []
         self.events = events
 
@@ -40,7 +41,7 @@ def server(tmp_path):
     conn = db.connect(str(tmp_path / "tasks.db"))
     db.init_schema(conn)
     db.seed_task_types(conn)
-    conn.execute("UPDATE task_types SET group_chat_id='oc_g' WHERE type_code='RD'")
+    conn.execute("UPDATE task_types SET group_chat_id='oc_g' WHERE type_code IN ('RD', 'RS', 'DEV')")
     conn.commit()
     sender = FakeSender()
     co = Coordinator(conn, sender)
@@ -154,7 +155,7 @@ class monkeypatch_context:
 
 def test_llm_failure_503_then_same_message_resumes(server):
     url, co, sender, verdict, _ = server
-    verdict.results = [VerdictError("down"), CLEAR_RD]
+    verdict.results = [VerdictError("down"), CLEAR_DEV]
     status, _ = _inbox(url, _event("om_retry"))
     assert status == 503
     taskid = co.conn.execute("SELECT taskid FROM tasks").fetchone()[0]
@@ -271,7 +272,7 @@ def test_clarification_answer_is_merged_and_rerouted(server):
     url, co, _, verdict, _ = server
     verdict.results = [
         {"ambiguous": True, "clarify_question": "验收标准?"},
-        {**CLEAR_RD, "is_new_task": False},
+        {**CLEAR_DEV, "is_new_task": False},
     ]
     _, created = _inbox(url, _event("om_clarify", text="调研重连"))
     taskid = created["taskid"]
@@ -291,16 +292,16 @@ def test_clarification_new_task_gets_independent_thread_root(server):
     url, co, _, verdict, _ = server
     verdict.results = [
         {"ambiguous": True, "clarify_question": "要做什么?"},
-        {**CLEAR_RD, "is_new_task": True},
+        {**CLEAR_DEV, "is_new_task": True},
     ]
     _, created = _inbox(url, _event("om_old", text="我想开发一个"))
     old_taskid = created["taskid"]
-    status, body = _inbox(url, _event("om_new_task", "om_old", "调研支付重连"))
+    status, body = _inbox(url, _event("om_new_task", "om_old", "开发支付重连"))
     assert status == 200 and body["taskid"] != old_taskid
     assert get_task(co.conn, old_taskid).status == "clarifying"
     new_task = get_task(co.conn, body["taskid"])
     assert new_task.status == "awaiting_go"
-    assert new_task.title == "支付重连调研"
+    assert new_task.title == "支付重连开发"
     # 新任务经 top_level 独立开话题,发送后回填真实 thread_a_msg_id(不与原话题串单)
     co.process_due_outbox()
     new_task = get_task(co.conn, body["taskid"])
@@ -316,13 +317,13 @@ def test_clarification_new_task_gets_independent_thread_root(server):
 
 def test_awaiting_go_modification_uses_accumulated_context(server):
     url, co, _, verdict, _ = server
-    _, created = _inbox(url, _event("om_modify_root", text="调研重连"))
+    _, created = _inbox(url, _event("om_modify_root", text="开发重连"))
     taskid = created["taskid"]
-    verdict.results = [{**CLEAR_RD, "title": "支付重连可靠性调研"}]
+    verdict.results = [{**CLEAR_DEV, "title": "支付重连可靠性开发"}]
     status, body = _inbox(url, _event("om_modify", "om_modify_root", "补充验收 99%"))
     assert status == 200 and body["action"] == "ingest"
     task = get_task(co.conn, taskid)
-    assert task.status == "awaiting_go" and task.title == "支付重连可靠性调研"
+    assert task.status == "awaiting_go" and task.title == "支付重连可靠性开发"
     assert task.decisions[-1]["text"] == "补充验收 99%"
     assert verdict.calls[-1]["mode"] == "task"
     assert "澄清/修改 1: 补充验收 99%" in verdict.calls[-1]["context"]

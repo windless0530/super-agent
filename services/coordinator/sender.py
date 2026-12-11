@@ -18,8 +18,14 @@ from typing import Protocol, runtime_checkable
 
 logger = logging.getLogger("coordinator")
 
-DEFAULT_SEND_CMD = "botmux send --chat-id {chat_id} {text}"
-DEFAULT_REPLY_CMD = "botmux send --into {root} {text}"
+DEFAULT_SEND_CMD = (
+    "lark-cli --profile sa-router im +messages-send --chat-id {chat_id} "
+    "--msg-type text --text {text} --as bot"
+)
+DEFAULT_REPLY_CMD = (
+    "lark-cli --profile sa-router im +messages-reply --message-id {root} "
+    "--reply-in-thread --msg-type text --text {text} --as bot"
+)
 DEFAULT_SEED_SEND_CMD = (
     "lark-cli --profile sa-router im +messages-send --chat-id {chat_id} "
     "--msg-type text --text {text} --as bot"
@@ -29,15 +35,15 @@ DEFAULT_REACTION_CMD = (
     "--data {reaction_body} --as bot"
 )
 DEFAULT_PROBE_CHAT_CMD = (
-    "lark-cli --profile sa-router im +chat-messages-list --chat-id {chat_id} "
-    "--order desc --page-size 20 --no-reactions --as bot"
+    "lark-cli --profile sa-router api GET /open-apis/im/v1/messages "
+    "--params {params_json} --as bot"
 )
 DEFAULT_PROBE_MSG_CMD = (
-    "lark-cli --profile sa-router im +messages-get --message-id {message_id} --as bot"
+    "lark-cli --profile sa-router api GET /open-apis/im/v1/messages/{message_id} --as bot"
 )
 DEFAULT_PROBE_THREAD_CMD = (
-    "lark-cli --profile sa-router im +threads-messages-list --thread {thread_id} "
-    "--order desc --page-size 20 --no-reactions --as bot"
+    "lark-cli --profile sa-router api GET /open-apis/im/v1/messages "
+    "--params {params_json} --as bot"
 )
 
 _TIMEOUT_SECONDS = 30
@@ -105,9 +111,37 @@ class LarkCliSender:
     def _template(self, env_key: str, default: str) -> str:
         return os.environ.get(env_key, default)
 
+    @staticmethod
+    def _clean_env() -> dict[str, str]:
+        env = dict(os.environ)
+        env["LARKSUITE_CLI_NO_UPDATE_NOTIFIER"] = "1"
+        env["LARKSUITE_CLI_NO_SKILLS_NOTIFIER"] = "1"
+        return env
+
+    @staticmethod
+    def _is_lark_cli(template: str) -> bool:
+        parts = shlex.split(template)
+        return bool(parts and os.path.basename(parts[0]) == "lark-cli")
+
+    @staticmethod
+    def _format_native_mentions(text: str, mentions: tuple[str, ...]) -> str:
+        if not mentions:
+            return text
+        mention_text = []
+        for mention in mentions:
+            open_id, sep, name = mention.partition(":")
+            if sep and open_id.startswith("ou_") and name:
+                mention_text.append(f'<at user_id="{open_id}">{name}</at>')
+            else:
+                mention_text.append(f"@{mention}")
+        return text + "\n" + " ".join(mention_text)
+
     def _run(self, argv: list[str]) -> str:
         try:
-            proc = subprocess.run(argv, capture_output=True, text=True, timeout=_TIMEOUT_SECONDS)
+            proc = subprocess.run(
+                argv, capture_output=True, text=True, timeout=_TIMEOUT_SECONDS,
+                env=self._clean_env(),
+            )
         except subprocess.TimeoutExpired as e:
             raise AmbiguousSendError(argv, -1, f"timeout after {_TIMEOUT_SECONDS}s") from e
         except OSError as e:
@@ -159,14 +193,7 @@ class LarkCliSender:
         self, chat_id: str, text: str, mentions: tuple[str, ...] = ()
     ) -> str:
         """工场种子用原生 text,保证话题列表标题可见;不带 botmux 参数。"""
-        mention_text = []
-        for mention in mentions:
-            open_id, sep, name = mention.partition(":")
-            if sep and open_id.startswith("ou_") and name:
-                mention_text.append(f'<at user_id="{open_id}">{name}</at>')
-            else:
-                mention_text.append(f"@{mention}")
-        full_text = text + ("\n" + " ".join(mention_text) if mention_text else "")
+        full_text = self._format_native_mentions(text, mentions)
         template = self._template("SA_SEED_SEND_CMD", DEFAULT_SEED_SEND_CMD)
         argv = [a for a in shlex.split(template.format(
             chat_id=shlex.quote(chat_id), text=shlex.quote(full_text),
@@ -177,6 +204,12 @@ class LarkCliSender:
         self, chat_id: str, text: str, mentions: tuple[str, ...] = ()
     ) -> str:
         template = self._send_template()
+        if self._is_lark_cli(template):
+            full_text = self._format_native_mentions(text, mentions)
+            argv = [a for a in shlex.split(template.format(
+                chat_id=shlex.quote(chat_id), text=shlex.quote(full_text),
+            )) if a]
+            return self._extract(self._run(argv), argv)
         argv = self._base_argv(chat_id, text, template) + ["--top-level"]
         argv = self._finish_send_argv(argv, text, template, mentions)
         return self._extract(self._run(argv), argv)
@@ -185,8 +218,14 @@ class LarkCliSender:
         self, chat_id: str, root_msg_id: str, text: str, mentions: tuple[str, ...] = ()
     ) -> str:
         template = self._reply_template()
-        # P0 实测:--into 可回复任意历史 thread;--reply-to 仅限本会话保留的进线,
-        # 且二者都不能与 --chat-id 混用。默认回复模板因此只带 --into。
+        if self._is_lark_cli(template):
+            full_text = self._format_native_mentions(text, mentions)
+            argv = [a for a in shlex.split(template.format(
+                chat_id=shlex.quote(chat_id),
+                root=shlex.quote(root_msg_id),
+                text=shlex.quote(full_text),
+            )) if a]
+            return self._extract(self._run(argv), argv)
         argv = self._base_argv(chat_id, text, template, root=root_msg_id)
         if "{root}" not in template:
             argv += ["--into", root_msg_id]
@@ -221,6 +260,8 @@ class LarkCliSender:
 
 def _extract_msg_text(raw: dict) -> str:
     content = raw.get("content")
+    if content is None and isinstance(raw.get("body"), dict):
+        content = raw["body"].get("content")
     if isinstance(content, dict):
         return str(content.get("text") or "")
     if isinstance(content, str):
@@ -240,8 +281,11 @@ class LarkCliMsgProbe:
     def _run_json(self, env_key: str, default: str, **kw) -> dict | None:
         template = os.environ.get(env_key, default)
         argv = [a for a in shlex.split(template.format(**kw)) if a]
+        env = dict(os.environ)
+        env["LARKSUITE_CLI_NO_UPDATE_NOTIFIER"] = "1"
+        env["LARKSUITE_CLI_NO_SKILLS_NOTIFIER"] = "1"
         try:
-            proc = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=15, env=env)
         except Exception as e:  # noqa: BLE001
             logger.warning("probe 子进程失败: %s", e)
             return None
@@ -270,17 +314,26 @@ class LarkCliMsgProbe:
                     return mid
         return None
 
+    def _list_recent_chat(self, chat_id: str) -> list:
+        params = {
+            "container_id_type": "chat",
+            "container_id": chat_id,
+            "sort_type": "ByCreateTimeDesc",
+            "page_size": 20,
+        }
+        data = self._run_json(
+            "SA_PROBE_CHAT_CMD", DEFAULT_PROBE_CHAT_CMD,
+            chat_id=shlex.quote(chat_id),
+            params_json=shlex.quote(json.dumps(params, ensure_ascii=False)),
+        )
+        if not isinstance(data, dict):
+            return []
+        return data.get("messages", data.get("items", [])) or []
+
     def find_seed(self, group_chat_id: str, taskid: str) -> str | None:
         if not group_chat_id or not taskid:
             return None
-        data = self._run_json(
-            "SA_PROBE_CHAT_CMD", DEFAULT_PROBE_CHAT_CMD,
-            chat_id=shlex.quote(group_chat_id),
-        )
-        if not isinstance(data, dict):
-            return None
-        msgs = data.get("messages", data.get("items", [])) or []
-        return self._match_message(msgs, f"[{taskid}]")
+        return self._match_message(self._list_recent_chat(group_chat_id), f"[{taskid}]")
 
     def find_sent(self, kind: str, payload: dict, taskid: str) -> str | None:
         if kind == "dispatch":
@@ -291,29 +344,33 @@ class LarkCliMsgProbe:
             needle = f"[{taskid}]" if f"[{taskid}]" in text else text[:32]
             if not chat_id or not needle:
                 return None
-            data = self._run_json(
-                "SA_PROBE_CHAT_CMD", DEFAULT_PROBE_CHAT_CMD,
-                chat_id=shlex.quote(chat_id),
-            )
-            if not isinstance(data, dict):
-                return None
-            return self._match_message(data.get("messages", data.get("items", [])) or [], needle)
+            return self._match_message(self._list_recent_chat(chat_id), needle)
         if kind in ("relay", "decision", "notify"):
             root = str(payload.get("root") or "").strip()
             text = str(payload.get("text") or "").strip()
             needle = text[:32]
             if not root or not needle:
                 return None
-            root_msg = self._run_json(
+            root_data = self._run_json(
                 "SA_PROBE_MSG_CMD", DEFAULT_PROBE_MSG_CMD,
                 message_id=shlex.quote(root),
             )
+            root_msg = root_data
+            if isinstance(root_data, dict) and isinstance(root_data.get("items"), list) and root_data["items"]:
+                root_msg = root_data["items"][0]
             thread_id = (root_msg or {}).get("thread_id") if isinstance(root_msg, dict) else None
             if not thread_id:
                 return None
+            params = {
+                "container_id_type": "thread",
+                "container_id": str(thread_id),
+                "sort_type": "ByCreateTimeDesc",
+                "page_size": 20,
+            }
             data = self._run_json(
                 "SA_PROBE_THREAD_CMD", DEFAULT_PROBE_THREAD_CMD,
                 thread_id=shlex.quote(str(thread_id)),
+                params_json=shlex.quote(json.dumps(params, ensure_ascii=False)),
             )
             if not isinstance(data, dict):
                 return None

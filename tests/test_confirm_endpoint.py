@@ -17,7 +17,7 @@ def server(tmp_path):
     conn = db.connect(str(tmp_path / "tasks.db"))
     db.init_schema(conn)
     db.seed_task_types(conn)
-    conn.execute("UPDATE task_types SET group_chat_id='oc_g' WHERE type_code='RD'")
+    conn.execute("UPDATE task_types SET group_chat_id='oc_g' WHERE type_code IN ('RD', 'DEV')")
     conn.commit()
     co = Coordinator(conn, FakeSender())
     r = _handle_ingest(co, {"message_id": "om_m", "chat_id": "oc_router",
@@ -42,7 +42,7 @@ def _post(url, path, body):
 
 def _route(url, taskid, ambiguous=False):
     verdict = ({"ambiguous": True, "clarify_question": "验收标准?"} if ambiguous else
-               {"ambiguous": False, "task_type": "RD", "title": "支付重连"})
+               {"ambiguous": False, "task_type": "DEV", "title": "支付重连"})
     return _post(url, "/route", {"taskid": taskid, **verdict})
 
 

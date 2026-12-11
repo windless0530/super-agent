@@ -306,7 +306,7 @@ def _handle_route(co: Coordinator, event: dict, *, top_level: bool = False) -> d
     if task_type == "PENDING":
         raise InvalidRoute("task_type 不能为占位符 PENDING")
     trow = co.conn.execute(
-        "SELECT name, group_chat_id, roles, rounds_limit FROM task_types"
+        "SELECT name, group_chat_id, roles, rounds_limit, auto_dispatch FROM task_types"
         " WHERE type_code=? AND enabled=1", (task_type,),
     ).fetchone()
     if trow is None:
@@ -322,23 +322,48 @@ def _handle_route(co: Coordinator, event: dict, *, top_level: bool = False) -> d
         raise InvalidRoute(f"类型注册表 roles 损坏: {task_type} ({e})") from e
     from .context import task_context
     from .registry import cas_update
-    from .seed import render_verdict
-    # 明确 verdict 只出结论卡;dispatch 统一留到 /confirm。
+    from .seed import render_dispatched_notice, render_seed, render_verdict
+
+    auto_dispatch = bool(trow["auto_dispatch"])
+    target_state = "running" if auto_dispatch else "awaiting_go"
     try:
         task = cas_update(co.conn, taskid, task["version"],
-                          type=task_type, title=title, status="awaiting_go",
+                          type=task_type, title=title, status=target_state,
                           commit=False)
-        verdict_text = render_verdict(
-            taskid=taskid, title=title, type_name=trow["name"],
-            roles=roles, rounds_limit=trow["rounds_limit"],
-            context=task_context(co.conn, taskid),
-        )
+        ctx = task_context(co.conn, taskid)
+        if auto_dispatch:
+            mention_rows = {
+                r["role"]: r["mention"]
+                for r in co.conn.execute("SELECT role, mention FROM role_members")
+            }
+            mentions = tuple(mention_rows.get(role, role) for role in roles)
+            co.dispatch(
+                taskid,
+                seed_text=render_seed(
+                    taskid=taskid, title=title, type_name=trow["name"],
+                    roles=roles, rounds_limit=trow["rounds_limit"],
+                    brief=ctx,
+                ),
+                mentions=mentions,
+                commit=False,
+            )
+            notice_text = render_dispatched_notice(
+                taskid=taskid, title=title, type_name=trow["name"],
+                roles=roles, rounds_limit=trow["rounds_limit"],
+                context=ctx,
+            )
+        else:
+            notice_text = render_verdict(
+                taskid=taskid, title=title, type_name=trow["name"],
+                roles=roles, rounds_limit=trow["rounds_limit"],
+                context=ctx,
+            )
         if top_level or not task.thread_a_msg_id:
             outbox.enqueue(
                 co.conn, taskid=taskid, kind="top_level",
                 payload={
                     "chat_id": task.thread_a_chat_id or "",
-                    "text": verdict_text,
+                    "text": notice_text,
                 },
                 commit=False,
             )
@@ -348,7 +373,7 @@ def _handle_route(co: Coordinator, event: dict, *, top_level: bool = False) -> d
                 payload={
                     "chat_id": task.thread_a_chat_id or "",
                     "root": task.thread_a_msg_id,
-                    "text": verdict_text,
+                    "text": notice_text,
                     "outcome": None,
                 },
                 commit=False,
@@ -357,7 +382,7 @@ def _handle_route(co: Coordinator, event: dict, *, top_level: bool = False) -> d
     except Exception:
         co.conn.rollback()
         raise
-    return {"ok": True, "taskid": taskid, "state": "awaiting_go"}
+    return {"ok": True, "taskid": taskid, "state": target_state}
 
 
 def _handle_ingest(co: Coordinator, event: dict) -> dict:
@@ -414,7 +439,7 @@ def _list_types(co: Coordinator) -> list[dict]:
     rows = []
     for r in co.conn.execute(
         "SELECT type_code, name, group_chat_id, roles, rounds_limit,"
-        " needs_doc, can_dev, enabled FROM task_types ORDER BY type_code"
+        " needs_doc, can_dev, auto_dispatch, enabled FROM task_types ORDER BY type_code"
     ):
         row = dict(r)
         row["roles"] = json.loads(row["roles"])
@@ -459,13 +484,14 @@ def _handle_types_post(co: Coordinator, event: dict) -> dict:
         co.conn.execute(
             "INSERT INTO task_types"
             " (type_code, name, group_chat_id, roles, doc_template,"
-            "  rounds_limit, needs_doc, can_dev, enabled)"
-            " VALUES (?,?,?,?,?,?,?,?,?)"
+            "  rounds_limit, needs_doc, can_dev, auto_dispatch, enabled)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(type_code) DO UPDATE SET"
             "  name=excluded.name, group_chat_id=excluded.group_chat_id,"
             "  roles=excluded.roles, doc_template=excluded.doc_template,"
             "  rounds_limit=excluded.rounds_limit, needs_doc=excluded.needs_doc,"
-            "  can_dev=excluded.can_dev, enabled=excluded.enabled",
+            "  can_dev=excluded.can_dev, auto_dispatch=excluded.auto_dispatch,"
+            "  enabled=excluded.enabled",
             (
                 code, name, event.get("group_chat_id") or None,
                 json.dumps(roles, ensure_ascii=False),
@@ -473,6 +499,7 @@ def _handle_types_post(co: Coordinator, event: dict) -> dict:
                 int(event.get("rounds_limit", 3)),
                 1 if event.get("needs_doc", True) else 0,
                 1 if event.get("can_dev", False) else 0,
+                1 if event.get("auto_dispatch", False) else 0,
                 1 if event.get("enabled", True) else 0,
             ),
         )

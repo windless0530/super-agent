@@ -17,16 +17,15 @@ from pathlib import Path
 logger = logging.getLogger("im_watcher")
 
 DEFAULT_LIST_CMD = (
-    "lark-cli --profile sa-router im +chat-messages-list --chat-id {chat_id} "
-    "--start {start} --order asc --page-size 50 --no-reactions --as bot "
-    "{page_token_arg}"
+    "lark-cli --profile sa-router api GET /open-apis/im/v1/messages "
+    "--params {params_json} --as bot"
 )
 DEFAULT_THREAD_CMD = (
-    "lark-cli --profile sa-router im +threads-messages-list --thread {thread_id} "
-    "--order asc --page-size 50 --no-reactions --as bot {page_token_arg}"
+    "lark-cli --profile sa-router api GET /open-apis/im/v1/messages "
+    "--params {params_json} --as bot"
 )
 DEFAULT_GET_MSG_CMD = (
-    "lark-cli --profile sa-router im +messages-get --message-id {message_id} --as bot"
+    "lark-cli --profile sa-router api GET /open-apis/im/v1/messages/{message_id} --as bot"
 )
 MAX_RECENT_IDS = 200
 
@@ -69,6 +68,8 @@ def normalize_message(raw: dict, bot_ids: tuple[str, ...]) -> dict | None:
     if sender_type in ("bot", "app") or open_id in bot_ids:
         return None
     content = raw.get("content")
+    if content is None and isinstance(raw.get("body"), dict):
+        content = raw["body"].get("content")
     text = ""
     if isinstance(content, dict):
         text = str(content.get("text") or "").strip()
@@ -103,9 +104,18 @@ class LarkCliMessageReader:
     def _page_token_arg(page_token):
         return f"--page-token {shlex.quote(page_token)}" if page_token else ""
 
+    @staticmethod
+    def _clean_env() -> dict[str, str]:
+        env = dict(os.environ)
+        env["LARKSUITE_CLI_NO_UPDATE_NOTIFIER"] = "1"
+        env["LARKSUITE_CLI_NO_SKILLS_NOTIFIER"] = "1"
+        return env
+
     def _run(self, template, **kwargs):
         argv = [a for a in shlex.split(template.format(**kwargs)) if a]
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        proc = subprocess.run(
+            argv, capture_output=True, text=True, timeout=30, env=self._clean_env(),
+        )
         if proc.returncode != 0:
             raise RuntimeError(f"IM 读取失败: {proc.stderr[:200]}")
         try:
@@ -118,24 +128,49 @@ class LarkCliMessageReader:
         return raw.get("data") or {}
 
     def list_messages(self, chat_id, start, page_token=None) -> dict:
+        start_dt = _parse_time(start)
+        start_sec = str(int(start_dt.timestamp())) if start_dt else "0"
+        params = {
+            "container_id_type": "chat",
+            "container_id": chat_id,
+            "start_time": start_sec,
+            "sort_type": "ByCreateTimeAsc",
+            "page_size": 50,
+        }
+        if page_token:
+            params["page_token"] = page_token
         return self._run(
             os.environ.get("SA_IM_LIST_CMD", DEFAULT_LIST_CMD),
             chat_id=shlex.quote(chat_id), start=shlex.quote(start),
             page_token_arg=self._page_token_arg(page_token),
+            params_json=shlex.quote(json.dumps(params, ensure_ascii=False)),
         )
 
     def list_thread_messages(self, thread_id, page_token=None) -> dict:
+        params = {
+            "container_id_type": "thread",
+            "container_id": thread_id,
+            "sort_type": "ByCreateTimeAsc",
+            "page_size": 50,
+        }
+        if page_token:
+            params["page_token"] = page_token
         return self._run(
             os.environ.get("SA_IM_THREAD_CMD", DEFAULT_THREAD_CMD),
             thread_id=shlex.quote(thread_id),
             page_token_arg=self._page_token_arg(page_token),
+            params_json=shlex.quote(json.dumps(params, ensure_ascii=False)),
         )
 
     def get_message(self, message_id: str) -> dict:
-        return self._run(
+        data = self._run(
             os.environ.get("SA_IM_GET_MSG_CMD", DEFAULT_GET_MSG_CMD),
             message_id=shlex.quote(message_id),
         )
+        items = data.get("items")
+        if isinstance(items, list) and items and isinstance(items[0], dict):
+            return items[0]
+        return data
 
 
 class CursorStore:

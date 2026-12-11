@@ -17,7 +17,7 @@ def server(tmp_path):
     conn = db.connect(str(tmp_path / "tasks.db"))
     db.init_schema(conn)
     db.seed_task_types(conn)
-    conn.execute("UPDATE task_types SET group_chat_id='oc_g' WHERE type_code='RD'")
+    conn.execute("UPDATE task_types SET group_chat_id='oc_g' WHERE type_code IN ('RD', 'DEV')")
     conn.commit()
     sender = FakeSender()
     co = Coordinator(conn, sender)
@@ -41,35 +41,45 @@ def _post(url, path, body):
         return e.code, json.loads(e.read())
 
 
-def test_route_full_verdict_waits_for_confirm_before_dispatch(server):
+def test_route_full_verdict_auto_dispatches_rd_and_gates_dev(server):
     url, co, sender, taskid = server
+    # 调研类(RD, auto_dispatch=1)路由后直接自动派单,不需要二次开工
     status, body = _post(url, "/route", {
         "taskid": taskid, "ambiguous": False,
         "task_type": "RD", "title": "支付网关重连方案调研",
     })
     assert status == 200
-    assert body == {"ok": True, "taskid": taskid, "state": "awaiting_go"}
+    assert body == {"ok": True, "taskid": taskid, "state": "running"}
     task = co.conn.execute("SELECT * FROM tasks WHERE taskid=?", (taskid,)).fetchone()
-    assert task["status"] == "awaiting_go"
+    assert task["status"] == "running"
     assert task["type"] == "RD" and task["title"] == "支付网关重连方案调研"
     kinds = [r[0] for r in co.conn.execute(
-        "SELECT kind FROM outbox WHERE taskid=?", (taskid,))]
-    assert kinds == ["relay"]
+        "SELECT kind FROM outbox WHERE taskid=? ORDER BY id", (taskid,))]
+    assert kinds == ["dispatch", "relay"]
     co.process_due_outbox()
-    assert not sender.top_level
-    assert "在本话题回**开工**派单" in sender.replies[0]["text"]
-
-    status, confirmed = _post(url, "/confirm", {"taskid": taskid})
-    assert status == 200 and confirmed["state"] == "running"
-    co.process_due_outbox()
-    assert sender.top_level, "确认后种子消息应已发出"
+    assert sender.top_level, "RD 路由后种子消息应自动发出"
     seed = sender.top_level[0]
     assert seed["chat_id"] == "oc_g"
     assert f"[{taskid}] 支付网关重连方案调研" in seed["text"]
-    assert "调研支付重连,验收:给出推荐方案" in seed["text"]  # 用户原文进简报
-    assert seed["mentions"] == ("design", "review")  # role_members 未配置 → 角色名回退
+    assert "调研支付重连,验收:给出推荐方案" in seed["text"]
+    assert seed["mentions"] == ("design", "review")
+    assert "已自动派单" in sender.replies[0]["text"]
     task = co.conn.execute("SELECT * FROM tasks WHERE taskid=?", (taskid,)).fetchone()
     assert task["topic_root_msg_id"] == seed["msg_id"]
+
+    # 开发类(DEV, auto_dispatch=0)仍停在 awaiting_go,等 /confirm 才派单
+    r2 = _handle_ingest(co, {"message_id": "om_dev", "chat_id": "oc_router",
+                             "root_msg_id": "om_dev_root", "text": "开发支付重连模块"})
+    st2, b2 = _post(url, "/route", {
+        "taskid": r2["taskid"], "ambiguous": False,
+        "task_type": "DEV", "title": "支付重连模块开发",
+    })
+    assert st2 == 200 and b2["state"] == "awaiting_go"
+    assert co.conn.execute(
+        "SELECT COUNT(*) FROM outbox WHERE taskid=? AND kind='dispatch'", (r2["taskid"],)
+    ).fetchone()[0] == 0
+    st3, confirmed = _post(url, "/confirm", {"taskid": r2["taskid"]})
+    assert st3 == 200 and confirmed["state"] == "running"
 
 
 def test_route_role_members_override_mentions(server):
@@ -185,7 +195,7 @@ class TestRouteFixPass:
         from services.coordinator.coordinator import Coordinator
 
         _post(url, "/route", {"taskid": taskid, "ambiguous": False,
-                              "task_type": "RD", "title": "T"})
+                              "task_type": "DEV", "title": "T"})
 
         def boom(self, taskid, *, seed_text, mentions, commit=True):
             raise RuntimeError("kill -9 模拟:dispatch 前崩溃")
@@ -195,7 +205,7 @@ class TestRouteFixPass:
         assert status == 500
         row = self._row(co, taskid)
         assert row["status"] == "awaiting_go"  # CAS 已回滚,不得停留在 running
-        assert row["type"] == "RD" and row["title"] == "T"
+        assert row["type"] == "DEV" and row["title"] == "T"
         assert co.conn.execute(
             "SELECT COUNT(*) c FROM outbox WHERE taskid=? AND kind='dispatch'", (taskid,)
         ).fetchone()["c"] == 0

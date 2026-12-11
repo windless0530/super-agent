@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS task_types (
     rounds_limit  INTEGER NOT NULL DEFAULT 3,
     needs_doc     INTEGER NOT NULL DEFAULT 1,
     can_dev       INTEGER NOT NULL DEFAULT 0,
+    auto_dispatch INTEGER NOT NULL DEFAULT 0,
     enabled       INTEGER NOT NULL DEFAULT 1
 );
 
@@ -112,12 +113,12 @@ CREATE INDEX IF NOT EXISTS idx_inbox_task_time
     ON inbox_events(taskid, received_at);
 """
 
-# 默认类型注册表;group_chat_id 待 P0 实测建群后回填
+# 默认类型注册表;RD/RS 调研类路由后直接自动派单,DEV 开发类保留 awaiting_go 开工门禁
 _DEFAULT_TASK_TYPES = [
-    # (type_code, name, group_chat_id, roles, doc_template, rounds_limit, needs_doc, can_dev, enabled)
-    ("RD", "研发调研", None, '["design","review"]', "方案模板", 3, 1, 1, 1),
-    ("RS", "投研/行业报告", None, '["design","review"]', "研究报告模板", 3, 1, 0, 1),
-    ("DEV", "开发实现", None, '["planner","executor","devreview"]', "Spec模板", 3, 1, 0, 1),
+    # (type_code, name, group_chat_id, roles, doc_template, rounds_limit, needs_doc, can_dev, auto_dispatch, enabled)
+    ("RD", "研发调研", None, '["design","review"]', "方案模板", 3, 1, 1, 1, 1),
+    ("RS", "投研/行业报告", None, '["design","review"]', "研究报告模板", 3, 1, 0, 1, 1),
+    ("DEV", "开发实现", None, '["planner","executor","devreview"]', "Spec模板", 3, 1, 0, 0, 1),
 ]
 
 
@@ -141,6 +142,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(outbox)").fetchall()}
     if "last_error" not in cols:
         conn.execute("ALTER TABLE outbox ADD COLUMN last_error TEXT")
+    tcols = {r[1] for r in conn.execute("PRAGMA table_info(task_types)").fetchall()}
+    if "auto_dispatch" not in tcols:
+        conn.execute("ALTER TABLE task_types ADD COLUMN auto_dispatch INTEGER NOT NULL DEFAULT 0")
+        conn.execute("UPDATE task_types SET auto_dispatch=1 WHERE type_code IN ('RD', 'RS')")
     conn.commit()
 
 
@@ -149,8 +154,8 @@ def seed_task_types(conn: sqlite3.Connection) -> None:
     conn.executemany(
         "INSERT OR IGNORE INTO task_types"
         " (type_code, name, group_chat_id, roles, doc_template,"
-        "  rounds_limit, needs_doc, can_dev, enabled)"
-        " VALUES (?,?,?,?,?,?,?,?,?)",
+        "  rounds_limit, needs_doc, can_dev, auto_dispatch, enabled)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?)",
         _DEFAULT_TASK_TYPES,
     )
     conn.commit()

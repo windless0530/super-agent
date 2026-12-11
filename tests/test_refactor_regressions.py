@@ -242,12 +242,12 @@ def test_p1_flock_lock_release_and_reacquire(tmp_path):
 
 
 def test_p2_report_persists_docs_and_comment_watcher_http_sink_e2e(tmp_path):
-    """completed 带文档进入 awaiting_user_review → HttpCommentSink 零 DB 单写者通知工场 → 验收 done。"""
-    url, co, sender, _, wakes, th = _make_server(tmp_path)
+    """RD 自动派单 → completed 带文档进入 awaiting_user_review → HttpCommentSink 通知工场 → 验收 done。"""
+    url, co, sender, _, wakes, th = _make_server(tmp_path, verdict=FakeVerdict([CLEAR_RD]))
     try:
         _, created = _http(url, "POST", "/inbox", _event("om_r1", text="调研缓存"))
         taskid = created["taskid"]
-        _http(url, "POST", "/inbox", _event("om_go1", "om_r1", "开工"))
+        assert created["state"] == "running"  # RD 自动派单,无需开工
         co.process_due_outbox()
 
         st, _ = _http(url, "POST", "/report", {
@@ -312,11 +312,11 @@ def test_p2_report_persists_docs_and_comment_watcher_http_sink_e2e(tmp_path):
 
 def test_p2_escalated_disputes_and_decision_via_fastpath_and_http(tmp_path):
     """escalated 渲染 disputes 卡片;thread A 回复拍板经 Fastpath 转发至工场;POST /decision 幂等。"""
-    url, co, sender, _, _, th = _make_server(tmp_path)
+    url, co, sender, _, _, th = _make_server(tmp_path, verdict=FakeVerdict([CLEAR_RD]))
     try:
         _, created = _http(url, "POST", "/inbox", _event("om_e1", text="调研重试"))
         taskid = created["taskid"]
-        _http(url, "POST", "/inbox", _event("om_go", "om_e1", "开工"))
+        assert created["state"] == "running"  # RD 自动派单
         co.process_due_outbox()
 
         _http(url, "POST", "/report", {
@@ -374,8 +374,7 @@ def test_p2_no_fake_get_on_running_and_dev_derivation_and_unconfigured_group(tmp
         co.process_due_outbox()
         assert any("尚未配置" in r["text"] for r in sender.replies)
 
-        # 2) running 状态下发消息不贴假 Get,并收到状态说明
-        _http(url, "POST", "/inbox", _event("om_go_rd", "om_rd1", "开工"))
+        # 2) RD 已自动派单(running),发噪音消息不贴假 Get,并收到状态说明
         co.process_due_outbox()
         reactions_before = len(sender.reactions)
         st_run, b_run = _http(url, "POST", "/inbox", _event("om_noise", "om_rd1", "进度怎么样"))
@@ -511,18 +510,22 @@ def test_p3_task_show_single_done_task_and_types_http(tmp_path, capsys):
 def test_p3_lark_cli_msg_probe_reconciles_dispatch_and_relay(monkeypatch, tmp_path):
     """LarkCliMsgProbe 可对 dispatch 与 relay 的 needs_reconcile 行完成自动对账。"""
     def fake_run(argv, **kw):
-        if "+chat-messages-list" in argv:
-            out = {"ok": True, "data": {"messages": [{
-                "message_id": "om_found_seed", "content": "[20261129-001] 标题",
-                "sender": {"sender_type": "bot"},
-            }]}}
-        elif "+messages-get" in argv:
-            out = {"ok": True, "data": {"message_id": "om_root", "thread_id": "omt_r1"}}
+        if "/open-apis/im/v1/messages/om_root" in argv:
+            out = {"ok": True, "data": {"items": [{"message_id": "om_root", "thread_id": "omt_r1"}]}}
         else:
-            out = {"ok": True, "data": {"messages": [{
-                "message_id": "om_found_relay", "content": "任务 [20261129-001] completed: 方案完成",
-                "sender": {"sender_type": "bot"},
-            }]}}
+            params = json.loads(argv[argv.index("--params") + 1])
+            if params["container_id_type"] == "chat":
+                out = {"ok": True, "data": {"items": [{
+                    "message_id": "om_found_seed",
+                    "body": {"content": json.dumps({"text": "[20261129-001] 标题"})},
+                    "sender": {"sender_type": "app"},
+                }]}}
+            else:
+                out = {"ok": True, "data": {"items": [{
+                    "message_id": "om_found_relay",
+                    "body": {"content": json.dumps({"text": "任务 [20261129-001] completed: 方案完成"})},
+                    "sender": {"sender_type": "app"},
+                }]}}
         return SimpleNamespace(returncode=0, stdout=json.dumps(out), stderr="")
 
     monkeypatch.setattr("services.coordinator.sender.subprocess.run", fake_run)
@@ -532,3 +535,56 @@ def test_p3_lark_cli_msg_probe_reconciles_dispatch_and_relay(monkeypatch, tmp_pa
         "relay", {"root": "om_root", "text": "任务 [20261129-001] completed: 方案完成"},
         "20261129-001",
     ) == "om_found_relay"
+
+
+def test_rd_rs_auto_dispatch_and_completed_rd_go_spawns_independent_dev(tmp_path):
+    """RD/RS 路由后直接自动派单;DEV 需回开工;RD 完成后回「开工」创建独立 DEV 任务并派单。"""
+    verdict = FakeVerdict([
+        {"ambiguous": False, "task_type": "RS", "title": "行业全员邮件解读"},
+        CLEAR_RD,
+        {"ambiguous": False, "task_type": "DEV", "title": "直接发起开发"},
+    ])
+    url, co, sender, _, _, th = _make_server(tmp_path, verdict=verdict, configure_dev=True)
+    with co.db_lock:
+        co.conn.execute("UPDATE task_types SET group_chat_id='oc_rs' WHERE type_code='RS'")
+        co.conn.commit()
+    try:
+        # 1) RS 自动派单
+        st_rs, b_rs = _http(url, "POST", "/inbox", _event("om_rs", text="解读全员邮件"))
+        assert st_rs == 200 and b_rs["state"] == "running"
+        co.process_due_outbox()
+        assert any(s["chat_id"] == "oc_rs" for s in sender.seed_calls)
+
+        # 2) RD 自动派单 → 完成后在调研话题回「开工」→ 创建独立 DEV 任务并立即派单开发工场
+        st_rd, b_rd = _http(url, "POST", "/inbox", _event("om_rd", text="调研缓存方案"))
+        assert st_rd == 200 and b_rd["state"] == "running"
+        rd_id = b_rd["taskid"]
+        co.process_due_outbox()
+        _http(url, "POST", "/report", {
+            "event_id": "ev_rd_fin", "taskid": rd_id, "outcome": "completed",
+            "phase": "designing", "source_msg_id": "om_w", "doc_version": "1",
+            "payload": {"summary": "方案定稿", "doc_links": ["https://my.feishu.cn/docx/RDPlan"]},
+        })
+        co.process_due_outbox()
+        assert get_task(co.conn, rd_id).status == "awaiting_user_review"
+        assert "回「开工」将创建独立开发任务" in sender.replies[-1]["text"]
+
+        st_go, b_go = _http(url, "POST", "/inbox", _event("om_rd_go", "om_rd", "开工"))
+        assert st_go == 200 and b_go["action"] == "derive_dev_go" and b_go["state"] == "running"
+        dev_id = b_go["taskid"]
+        assert dev_id != rd_id and b_go["parent_task_id"] == rd_id
+        assert get_task(co.conn, rd_id).status == "done"
+        co.process_due_outbox()
+        dev_task = get_task(co.conn, dev_id)
+        assert dev_task.type == "DEV" and dev_task.status == "running"
+        assert dev_task.parent_task_id == rd_id
+        assert dev_task.doc_links == ["https://my.feishu.cn/docx/RDPlan"]
+        assert dev_task.thread_a_msg_id is not None and dev_task.thread_a_msg_id != "om_rd"
+        assert any(s["chat_id"] == "oc_dev" and dev_id in s["text"] for s in sender.seed_calls)
+
+        # 3) 直接发起 DEV 仍停 awaiting_go,未派单
+        st_d, b_d = _http(url, "POST", "/inbox", _event("om_dev_direct", text="开发新模块"))
+        assert st_d == 200 and b_d["state"] == "awaiting_go"
+        assert not any(b_d["taskid"] in s["text"] for s in sender.seed_calls)
+    finally:
+        th.join(timeout=5)
