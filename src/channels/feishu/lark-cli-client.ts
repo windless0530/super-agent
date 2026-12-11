@@ -16,6 +16,8 @@ export interface PublishedDocument {
   title: string;
   docFormat: DocFormat;
   usedUserFallback: boolean;
+  ownerPermissionGranted?: boolean;
+  ownerPermissionPerm?: "full_access" | "edit";
   diagnostic?: string;
 }
 
@@ -295,6 +297,9 @@ export class LarkCliClient {
       }
     }
 
+    let ownerPermissionGranted = false;
+    let ownerPermissionPerm: "full_access" | "edit" | undefined;
+
     if (documentId) {
       this.store.upsertDocumentBinding({
         file_token: documentId,
@@ -304,6 +309,19 @@ export class LarkCliClient {
         title,
         url,
       });
+
+      const permRes = await this.grantOwnerEditPermission({
+        role: params.authorRole,
+        documentId,
+        cwd: params.workspaceDir,
+      });
+      ownerPermissionGranted = permRes.ok;
+      ownerPermissionPerm = permRes.perm;
+      if (!permRes.ok && permRes.diagnostic) {
+        diagnostic = [diagnostic, `[owner perm warn]: ${permRes.diagnostic}`]
+          .filter(Boolean)
+          .join("\n");
+      }
     }
 
     return {
@@ -312,8 +330,71 @@ export class LarkCliClient {
       title,
       docFormat,
       usedUserFallback,
+      ownerPermissionGranted,
+      ownerPermissionPerm,
       diagnostic: diagnostic || undefined,
     };
+  }
+
+  /**
+   * Grants the configured Owner edit/full_access permission on any produced Feishu docx.
+   * Prefers cross-app `unionid` so all 6 worker bots can grant permission without hitting 99992361.
+   * Tries `full_access` first (edit + manage + share), gracefully falling back to `edit`.
+   */
+  async grantOwnerEditPermission(params: {
+    role: RoleName;
+    documentId: string;
+    cwd: string;
+    preferredPerm?: "full_access" | "edit";
+  }): Promise<{
+    ok: boolean;
+    perm?: "full_access" | "edit";
+    diagnostic?: string;
+  }> {
+    const ownerUnionId = this.config.feishu.owner_union_id?.trim();
+    const ownerOpenId = this.config.feishu.owner_open_id?.trim();
+    const memberId = ownerUnionId || ownerOpenId;
+    const memberType = ownerUnionId ? "unionid" : "openid";
+
+    if (!params.documentId || !memberId) {
+      return { ok: false, diagnostic: "missing documentId or owner id" };
+    }
+
+    const permsToTry: Array<"full_access" | "edit"> =
+      params.preferredPerm === "edit"
+        ? ["edit"]
+        : ["full_access", "edit"];
+
+    let lastDiag = "";
+    for (const perm of permsToTry) {
+      const res = await this.runner(
+        [
+          ...this.profileArgs(params.role),
+          "drive",
+          "+member-add",
+          "--token",
+          params.documentId,
+          "--type",
+          "docx",
+          "--member-id",
+          memberId,
+          "--member-type",
+          memberType,
+          "--perm",
+          perm,
+          "--as",
+          "bot",
+          "--yes",
+        ],
+        params.cwd,
+      );
+      if (res.exitCode === 0) {
+        return { ok: true, perm };
+      }
+      lastDiag = `${res.stdout} ${res.stderr}`.trim().slice(0, 300);
+    }
+
+    return { ok: false, diagnostic: lastDiag };
   }
 
   private async runUpdateDoc(

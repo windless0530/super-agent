@@ -178,6 +178,8 @@ test("LarkCliClient detects XML/Markdown, updates same doc in-place, and retries
 
     assert.equal(pub.documentId, "doxcnUNIQUE123");
     assert.equal(pub.usedUserFallback, true);
+    assert.equal(pub.ownerPermissionGranted, true);
+    assert.equal(pub.ownerPermissionPerm, "full_access");
     assert.ok(pub.diagnostic?.includes("99991672"));
     // Must have called +create ONCE and then +update on SAME doc with --as user (NEVER a second +create!)
     assert.equal(calls.filter((c) => c.includes("+create")).length, 1);
@@ -185,6 +187,12 @@ test("LarkCliClient detects XML/Markdown, updates same doc in-place, and retries
     assert.equal(updateCalls.length, 1);
     assert.ok(updateCalls[0].includes("doxcnUNIQUE123"));
     assert.ok(updateCalls[0].includes("user"));
+    // Must have automatically granted Owner edit/full_access permission via drive +member-add
+    const permCalls = calls.filter((c) => c.includes("+member-add"));
+    assert.equal(permCalls.length, 1);
+    assert.ok(permCalls[0].includes("doxcnUNIQUE123"));
+    assert.ok(permCalls[0].includes("unionid"));
+    assert.ok(permCalls[0].includes("--yes"));
 
     // Second revision must update in-place without calling +create again
     await client.publishOrUpdateTaskDocument({
