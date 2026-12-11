@@ -1,0 +1,984 @@
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+export type DashboardStatus =
+  | "等待澄清"
+  | "调研中"
+  | "调研待验收"
+  | "调研成功"
+  | "调研失败"
+  | "研发中"
+  | "研发待验收"
+  | "研发成功"
+  | "研发失败";
+
+export type WorkflowKind =
+  | "research"
+  | "development"
+  | "research_then_development";
+
+export interface WorkflowRunRow {
+  run_id: string;
+  project_name: string;
+  kind: WorkflowKind;
+  status: DashboardStatus;
+  phase: string;
+  prompt: string;
+  intent_contract: string | null;
+  workspace_dir: string;
+  repo_url: string | null;
+  repo_dir: string | null;
+  branch_name: string | null;
+  preview_url: string | null;
+  preview_port: number | null;
+  research_doc_url: string | null;
+  spec_doc_url: string | null;
+  acceptance_doc_url: string | null;
+  thread_a_chat_id: string | null;
+  thread_a_root_msg_id: string | null;
+  worker_chat_id: string | null;
+  current_round: number;
+  spec_sha256: string | null;
+  open_questions_json: string | null;
+  metadata_json: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ArbitrationRow {
+  id: string;
+  run_id: string;
+  phase: string;
+  round: number;
+  summary: string;
+  options_json: string;
+  status: "pending" | "resolved" | "cancelled";
+  decision: string | null;
+  decided_by: string | null;
+  created_at: string;
+  resolved_at: string | null;
+}
+
+export interface InboxEventRow {
+  event_id: string;
+  source: string;
+  bot_role: string;
+  chat_id: string;
+  message_id: string;
+  root_id: string | null;
+  parent_id: string | null;
+  sender_open_id: string;
+  text_content: string;
+  raw_json: string;
+  status: "received" | "processing" | "done" | "ignored" | "failed";
+  created_at: string;
+}
+
+export interface OutboxMessageRow {
+  id: string;
+  idempotency_key: string;
+  run_id: string | null;
+  bot_role: string;
+  target_type: "reply" | "chat" | "card" | "dm_card" | "dm_text" | "reaction";
+  target_id: string;
+  payload_json: string;
+  priority: number;
+  depends_on_id: string | null;
+  status: "pending" | "sent" | "failed";
+  attempts: number;
+  last_error: string | null;
+  created_at: string;
+  sent_at: string | null;
+}
+
+export interface ChannelBindingRow {
+  id: string;
+  run_id: string;
+  binding_type: "thread_a" | "worker_group";
+  chat_id: string;
+  root_message_id: string | null;
+  created_at: string;
+}
+
+export interface DocumentBindingRow {
+  file_token: string;
+  run_id: string;
+  doc_type: "research" | "spec" | "acceptance";
+  author_role: string;
+  title: string;
+  url: string;
+  last_comment_poll_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CommentEditTaskRow {
+  id: string;
+  file_token: string;
+  run_id: string;
+  author_role: string;
+  comment_id: string;
+  comment_text: string;
+  requester_open_id: string;
+  status: "queued" | "running" | "done" | "failed";
+  result_summary: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PendingDevSetupRow {
+  run_id: string;
+  chat_id: string;
+  root_message_id: string | null;
+  reason: string;
+  status: "waiting" | "resolved" | "cancelled";
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectStageReviewRow {
+  id: string;
+  run_id: string;
+  stage: "research" | "development";
+  decision: "approve" | "rework" | "fail";
+  feedback: string | null;
+  decided_by: string;
+  created_at: string;
+}
+
+export interface PendingClarificationRow {
+  id: string;
+  run_id: string;
+  chat_id: string;
+  root_message_id: string;
+  round: number;
+  questions_json: string;
+  defaults_json: string;
+  answers_json: string | null;
+  status: "waiting" | "resolved" | "skipped" | "cancelled";
+  created_at: string;
+  updated_at: string;
+}
+
+export class SqliteStore {
+  public readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    if (dbPath !== ":memory:") {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA foreign_keys = ON;");
+    this.db.exec("PRAGMA busy_timeout = 5000;");
+    this.migrate();
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  transaction<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS workflow_runs (
+        run_id TEXT PRIMARY KEY,
+        project_name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        phase TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        intent_contract TEXT,
+        workspace_dir TEXT NOT NULL,
+        repo_url TEXT,
+        repo_dir TEXT,
+        branch_name TEXT,
+        preview_url TEXT,
+        preview_port INTEGER,
+        research_doc_url TEXT,
+        spec_doc_url TEXT,
+        acceptance_doc_url TEXT,
+        thread_a_chat_id TEXT,
+        thread_a_root_msg_id TEXT,
+        worker_chat_id TEXT,
+        current_round INTEGER NOT NULL DEFAULT 0,
+        spec_sha256 TEXT,
+        open_questions_json TEXT,
+        metadata_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS arbitrations (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        phase TEXT NOT NULL,
+        round INTEGER NOT NULL,
+        summary TEXT NOT NULL,
+        options_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        decision TEXT,
+        decided_by TEXT,
+        created_at TEXT NOT NULL,
+        resolved_at TEXT,
+        FOREIGN KEY (run_id) REFERENCES workflow_runs(run_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS inbox_events (
+        event_id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        bot_role TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        root_id TEXT,
+        parent_id TEXT,
+        sender_open_id TEXT NOT NULL,
+        text_content TEXT NOT NULL,
+        raw_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'received',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_inbox_chat_root ON inbox_events(chat_id, root_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_inbox_message_id ON inbox_events(message_id);
+
+      CREATE TABLE IF NOT EXISTS outbox_messages (
+        id TEXT PRIMARY KEY,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        run_id TEXT,
+        bot_role TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 100,
+        depends_on_id TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        sent_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_outbox_status_priority ON outbox_messages(status, priority, created_at);
+
+      CREATE TABLE IF NOT EXISTS channel_bindings (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        binding_type TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        root_message_id TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE(binding_type, chat_id, root_message_id),
+        FOREIGN KEY (run_id) REFERENCES workflow_runs(run_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS document_bindings (
+        file_token TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        doc_type TEXT NOT NULL,
+        author_role TEXT NOT NULL,
+        title TEXT NOT NULL,
+        url TEXT NOT NULL,
+        last_comment_poll_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES workflow_runs(run_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS comment_handled (
+        file_token TEXT NOT NULL,
+        comment_id TEXT NOT NULL,
+        reply_id TEXT,
+        action TEXT NOT NULL,
+        handled_at TEXT NOT NULL,
+        PRIMARY KEY (file_token, comment_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS pending_dev_setups (
+        run_id TEXT PRIMARY KEY,
+        chat_id TEXT NOT NULL,
+        root_message_id TEXT,
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'waiting',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES workflow_runs(run_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS comment_edit_tasks (
+        id TEXT PRIMARY KEY,
+        file_token TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        author_role TEXT NOT NULL,
+        comment_id TEXT NOT NULL,
+        comment_text TEXT NOT NULL,
+        requester_open_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        result_summary TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(file_token, comment_id),
+        FOREIGN KEY (run_id) REFERENCES workflow_runs(run_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_comment_edits_doc_status ON comment_edit_tasks(file_token, status, created_at);
+
+      CREATE TABLE IF NOT EXISTS project_stage_reviews (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        feedback TEXT,
+        decided_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES workflow_runs(run_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS pending_clarifications (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        root_message_id TEXT NOT NULL,
+        round INTEGER NOT NULL DEFAULT 1,
+        questions_json TEXT NOT NULL,
+        defaults_json TEXT NOT NULL,
+        answers_json TEXT,
+        status TEXT NOT NULL DEFAULT 'waiting',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES workflow_runs(run_id) ON DELETE CASCADE
+      );
+    `);
+  }
+
+  listTableNames(): string[] {
+    const rows = this.db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      )
+      .all() as Array<{ name: string }>;
+    return rows.map((r) => r.name);
+  }
+
+  // ---- Run ID generation (SA-YYYYMMDD-NNN) ----
+  nextRunId(now = new Date()): string {
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, "0");
+    const d = String(now.getDate()).padStart(2, "0");
+    const prefix = `SA-${y}${m}${d}-`;
+    const row = this.db
+      .prepare("SELECT run_id FROM workflow_runs WHERE run_id LIKE ? ORDER BY run_id DESC LIMIT 1")
+      .get(`${prefix}%`) as { run_id: string } | undefined;
+    const lastSeq = row ? Number(row.run_id.slice(prefix.length)) || 0 : 0;
+    return `${prefix}${String(lastSeq + 1).padStart(3, "0")}`;
+  }
+
+  // ---- workflow_runs ----
+  createWorkflowRun(run: Omit<WorkflowRunRow, "created_at" | "updated_at">): WorkflowRunRow {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO workflow_runs (
+          run_id, project_name, kind, status, phase, prompt, intent_contract, workspace_dir,
+          repo_url, repo_dir, branch_name, preview_url, preview_port,
+          research_doc_url, spec_doc_url, acceptance_doc_url,
+          thread_a_chat_id, thread_a_root_msg_id, worker_chat_id,
+          current_round, spec_sha256, open_questions_json, metadata_json,
+          created_at, updated_at
+        ) VALUES (
+          ?, ?, ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?,
+          ?, ?, ?,
+          ?, ?, ?,
+          ?, ?, ?, ?,
+          ?, ?
+        )`,
+      )
+      .run(
+        run.run_id,
+        run.project_name,
+        run.kind,
+        run.status,
+        run.phase,
+        run.prompt,
+        run.intent_contract,
+        run.workspace_dir,
+        run.repo_url,
+        run.repo_dir,
+        run.branch_name,
+        run.preview_url,
+        run.preview_port,
+        run.research_doc_url,
+        run.spec_doc_url,
+        run.acceptance_doc_url,
+        run.thread_a_chat_id,
+        run.thread_a_root_msg_id,
+        run.worker_chat_id,
+        run.current_round,
+        run.spec_sha256,
+        run.open_questions_json,
+        run.metadata_json,
+        now,
+        now,
+      );
+    return this.getWorkflowRun(run.run_id)!;
+  }
+
+  getWorkflowRun(runId: string): WorkflowRunRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM workflow_runs WHERE run_id = ?")
+      .get(runId) as WorkflowRunRow | undefined;
+  }
+
+  listWorkflowRuns(filters?: {
+    date?: string;
+    q?: string;
+    status?: string;
+  }): WorkflowRunRow[] {
+    const clauses: string[] = [];
+    const params: any[] = [];
+    if (filters?.date) {
+      clauses.push("substr(created_at, 1, 10) = ?");
+      params.push(filters.date);
+    }
+    if (filters?.status) {
+      clauses.push("status = ?");
+      params.push(filters.status);
+    }
+    if (filters?.q) {
+      clauses.push("(run_id LIKE ? OR project_name LIKE ? OR prompt LIKE ?)");
+      const like = `%${filters.q}%`;
+      params.push(like, like, like);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    return this.db
+      .prepare(`SELECT * FROM workflow_runs ${where} ORDER BY created_at DESC`)
+      .all(...params) as unknown as WorkflowRunRow[];
+  }
+
+  updateWorkflowRun(
+    runId: string,
+    patch: Partial<Omit<WorkflowRunRow, "run_id" | "created_at">>,
+  ): WorkflowRunRow | undefined {
+    const keys = Object.keys(patch) as Array<keyof typeof patch>;
+    if (keys.length === 0) return this.getWorkflowRun(runId);
+    const sets = keys.map((k) => `${k} = ?`);
+    const values = keys.map((k) => patch[k] ?? null);
+    sets.push("updated_at = ?");
+    values.push(new Date().toISOString());
+    values.push(runId);
+    this.db
+      .prepare(`UPDATE workflow_runs SET ${sets.join(", ")} WHERE run_id = ?`)
+      .run(...values);
+    return this.getWorkflowRun(runId);
+  }
+
+  /**
+   * Atomic stage transition + outbox message enqueue in one SQLite transaction.
+   */
+  transitionStageWithOutbox(
+    runId: string,
+    patch: Partial<Omit<WorkflowRunRow, "run_id" | "created_at">>,
+    outbox: Omit<OutboxMessageRow, "status" | "attempts" | "last_error" | "created_at" | "sent_at">,
+  ): { run: WorkflowRunRow; outboxId: string } {
+    return this.transaction(() => {
+      const run = this.updateWorkflowRun(runId, patch);
+      if (!run) throw new Error(`Workflow run not found: ${runId}`);
+      const outboxId = this.enqueueOutbox(outbox);
+      return { run, outboxId };
+    });
+  }
+
+  // ---- inbox_events ----
+  recordInboxEvent(
+    evt: Omit<InboxEventRow, "status" | "created_at">,
+  ): { inserted: boolean; row: InboxEventRow } {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO inbox_events (
+          event_id, source, bot_role, chat_id, message_id, root_id, parent_id,
+          sender_open_id, text_content, raw_json, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received', ?)`,
+      )
+      .run(
+        evt.event_id,
+        evt.source,
+        evt.bot_role,
+        evt.chat_id,
+        evt.message_id,
+        evt.root_id,
+        evt.parent_id,
+        evt.sender_open_id,
+        evt.text_content,
+        evt.raw_json,
+        now,
+      );
+    const row = this.db
+      .prepare("SELECT * FROM inbox_events WHERE event_id = ?")
+      .get(evt.event_id) as unknown as InboxEventRow;
+    return { inserted: Number(res.changes) > 0, row };
+  }
+
+  updateInboxStatus(eventId: string, status: InboxEventRow["status"]): void {
+    this.db
+      .prepare("UPDATE inbox_events SET status = ? WHERE event_id = ?")
+      .run(status, eventId);
+  }
+
+  getThreadInboxHistory(chatId: string, rootMessageId: string): InboxEventRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM inbox_events
+         WHERE chat_id = ? AND (message_id = ? OR root_id = ?)
+         ORDER BY created_at ASC`,
+      )
+      .all(chatId, rootMessageId, rootMessageId) as unknown as InboxEventRow[];
+  }
+
+  // ---- outbox_messages ----
+  enqueueOutbox(
+    msg: Omit<
+      OutboxMessageRow,
+      "status" | "attempts" | "last_error" | "created_at" | "sent_at"
+    >,
+  ): string {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO outbox_messages (
+          id, idempotency_key, run_id, bot_role, target_type, target_id,
+          payload_json, priority, depends_on_id, status, attempts, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)`,
+      )
+      .run(
+        msg.id,
+        msg.idempotency_key,
+        msg.run_id,
+        msg.bot_role,
+        msg.target_type,
+        msg.target_id,
+        msg.payload_json,
+        msg.priority,
+        msg.depends_on_id,
+        now,
+      );
+    if (Number(res.changes) === 0) {
+      const existing = this.db
+        .prepare("SELECT id FROM outbox_messages WHERE idempotency_key = ?")
+        .get(msg.idempotency_key) as { id: string } | undefined;
+      return existing?.id ?? msg.id;
+    }
+    return msg.id;
+  }
+
+  listReadyOutbox(limit = 20): OutboxMessageRow[] {
+    return this.db
+      .prepare(
+        `SELECT o.* FROM outbox_messages o
+         WHERE o.status = 'pending'
+           AND (
+             o.depends_on_id IS NULL
+             OR EXISTS (
+               SELECT 1 FROM outbox_messages dep
+               WHERE dep.id = o.depends_on_id AND dep.status = 'sent'
+             )
+           )
+         ORDER BY o.priority ASC, o.created_at ASC
+         LIMIT ?`,
+      )
+      .all(limit) as unknown as OutboxMessageRow[];
+  }
+
+  listOutbox(limit = 100): OutboxMessageRow[] {
+    return this.db
+      .prepare("SELECT * FROM outbox_messages ORDER BY created_at DESC LIMIT ?")
+      .all(limit) as unknown as OutboxMessageRow[];
+  }
+
+  markOutboxSent(id: string): void {
+    this.db
+      .prepare(
+        "UPDATE outbox_messages SET status = 'sent', sent_at = ?, attempts = attempts + 1 WHERE id = ?",
+      )
+      .run(new Date().toISOString(), id);
+  }
+
+  markOutboxRetry(id: string, error: string, maxAttempts = 5): void {
+    const row = this.db
+      .prepare("SELECT attempts FROM outbox_messages WHERE id = ?")
+      .get(id) as { attempts: number } | undefined;
+    const nextAttempts = (row?.attempts ?? 0) + 1;
+    const nextStatus = nextAttempts >= maxAttempts ? "failed" : "pending";
+    this.db
+      .prepare(
+        "UPDATE outbox_messages SET status = ?, attempts = ?, last_error = ? WHERE id = ?",
+      )
+      .run(nextStatus, nextAttempts, error.slice(0, 1000), id);
+  }
+
+  // ---- channel_bindings ----
+  bindChannel(binding: Omit<ChannelBindingRow, "created_at">): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO channel_bindings (id, run_id, binding_type, chat_id, root_message_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        binding.id,
+        binding.run_id,
+        binding.binding_type,
+        binding.chat_id,
+        binding.root_message_id,
+        new Date().toISOString(),
+      );
+  }
+
+  findRunByChannel(chatId: string, rootMessageId?: string | null): WorkflowRunRow | undefined {
+    if (rootMessageId) {
+      const b = this.db
+        .prepare(
+          `SELECT run_id FROM channel_bindings
+           WHERE chat_id = ? AND root_message_id = ? LIMIT 1`,
+        )
+        .get(chatId, rootMessageId) as { run_id: string } | undefined;
+      if (b) return this.getWorkflowRun(b.run_id);
+    }
+    const g = this.db
+      .prepare(
+        `SELECT run_id FROM channel_bindings
+         WHERE binding_type = 'worker_group' AND chat_id = ? LIMIT 1`,
+      )
+      .get(chatId) as { run_id: string } | undefined;
+    return g ? this.getWorkflowRun(g.run_id) : undefined;
+  }
+
+  // ---- document_bindings ----
+  upsertDocumentBinding(
+    doc: Omit<DocumentBindingRow, "last_comment_poll_at" | "created_at" | "updated_at">,
+  ): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO document_bindings (file_token, run_id, doc_type, author_role, title, url, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(file_token) DO UPDATE SET
+           title = excluded.title,
+           url = excluded.url,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        doc.file_token,
+        doc.run_id,
+        doc.doc_type,
+        doc.author_role,
+        doc.title,
+        doc.url,
+        now,
+        now,
+      );
+  }
+
+  getDocumentBinding(fileToken: string): DocumentBindingRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM document_bindings WHERE file_token = ?")
+      .get(fileToken) as DocumentBindingRow | undefined;
+  }
+
+  findDocumentBindingByRunAndType(
+    runId: string,
+    docType: DocumentBindingRow["doc_type"],
+  ): DocumentBindingRow | undefined {
+    return this.db
+      .prepare(
+        "SELECT * FROM document_bindings WHERE run_id = ? AND doc_type = ? ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(runId, docType) as DocumentBindingRow | undefined;
+  }
+
+  listDocumentBindings(): DocumentBindingRow[] {
+    return this.db
+      .prepare("SELECT * FROM document_bindings ORDER BY updated_at DESC")
+      .all() as unknown as DocumentBindingRow[];
+  }
+
+  touchDocumentPollTime(fileToken: string): void {
+    this.db
+      .prepare("UPDATE document_bindings SET last_comment_poll_at = ? WHERE file_token = ?")
+      .run(new Date().toISOString(), fileToken);
+  }
+
+  // ---- comment_handled ----
+  isCommentHandled(fileToken: string, commentId: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 FROM comment_handled WHERE file_token = ? AND comment_id = ?")
+      .get(fileToken, commentId);
+    return Boolean(row);
+  }
+
+  markCommentHandled(
+    fileToken: string,
+    commentId: string,
+    action: string,
+    replyId?: string,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO comment_handled (file_token, comment_id, reply_id, action, handled_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(fileToken, commentId, replyId ?? null, action, new Date().toISOString());
+  }
+
+  // ---- comment_edit_tasks ----
+  enqueueCommentEditTask(
+    task: Omit<CommentEditTaskRow, "status" | "result_summary" | "created_at" | "updated_at">,
+  ): { inserted: boolean; id: string } {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO comment_edit_tasks (
+          id, file_token, run_id, author_role, comment_id, comment_text,
+          requester_open_id, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+      )
+      .run(
+        task.id,
+        task.file_token,
+        task.run_id,
+        task.author_role,
+        task.comment_id,
+        task.comment_text,
+        task.requester_open_id,
+        now,
+        now,
+      );
+    return { inserted: Number(res.changes) > 0, id: task.id };
+  }
+
+  listQueuedCommentEdits(fileToken?: string): CommentEditTaskRow[] {
+    if (fileToken) {
+      return this.db
+        .prepare(
+          "SELECT * FROM comment_edit_tasks WHERE file_token = ? AND status IN ('queued','running') ORDER BY created_at ASC",
+        )
+        .all(fileToken) as unknown as CommentEditTaskRow[];
+    }
+    return this.db
+      .prepare(
+        "SELECT * FROM comment_edit_tasks WHERE status IN ('queued','running') ORDER BY created_at ASC",
+      )
+      .all() as unknown as CommentEditTaskRow[];
+  }
+
+  listAllCommentEdits(limit = 100): CommentEditTaskRow[] {
+    return this.db
+      .prepare("SELECT * FROM comment_edit_tasks ORDER BY created_at DESC LIMIT ?")
+      .all(limit) as unknown as CommentEditTaskRow[];
+  }
+
+  updateCommentEditTask(
+    id: string,
+    status: CommentEditTaskRow["status"],
+    resultSummary?: string,
+  ): void {
+    this.db
+      .prepare(
+        "UPDATE comment_edit_tasks SET status = ?, result_summary = COALESCE(?, result_summary), updated_at = ? WHERE id = ?",
+      )
+      .run(status, resultSummary ?? null, new Date().toISOString(), id);
+  }
+
+  // ---- arbitrations ----
+  createArbitration(
+    arb: Omit<ArbitrationRow, "status" | "decision" | "decided_by" | "created_at" | "resolved_at">,
+  ): ArbitrationRow {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO arbitrations (id, run_id, phase, round, summary, options_json, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`,
+      )
+      .run(arb.id, arb.run_id, arb.phase, arb.round, arb.summary, arb.options_json, now);
+    return this.getArbitration(arb.id)!;
+  }
+
+  getArbitration(id: string): ArbitrationRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM arbitrations WHERE id = ?")
+      .get(id) as ArbitrationRow | undefined;
+  }
+
+  listArbitrations(status?: ArbitrationRow["status"]): ArbitrationRow[] {
+    if (status) {
+      return this.db
+        .prepare("SELECT * FROM arbitrations WHERE status = ? ORDER BY created_at DESC")
+        .all(status) as unknown as ArbitrationRow[];
+    }
+    return this.db
+      .prepare("SELECT * FROM arbitrations ORDER BY created_at DESC")
+      .all() as unknown as ArbitrationRow[];
+  }
+
+  findPendingArbitrationForRun(runId: string): ArbitrationRow | undefined {
+    return this.db
+      .prepare(
+        "SELECT * FROM arbitrations WHERE run_id = ? AND status = 'pending' ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(runId) as ArbitrationRow | undefined;
+  }
+
+  resolveArbitration(id: string, decision: string, decidedBy: string): ArbitrationRow | undefined {
+    this.db
+      .prepare(
+        "UPDATE arbitrations SET status = 'resolved', decision = ?, decided_by = ?, resolved_at = ? WHERE id = ? AND status = 'pending'",
+      )
+      .run(decision, decidedBy, new Date().toISOString(), id);
+    return this.getArbitration(id);
+  }
+
+  // ---- pending_dev_setups ----
+  upsertPendingDevSetup(
+    setup: Omit<PendingDevSetupRow, "status" | "created_at" | "updated_at">,
+  ): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO pending_dev_setups (run_id, chat_id, root_message_id, reason, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'waiting', ?, ?)
+         ON CONFLICT(run_id) DO UPDATE SET
+           reason = excluded.reason,
+           status = 'waiting',
+           updated_at = excluded.updated_at`,
+      )
+      .run(setup.run_id, setup.chat_id, setup.root_message_id, setup.reason, now, now);
+  }
+
+  getPendingDevSetup(runId: string): PendingDevSetupRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM pending_dev_setups WHERE run_id = ? AND status = 'waiting'")
+      .get(runId) as PendingDevSetupRow | undefined;
+  }
+
+  resolvePendingDevSetup(runId: string, status: "resolved" | "cancelled" = "resolved"): void {
+    this.db
+      .prepare("UPDATE pending_dev_setups SET status = ?, updated_at = ? WHERE run_id = ?")
+      .run(status, new Date().toISOString(), runId);
+  }
+
+  // ---- project_stage_reviews ----
+  recordStageReview(review: Omit<ProjectStageReviewRow, "created_at">): void {
+    this.db
+      .prepare(
+        `INSERT INTO project_stage_reviews (id, run_id, stage, decision, feedback, decided_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        review.id,
+        review.run_id,
+        review.stage,
+        review.decision,
+        review.feedback,
+        review.decided_by,
+        new Date().toISOString(),
+      );
+  }
+
+  listStageReviews(runId: string): ProjectStageReviewRow[] {
+    return this.db
+      .prepare("SELECT * FROM project_stage_reviews WHERE run_id = ? ORDER BY created_at DESC")
+      .all(runId) as unknown as ProjectStageReviewRow[];
+  }
+
+  // ---- pending_clarifications ----
+  upsertPendingClarification(
+    item: Omit<PendingClarificationRow, "answers_json" | "status" | "created_at" | "updated_at">,
+  ): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO pending_clarifications (
+          id, run_id, chat_id, root_message_id, round, questions_json, defaults_json, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          round = excluded.round,
+          questions_json = excluded.questions_json,
+          defaults_json = excluded.defaults_json,
+          status = 'waiting',
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        item.id,
+        item.run_id,
+        item.chat_id,
+        item.root_message_id,
+        item.round,
+        item.questions_json,
+        item.defaults_json,
+        now,
+        now,
+      );
+  }
+
+  getWaitingClarificationForRun(runId: string): PendingClarificationRow | undefined {
+    return this.db
+      .prepare(
+        "SELECT * FROM pending_clarifications WHERE run_id = ? AND status = 'waiting' ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(runId) as PendingClarificationRow | undefined;
+  }
+
+  resolvePendingClarification(
+    id: string,
+    status: "resolved" | "skipped" | "cancelled",
+    answersJson?: string,
+  ): void {
+    this.db
+      .prepare(
+        "UPDATE pending_clarifications SET status = ?, answers_json = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(status, answersJson ?? null, new Date().toISOString(), id);
+  }
+
+  // ---- Crash Recovery Snapshot ----
+  getRecoverySnapshot(): {
+    interruptedRuns: WorkflowRunRow[];
+    pendingArbitrations: ArbitrationRow[];
+    unfinishedCommentEdits: CommentEditTaskRow[];
+    readyOutbox: OutboxMessageRow[];
+  } {
+    // Reset any 'running' comment edits back to 'queued' on startup crash recovery
+    this.db
+      .prepare("UPDATE comment_edit_tasks SET status = 'queued' WHERE status = 'running'")
+      .run();
+
+    const interruptedRuns = this.db
+      .prepare(
+        "SELECT * FROM workflow_runs WHERE status IN ('调研中', '研发中') ORDER BY updated_at ASC",
+      )
+      .all() as unknown as WorkflowRunRow[];
+    const pendingArbitrations = this.listArbitrations("pending");
+    const unfinishedCommentEdits = this.listQueuedCommentEdits();
+    const readyOutbox = this.listReadyOutbox(100);
+
+    return {
+      interruptedRuns,
+      pendingArbitrations,
+      unfinishedCommentEdits,
+      readyOutbox,
+    };
+  }
+}

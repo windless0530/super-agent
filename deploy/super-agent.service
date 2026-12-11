@@ -1,0 +1,20 @@
+[Unit]
+Description=Super Agent v2 Multi-Agent Workbench (6-Bot Feishu + Web Dashboard)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ubuntu/workspace/super-agent
+Environment=NODE_ENV=production
+Environment=PATH=/home/ubuntu/.nvm/versions/node/v24.13.1/bin:/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=SUPER_AGENT_CONFIG=/home/ubuntu/workspace/super-agent/config/runtime.yaml
+ExecStart=/home/ubuntu/.nvm/versions/node/v24.13.1/bin/node --max-old-space-size=768 /home/ubuntu/workspace/super-agent/dist/index.js
+Restart=always
+RestartSec=3s
+TimeoutStopSec=15s
+MemoryHigh=1536M
+MemoryMax=2G
+
+[Install]
+WantedBy=default.target

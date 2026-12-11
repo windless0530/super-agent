@@ -1,0 +1,262 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import {
+  formatWorkerGroupName,
+} from "../../src/channels/feishu/feishu-channel.js";
+import {
+  buildIntentContract,
+  IntentClarifier,
+  isExplicitSkipClarification,
+} from "../../src/channels/feishu/intent-clarifier.js";
+import {
+  routeBoundThreadMessage,
+  routeNewIntent,
+} from "../../src/channels/feishu/intent-router.js";
+import {
+  detectDocFormat,
+  formatTaskDocTitle,
+  LarkCliClient,
+} from "../../src/channels/feishu/lark-cli-client.js";
+import { loadRuntimeConfig } from "../../src/config/loader.js";
+import { SqliteStore } from "../../src/store/sqlite-store.js";
+
+test("IntentRouter guards write authorization, defaults substantive requests to research, and handles combo & greetings", () => {
+  assert.equal(
+    formatWorkerGroupName("research", "SA-20261211-002", "多Agent架构调研"),
+    "Agent Worker-研究-SA-20261211-002-多Agent架构调研",
+  );
+  assert.equal(
+    formatWorkerGroupName("development", "SA-20261211-002", "多Agent架构实现"),
+    "Agent Worker-研发-SA-20261211-002-多Agent架构实现",
+  );
+
+  // Pure greeting
+  const g = routeNewIntent("你好！");
+  assert.equal(g.action, "greeting");
+
+  // Substantive request with URL containing 'implement' or 'fix' MUST NOT trigger development
+  const r1 = routeNewIntent(
+    "帮我看下 https://github.com/org/fix-bug-implement-tool 的架构设计，写一份 One Page 分析",
+  );
+  assert.equal(r1.action, "start_workflow");
+  if (r1.action === "start_workflow") {
+    assert.equal(r1.kind, "research");
+  }
+
+  // Conditional combo
+  const r2 = routeNewIntent("先调研飞书长连接方案，如果可行就直接实现");
+  assert.equal(r2.action, "start_workflow");
+  if (r2.action === "start_workflow") {
+    assert.equal(r2.kind, "research_then_development");
+  }
+
+  // Explicit development verb
+  const r3 = routeNewIntent("帮我开发一个监控脚本，仓库 windless0530/demo");
+  assert.equal(r3.action, "start_workflow");
+  if (r3.action === "start_workflow") {
+    assert.equal(r3.kind, "development");
+  }
+});
+
+test("IntentRouter bound-thread gives explicit commands highest priority over arbitration/revision", () => {
+  const dummyRun: any = {
+    run_id: "SA-20261211-001",
+    status: "调研待验收",
+    phase: "research_awaiting_acceptance",
+  };
+  const cmd = routeBoundThreadMessage({
+    rawText: "启动研发 windless0530/demo",
+    run: dummyRun,
+    pendingArbitrationId: "arb_1",
+  });
+  assert.equal(cmd.action, "explicit_command");
+  if (cmd.action === "explicit_command") {
+    assert.equal(cmd.command, "start_dev");
+  }
+
+  const arb = routeBoundThreadMessage({
+    rawText: "采纳方案 B",
+    run: dummyRun,
+    pendingArbitrationId: "arb_1",
+  });
+  assert.equal(arb.action, "resolve_arbitration");
+
+  const rev = routeBoundThreadMessage({
+    rawText: "请补充一下内存占用对比表格",
+    run: dummyRun,
+  });
+  assert.equal(rev.action, "revise_research");
+});
+
+test("IntentClarifier skips immediately on explicit skip and builds <intent-contract>", async () => {
+  const clarifier = new IntentClarifier();
+  assert.equal(isExplicitSkipClarification("按默认开始"), true);
+  assert.equal(isExplicitSkipClarification("无需澄清，直接开始"), true);
+
+  const assessment = await clarifier.assess({
+    prompt: "直接开始调研方案",
+    kind: "research",
+    workspaceDir: "/tmp",
+  });
+  assert.equal(assessment.needsClarification, false);
+
+  const contract = buildIntentContract({
+    prompt: "调研方案",
+    kind: "research",
+  });
+  assert.ok(contract.includes("<intent-contract>"));
+  assert.ok(contract.includes("</intent-contract>"));
+});
+
+test("LarkCliClient detects XML/Markdown, updates same doc in-place, and retries 99991672 with --as user without creating duplicate doc", async () => {
+  assert.equal(detectDocFormat("<docx><paragraph>hi</paragraph></docx>"), "xml");
+  assert.equal(detectDocFormat("# Markdown title"), "markdown");
+  assert.equal(
+    formatTaskDocTitle("SA-20261211-001", "research", "超长项目名称测试一二三四五六七八九十甲乙丙"),
+    "SA-20261211-001｜【方案】超长项目名称测试一二三四五六七八九十甲乙",
+  );
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-lark-cli-"));
+  const store = new SqliteStore(path.join(tmp, "sa.db"));
+  const config = loadRuntimeConfig();
+  config.feishu.drive_root_folder = "";
+  const calls: string[][] = [];
+
+  const client = new LarkCliClient(config, store, async (args) => {
+    calls.push(args);
+    if (args.includes("+create")) {
+      return {
+        stdout: JSON.stringify({
+          data: { document_id: "doxcnUNIQUE123", url: "https://feishu.cn/docx/doxcnUNIQUE123" },
+        }),
+        stderr: "error 99991672: bot missing media upload permission for @./arch.png",
+        exitCode: 0,
+      };
+    }
+    return { stdout: '{"ok":true}', stderr: "", exitCode: 0 };
+  });
+
+  try {
+    const runId = "SA-20261211-505";
+    store.createWorkflowRun({
+      run_id: runId,
+      project_name: "文档补传测试",
+      kind: "research",
+      status: "调研中",
+      phase: "research",
+      prompt: "p",
+      intent_contract: null,
+      workspace_dir: tmp,
+      repo_url: null,
+      repo_dir: null,
+      branch_name: null,
+      preview_url: null,
+      preview_port: null,
+      research_doc_url: null,
+      spec_doc_url: null,
+      acceptance_doc_url: null,
+      thread_a_chat_id: null,
+      thread_a_root_msg_id: null,
+      worker_chat_id: null,
+      current_round: 1,
+      spec_sha256: null,
+      open_questions_json: null,
+      metadata_json: null,
+    });
+
+    const pub = await client.publishOrUpdateTaskDocument({
+      runId,
+      projectName: "文档补传测试",
+      docType: "research",
+      authorRole: "planner",
+      content: "# 方案\n![](@./arch.png)",
+      workspaceDir: tmp,
+    });
+
+    assert.equal(pub.documentId, "doxcnUNIQUE123");
+    assert.equal(pub.usedUserFallback, true);
+    assert.ok(pub.diagnostic?.includes("99991672"));
+    // Must have called +create ONCE and then +update on SAME doc with --as user (NEVER a second +create!)
+    assert.equal(calls.filter((c) => c.includes("+create")).length, 1);
+    const updateCalls = calls.filter((c) => c.includes("+update"));
+    assert.equal(updateCalls.length, 1);
+    assert.ok(updateCalls[0].includes("doxcnUNIQUE123"));
+    assert.ok(updateCalls[0].includes("user"));
+
+    // Second revision must update in-place without calling +create again
+    await client.publishOrUpdateTaskDocument({
+      runId,
+      projectName: "文档补传测试",
+      docType: "research",
+      authorRole: "planner",
+      content: "# 方案 v2",
+      workspaceDir: tmp,
+    });
+    assert.equal(calls.filter((c) => c.includes("+create")).length, 1);
+  } finally {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("LarkCliClient resolves Feed Group tags by name and assigns research/dev chats via batch_add_item with caching", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-feed-tag-"));
+  const store = new SqliteStore(path.join(tmp, "sa.db"));
+  const config = loadRuntimeConfig();
+  const calls: string[][] = [];
+
+  const client = new LarkCliClient(config, store, async (args) => {
+    calls.push(args);
+    if (args.includes("+feed-group-list")) {
+      return {
+        stdout: JSON.stringify({
+          data: {
+            groups: [
+              { group_id: "ofg_research_01", name: "Super Agent | 方案", type: "normal" },
+              { group_id: "ofg_dev_02", name: "Super Agent | 研发", type: "normal" },
+            ],
+          },
+        }),
+        stderr: "",
+        exitCode: 0,
+      };
+    }
+    if (args.includes("batch_add_item")) {
+      return { stdout: JSON.stringify({ data: { failed_items: [] } }), stderr: "", exitCode: 0 };
+    }
+    return { stdout: "{}", stderr: "", exitCode: 0 };
+  });
+
+  try {
+    const r1 = await client.assignChatToFeedGroupByName(
+      "oc_research_chat_1",
+      "Super Agent | 方案",
+      tmp,
+    );
+    assert.equal(r1.ok, true);
+    assert.equal(r1.feedGroupId, "ofg_research_01");
+
+    const r2 = await client.assignChatToFeedGroupByName(
+      "oc_dev_chat_1",
+      "Super Agent | 研发",
+      tmp,
+    );
+    assert.equal(r2.ok, true);
+    assert.equal(r2.feedGroupId, "ofg_dev_02");
+
+    // +feed-group-list should only be called ONCE because both labels were cached from the first listing
+    assert.equal(calls.filter((c) => c.includes("+feed-group-list")).length, 1);
+    const addCalls = calls.filter((c) => c.includes("batch_add_item"));
+    assert.equal(addCalls.length, 2);
+    assert.ok(addCalls[0].includes('{"feed_group_id":"ofg_research_01"}'));
+    assert.ok(addCalls[0].includes('{"items":[{"feed_id":"oc_research_chat_1","feed_type":"chat"}]}'));
+    assert.ok(addCalls[1].includes('{"feed_group_id":"ofg_dev_02"}'));
+    assert.ok(addCalls[1].includes('{"items":[{"feed_id":"oc_dev_chat_1","feed_type":"chat"}]}'));
+  } finally {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

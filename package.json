@@ -1,0 +1,33 @@
+{
+  "name": "super-agent",
+  "version": "2.0.0",
+  "description": "Personal multi-agent collaboration workbench with Feishu 6-bot integration, dual workflows, and zero-dependency web dashboard.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "eslint src tests",
+    "test": "node --test --import tsx tests/unit/*.test.ts",
+    "test:e2e": "node --test --import tsx tests/e2e/*.test.ts",
+    "test:all": "node --test --import tsx tests/unit/*.test.ts tests/e2e/*.test.ts",
+    "start": "node --max-old-space-size=768 dist/index.js",
+    "dev": "node --max-old-space-size=768 --import tsx src/index.ts"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.45.0",
+    "yaml": "^2.7.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.25.0",
+    "@types/node": "^22.14.0",
+    "eslint": "^9.25.0",
+    "globals": "^16.0.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "typescript-eslint": "^8.31.0"
+  }
+}

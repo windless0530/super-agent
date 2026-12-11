@@ -1,0 +1,393 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { ToolTraceEntry } from "../backends/types.js";
+import type { RuntimeConfig } from "../config/schema.js";
+import type { AgentLoop } from "../runtime/agent-loop.js";
+import type { HostSkillCatalog } from "../skills/host-skill-catalog.js";
+import type { SqliteStore } from "../store/sqlite-store.js";
+
+export interface OpenQuestion {
+  id: string;
+  blocking: boolean;
+  text: string;
+}
+
+export interface ResearchReviewVerdict {
+  approved: boolean;
+  summary: string;
+  issues: string[];
+  evidenceAuditPassed: boolean;
+}
+
+export interface ResearchCheckpoint {
+  runId: string;
+  round: number;
+  maxRounds: number;
+  draftMarkdown: string;
+  plannerToolTrace: ToolTraceEntry[];
+  reviewVerdicts: Array<{ round: number; verdict: ResearchReviewVerdict }>;
+  openQuestions: OpenQuestion[];
+  consensusReached: boolean;
+  updatedAt: string;
+}
+
+export interface ResearchWorkflowResult {
+  runId: string;
+  finalMarkdown: string;
+  roundsExecuted: number;
+  consensusReached: boolean;
+  openQuestions: OpenQuestion[];
+  hasBlockingOpenQuestions: boolean;
+  unresolvedDisagreement: boolean;
+  plannerToolTrace: ToolTraceEntry[];
+  checkpointPath: string;
+}
+
+export function extractOpenQuestions(markdown: string): OpenQuestion[] {
+  const results: OpenQuestion[] = [];
+  const seen = new Set<string>();
+  const regex = /\b(OPEN-\d{2,3})\b\s*[:：-]?\s*(\[BLOCKING\])?\s*(.+)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(markdown)) !== null) {
+    const id = match[1].toUpperCase();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const rawLine = match[3].trim();
+    const blocking =
+      Boolean(match[2]) || /\[BLOCKING\]/i.test(rawLine) || /阻塞/.test(rawLine);
+    results.push({
+      id,
+      blocking,
+      text: rawLine.replace(/\[BLOCKING\]/gi, "").trim(),
+    });
+  }
+  return results;
+}
+
+export function parseReviewVerdict(rawText: string): ResearchReviewVerdict {
+  const jsonMatch = rawText.match(/```json\s*([\s\S]*?)```/i) || rawText.match(/(\{[\s\S]*\})/);
+  if (jsonMatch) {
+    try {
+      const obj = JSON.parse(jsonMatch[1]);
+      return {
+        approved: Boolean(obj.approved),
+        summary: String(obj.summary || rawText.slice(0, 400)),
+        issues: Array.isArray(obj.issues) ? obj.issues.map(String) : [],
+        evidenceAuditPassed:
+          obj.evidenceAuditPassed !== undefined ? Boolean(obj.evidenceAuditPassed) : true,
+      };
+    } catch {
+      // fall through
+    }
+  }
+  const approved =
+    /\bAPPROVED\b/i.test(rawText) &&
+    !/\bREJECT(ED)?\b/i.test(rawText) &&
+    !/不通过|驳回/.test(rawText);
+  return {
+    approved,
+    summary: rawText.slice(0, 600),
+    issues: approved ? [] : [rawText.slice(0, 400)],
+    evidenceAuditPassed: !/零检索|无检索证据|ZERO_RETRIEVAL/i.test(rawText),
+  };
+}
+
+export function formatToolTraceForAuditor(trace: ToolTraceEntry[]): string {
+  if (trace.length === 0) {
+    return "[AUDIT_ALERT: ZERO_RETRIEVAL_EVIDENCE — Planner executed 0 tool/retrieval calls in this round.]";
+  }
+  return trace
+    .map(
+      (t, i) =>
+        `${i + 1}. tool=${t.tool} error=${Boolean(t.isError)} input=${JSON.stringify(t.input ?? {}).slice(0, 200)} output=${(t.outputPreview ?? "").slice(0, 240)}`,
+    )
+    .join("\n");
+}
+
+export class ResearchWorkflow {
+  constructor(
+    private readonly config: RuntimeConfig,
+    private readonly store: SqliteStore,
+    private readonly agentLoop: AgentLoop,
+    private readonly skillCatalog?: HostSkillCatalog,
+    private readonly options: {
+      maxRounds?: number;
+      requireRetrievalEvidence?: boolean;
+    } = {},
+  ) {}
+
+  async run(params: {
+    runId: string;
+    projectName?: string;
+    prompt: string;
+    intentContract?: string | null;
+    workspaceDir: string;
+    humanRevisionInstruction?: string;
+    onProgress?: (msg: string) => Promise<void> | void;
+    onRoleMessage?: (
+      role: "planner" | "plan_reviewer",
+      msg: string,
+    ) => Promise<void> | void;
+  }): Promise<ResearchWorkflowResult> {
+    const maxRounds = this.options.maxRounds ?? 3;
+    const requireEvidence = this.options.requireRetrievalEvidence ?? true;
+    const wsRoot = params.workspaceDir || this.config.server.workspace_root;
+    const researchDir = path.join(wsRoot, "research");
+    fs.mkdirSync(researchDir, { recursive: true });
+    const checkpointPath = path.join(researchDir, "research-state.json");
+
+    let checkpoint: ResearchCheckpoint = this.loadCheckpoint(checkpointPath) ?? {
+      runId: params.runId,
+      round: 0,
+      maxRounds,
+      draftMarkdown: "",
+      plannerToolTrace: [],
+      reviewVerdicts: [],
+      openQuestions: [],
+      consensusReached: false,
+      updatedAt: new Date().toISOString(),
+    };
+
+    // If continuing with human revision instructions, allow up to maxRounds new rounds from current draft
+    const startRound = params.humanRevisionInstruction
+      ? 1
+      : Math.min(maxRounds, checkpoint.round + 1);
+    if (params.humanRevisionInstruction) {
+      checkpoint.consensusReached = false;
+    }
+
+    const docSkillsBlock = this.skillCatalog?.buildDefaultDocSkillsPrompt() ?? "";
+    let lastFeedback = params.humanRevisionInstruction
+      ? `【人类修订指令】\n${params.humanRevisionInstruction}`
+      : checkpoint.reviewVerdicts[checkpoint.reviewVerdicts.length - 1]?.verdict.summary ?? "";
+
+    let roundsExecuted = checkpoint.round;
+
+    for (let round = startRound; round <= maxRounds; round += 1) {
+      roundsExecuted = round;
+      this.store.updateWorkflowRun(params.runId, {
+        status: "调研中",
+        phase: `research_round_${round}`,
+        current_round: round,
+      });
+
+      const startMsg =
+        round === startRound
+          ? [
+              `收到指令，开始处理（任务 ${params.runId}）`,
+              `- 任务标题：${params.projectName || "技术调研方案"}`,
+              `- 任务目标：${params.prompt.slice(0, 300)}`,
+              params.humanRevisionInstruction
+                ? `- 本次修订要求：${params.humanRevisionInstruction.slice(0, 260)}`
+                : "",
+              `- 当前轮次：第 ${round}/${maxRounds} 轮深度调研与方案撰写中...`,
+            ]
+              .filter(Boolean)
+              .join("\n")
+          : [
+              `收到第 ${round - 1} 轮评审反馈，开始第 ${round}/${maxRounds} 轮修订（任务 ${params.runId}）`,
+              `- 重点整改项：\n${lastFeedback.slice(0, 400)}`,
+            ].join("\n");
+
+      await params.onRoleMessage?.("planner", startMsg);
+      await params.onProgress?.(startMsg);
+
+      const plannerSystem = [
+        "你是 SA-方案-导师（planner）。你负责深度调研并撰写高质量、可落地的技术方案文档。",
+        "严格约束：",
+        "1. 严禁零检索纯脑补：必须通过真实工具/文件/搜索检索收集硬证据并在方案中标注依据。",
+        "2. 如有待决或阻塞问题，使用 `OPEN-01: [BLOCKING] ...` 或 `OPEN-02: ...` 格式列出，便于下游 Spec 消费。",
+        "3. 输出完整 Markdown（或 DocxXML）方案文档。",
+        docSkillsBlock ? `\n已预加载宿主机文档规范 Skill：\n${docSkillsBlock}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const plannerPromptParts = [
+        `任务编号：${params.runId}`,
+        `用户目标：\n${params.prompt}`,
+        params.intentContract ? `已确认意图契约：\n${params.intentContract}` : "",
+        checkpoint.draftMarkdown
+          ? `上一轮方案草稿：\n${checkpoint.draftMarkdown}`
+          : "",
+        lastFeedback ? `本轮需要落实的审阅/修订意见：\n${lastFeedback}` : "",
+        "请完成本轮调研并输出更新后的完整技术方案文档。",
+      ].filter(Boolean);
+
+      const plannerRes = await this.agentLoop.run({
+        role: "planner",
+        systemPrompt: plannerSystem,
+        messages: [{ role: "user", content: plannerPromptParts.join("\n\n") }],
+        workspaceDir: params.workspaceDir,
+      });
+
+      const draft = plannerRes.text.trim();
+      const roundPlanPath = path.join(researchDir, `round-${round}-plan.md`);
+      fs.writeFileSync(roundPlanPath, draft, "utf8");
+
+      const traceSummary = formatToolTraceForAuditor(plannerRes.toolTrace);
+      const hasRetrievalEvidence = plannerRes.toolTrace.length > 0;
+      const roundOpenQs = extractOpenQuestions(draft);
+      const uniqueTools = Array.from(new Set(plannerRes.toolTrace.map((t) => t.tool)));
+      const draftExcerpt = draft
+        .split("\n")
+        .filter((l) => l.trim().length > 0)
+        .slice(0, 12)
+        .join("\n")
+        .slice(0, 700);
+
+      const submitMsg = [
+        `第 ${round} 轮的方案已经提交，请评审核对：`,
+        `- 任务编号：${params.runId}（第 ${round}/${maxRounds} 轮）`,
+        `- 检索证据：执行 ${plannerRes.toolTrace.length} 次工具调用${uniqueTools.length > 0 ? `（${uniqueTools.join(", ")}）` : "（无）"}`,
+        roundOpenQs.length > 0
+          ? `- 待决问题：${roundOpenQs.map((q) => `${q.id}${q.blocking ? "[BLOCKING]" : ""}`).join("、")}`
+          : "- 待决问题：无阻塞项",
+        `- 方案核心摘要：\n${draftExcerpt}`,
+      ].join("\n");
+
+      await params.onRoleMessage?.("planner", submitMsg);
+      await params.onProgress?.(submitMsg);
+
+      const reviewerSystem = [
+        "你是 SA-方案-圣裁（plan_reviewer），独立于作者模型进行硬证据审计。",
+        "审计铁律：",
+        "1. 检查作者真实工具检索轨迹（toolTrace）。如果作者零检索纯脑补，必须驳回（approved=false, evidenceAuditPassed=false）。",
+        "2. 核查方案架构可行性、边界条件、风险控制与 OPEN-XX 阻塞项标注。",
+        "3. 请务必输出一个 JSON 代码块：",
+        '```json\n{"approved": true|false, "evidenceAuditPassed": true|false, "summary": "简明结论", "issues": ["问题1"]}\n```',
+      ].join("\n");
+
+      const reviewerPrompt = [
+        `任务编号：${params.runId}（第 ${round}/${maxRounds} 轮）`,
+        `用户原始需求：\n${params.prompt}`,
+        params.intentContract ? `意图契约：\n${params.intentContract}` : "",
+        `=== 作者真实工具检索轨迹 (toolTrace) ===\n${traceSummary}`,
+        `=== 方案正文 ===\n${draft}`,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      const reviewerRes = await this.agentLoop.run({
+        role: "plan_reviewer",
+        systemPrompt: reviewerSystem,
+        messages: [{ role: "user", content: reviewerPrompt }],
+        workspaceDir: params.workspaceDir,
+      });
+
+      const verdict = parseReviewVerdict(reviewerRes.text);
+      if (requireEvidence && !hasRetrievalEvidence) {
+        verdict.approved = false;
+        verdict.evidenceAuditPassed = false;
+        verdict.issues = [
+          "ZERO_RETRIEVAL_EVIDENCE: 作者本轮未执行任何真实检索/工具调用，纯脑补输出被硬证据门禁自动驳回。",
+          ...verdict.issues,
+        ];
+        verdict.summary = `硬证据门禁驳回（零检索轨迹）。${verdict.summary}`;
+      }
+
+      const roundReviewPath = path.join(researchDir, `round-${round}-review.json`);
+      fs.writeFileSync(
+        roundReviewPath,
+        JSON.stringify({ round, verdict, toolTraceCount: plannerRes.toolTrace.length }, null, 2),
+        "utf8",
+      );
+
+      const reviewMsg = [
+        `第 ${round} 轮评审结果：${verdict.approved ? "✅ 通过" : "❌ 打回修订"}`,
+        `- 任务编号：${params.runId}（第 ${round}/${maxRounds} 轮）`,
+        `- 证据审计：${verdict.evidenceAuditPassed ? `✅ 通过（核验 ${plannerRes.toolTrace.length} 条检索轨迹）` : "❌ 驳回（缺少真实检索硬证据）"}`,
+        `- 评审结论：${verdict.summary.slice(0, 500)}`,
+        verdict.issues.length > 0
+          ? `- 修改建议：\n${verdict.issues.map((iss, idx) => `  ${idx + 1}. ${iss}`).join("\n")}`
+          : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      await params.onRoleMessage?.("plan_reviewer", reviewMsg);
+      await params.onProgress?.(reviewMsg);
+
+      checkpoint = {
+        runId: params.runId,
+        round,
+        maxRounds,
+        draftMarkdown: draft,
+        plannerToolTrace: [...checkpoint.plannerToolTrace, ...plannerRes.toolTrace],
+        reviewVerdicts: [...checkpoint.reviewVerdicts, { round, verdict }],
+        openQuestions: extractOpenQuestions(draft),
+        consensusReached: verdict.approved,
+        updatedAt: new Date().toISOString(),
+      };
+      this.saveCheckpoint(checkpointPath, checkpoint);
+
+      if (verdict.approved) {
+        break;
+      }
+
+      lastFeedback = [
+        `审裁结论：${verdict.summary}`,
+        verdict.issues.length > 0 ? `需修复问题：\n- ${verdict.issues.join("\n- ")}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+    }
+
+    let finalMarkdown = checkpoint.draftMarkdown;
+    const unresolvedDisagreement = !checkpoint.consensusReached;
+
+    if (unresolvedDisagreement) {
+      const lastVerdict =
+        checkpoint.reviewVerdicts[checkpoint.reviewVerdicts.length - 1]?.verdict;
+      const disagreementSection = [
+        "",
+        "---",
+        "## 未决分歧（满 3 轮未达成一致，待人工拍板）",
+        "",
+        `- **SA-方案-圣裁最终意见**：${lastVerdict?.summary || "仍有未解决分歧"}`,
+        ...(lastVerdict?.issues ?? []).map((iss) => `  - ${iss}`),
+        "- **决策建议**：请在飞书主串、看板或文档评论中指示采纳当前方案或给出修订方向。",
+        "",
+      ].join("\n");
+      if (!finalMarkdown.includes("## 未决分歧")) {
+        finalMarkdown += disagreementSection;
+      }
+    }
+
+    const finalPlanPath = path.join(researchDir, "final-plan.md");
+    fs.writeFileSync(finalPlanPath, finalMarkdown, "utf8");
+
+    const openQuestions = extractOpenQuestions(finalMarkdown);
+    const hasBlockingOpenQuestions = openQuestions.some((q) => q.blocking);
+
+    this.store.updateWorkflowRun(params.runId, {
+      open_questions_json: JSON.stringify(openQuestions),
+      current_round: roundsExecuted,
+    });
+
+    return {
+      runId: params.runId,
+      finalMarkdown,
+      roundsExecuted,
+      consensusReached: checkpoint.consensusReached,
+      openQuestions,
+      hasBlockingOpenQuestions,
+      unresolvedDisagreement,
+      plannerToolTrace: checkpoint.plannerToolTrace,
+      checkpointPath,
+    };
+  }
+
+  private loadCheckpoint(filePath: string): ResearchCheckpoint | null {
+    if (!fs.existsSync(filePath)) return null;
+    try {
+      return JSON.parse(fs.readFileSync(filePath, "utf8")) as ResearchCheckpoint;
+    } catch {
+      return null;
+    }
+  }
+
+  private saveCheckpoint(filePath: string, data: ResearchCheckpoint): void {
+    fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf8");
+  }
+}

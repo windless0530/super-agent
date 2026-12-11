@@ -1,0 +1,371 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import type {
+  AgentBackend,
+  AgentExecutionRequest,
+  AgentExecutionResult,
+} from "../../src/backends/types.js";
+import { BackendRegistry } from "../../src/backends/registry.js";
+import { DevDeliveryGate } from "../../src/collaboration/dev-delivery.js";
+import {
+  assertRoleWriteBoundary,
+  DevelopmentOrchestrator,
+  sha256,
+} from "../../src/collaboration/orchestrator.js";
+import { RepoProvisioner } from "../../src/collaboration/repo-provisioner.js";
+import {
+  extractOpenQuestions,
+  ResearchWorkflow,
+} from "../../src/collaboration/research-workflow.js";
+import {
+  parseSelfTestHandoff,
+  verifySelfTestHandoff,
+} from "../../src/collaboration/self-test-gate.js";
+import { loadRuntimeConfig } from "../../src/config/loader.js";
+import { AgentLoop } from "../../src/runtime/agent-loop.js";
+import { ToolRegistry } from "../../src/runtime/tool-registry.js";
+import { SqliteStore } from "../../src/store/sqlite-store.js";
+
+class MockBackend implements AgentBackend {
+  readonly kind = "agy_cli" as const;
+  constructor(
+    private readonly handler: (req: AgentExecutionRequest) => AgentExecutionResult,
+  ) {}
+  async execute(req: AgentExecutionRequest): Promise<AgentExecutionResult> {
+    return this.handler(req);
+  }
+}
+
+test("ResearchWorkflow rejects zero-retrieval drafts, accepts evidence-backed draft, and extracts OPEN-XX", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-res-wf-"));
+  const store = new SqliteStore(path.join(tmp, "sa.db"));
+  const config = loadRuntimeConfig();
+  let plannerRound = 0;
+
+  const mock = new MockBackend((req) => {
+    if (req.role === "planner") {
+      plannerRound += 1;
+      const trace =
+        plannerRound === 1
+          ? []
+          : [
+              {
+                tool: "search_web",
+                input: { q: "node:sqlite wal" },
+                outputPreview: "verified docs",
+                timestamp: new Date().toISOString(),
+              },
+            ];
+      return {
+        text: `# 技术方案 Round ${plannerRound}\n\nOPEN-01: [BLOCKING] 确认认证模式\nOPEN-02: 确认日志保留周期`,
+        backend: "agy_cli",
+        model: "mock",
+        finishReason: "stop",
+        toolTrace: trace,
+        usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+        durationMs: 10,
+      };
+    }
+    return {
+      text: '```json\n{"approved": true, "evidenceAuditPassed": true, "summary": "ok", "issues": []}\n```',
+      backend: "agy_cli",
+      model: "mock",
+      finishReason: "stop",
+      toolTrace: [],
+      usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+      durationMs: 10,
+    };
+  });
+
+  const backends = new BackendRegistry();
+  backends.register(mock);
+  const loop = new AgentLoop(config, backends, new ToolRegistry());
+  const wf = new ResearchWorkflow(config, store, loop);
+
+  try {
+    const runId = "SA-20261211-101";
+    const ws = path.join(tmp, runId);
+    fs.mkdirSync(ws, { recursive: true });
+    store.createWorkflowRun({
+      run_id: runId,
+      project_name: "调研硬证据门禁测试",
+      kind: "research",
+      status: "调研中",
+      phase: "research",
+      prompt: "调研 SQLite WAL 架构",
+      intent_contract: null,
+      workspace_dir: ws,
+      repo_url: null,
+      repo_dir: null,
+      branch_name: null,
+      preview_url: null,
+      preview_port: null,
+      research_doc_url: null,
+      spec_doc_url: null,
+      acceptance_doc_url: null,
+      thread_a_chat_id: null,
+      thread_a_root_msg_id: null,
+      worker_chat_id: null,
+      current_round: 0,
+      spec_sha256: null,
+      open_questions_json: null,
+      metadata_json: null,
+    });
+
+    const result = await wf.run({
+      runId,
+      prompt: "调研 SQLite WAL 架构",
+      workspaceDir: ws,
+    });
+    // Round 1 had 0 tool trace -> auto-rejected by hard evidence gate; Round 2 had trace -> approved
+    assert.equal(result.roundsExecuted, 2);
+    assert.equal(result.consensusReached, true);
+    assert.equal(result.hasBlockingOpenQuestions, true);
+    assert.equal(result.openQuestions.length, 2);
+    assert.equal(extractOpenQuestions(result.finalMarkdown)[0].id, "OPEN-01");
+  } finally {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("SelfTestHandoff rejects wrong spec hash and localhost preview URL, accepts valid handoff", async () => {
+  const expectedSha = sha256("# spec");
+  const bad = await verifySelfTestHandoff({
+    handoff: {
+      specVersion: "wrong",
+      branch: "main",
+      commitSha: "abc1234",
+      testCases: [{ name: "t1", command: "npm test", exitCode: 1 }],
+      previewRequired: true,
+      previewUrl: "http://127.0.0.1:18100",
+      previewPort: 18100,
+    },
+    expectedSpecSha256: expectedSha,
+    runId: "SA-20261211-202",
+    protectedBranches: ["main", "master", "develop"],
+    mainServerPort: 3080,
+  });
+  assert.equal(bad.passed, false);
+  assert.ok(bad.reasons.length >= 4);
+
+  const parsed = parseSelfTestHandoff(
+    'Done!\n```json\n{"specVersion":"' +
+      expectedSha +
+      '","branch":"feat/SA-20261211-202","commitSha":"abcdef123456","testCases":[{"name":"unit","command":"npm test","exitCode":0}],"previewRequired":true,"previewUrl":"https://elio.fans/sa-preview/18105/","previewPort":18105}\n```',
+  );
+  const good = await verifySelfTestHandoff({
+    handoff: parsed,
+    expectedSpecSha256: expectedSha,
+    runId: "SA-20261211-202",
+    protectedBranches: ["main", "master", "develop"],
+    mainServerPort: 3080,
+    probeUrl: async () => 200,
+  });
+  assert.equal(good.passed, true);
+  assert.equal(good.probeStatus, 200);
+});
+
+test("DevDeliveryGate enforces branch contract, pushes, and idempotently injects 4 acceptance elements", async () => {
+  const config = loadRuntimeConfig();
+  const commands: string[][] = [];
+  const gate = new DevDeliveryGate(config, async (args) => {
+    commands.push(args);
+    if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") {
+      return { stdout: "feat/SA-20261211-303\n", stderr: "" };
+    }
+    if (args[0] === "status") {
+      return { stdout: " M src/app.ts\n", stderr: "" };
+    }
+    if (args[0] === "rev-parse" && args[1] === "HEAD") {
+      return { stdout: "deadbeef1234567890\n", stderr: "" };
+    }
+    return { stdout: "", stderr: "" };
+  });
+
+  const ev = await gate.commitAndPushBeforeAcceptance({
+    runId: "SA-20261211-303",
+    repoUrl: "git@github.com:windless0530/demo.git",
+    repoDir: "/home/ubuntu/super-agent-workspace/SA-20261211-303/.dev/demo",
+    previewUrl: "https://elio.fans/sa-preview/18108/",
+    previewRequired: true,
+  });
+
+  assert.equal(ev.pushedToOrigin, true);
+  assert.equal(
+    ev.branchCommitsUrl,
+    "https://github.com/windless0530/demo/commits/feat/SA-20261211-303",
+  );
+  assert.equal(
+    ev.latestCommitUrl,
+    "https://github.com/windless0530/demo/commit/deadbeef1234567890",
+  );
+  assert.ok(commands.some((c) => c[0] === "push" && c.includes("feat/SA-20261211-303")));
+
+  const once = gate.injectAcceptanceElements("# Report", ev);
+  const twice = gate.injectAcceptanceElements(once, ev);
+  assert.equal(once, twice);
+  assert.ok(once.includes("origin/feat/SA-20261211-303"));
+  assert.ok(once.includes(ev.branchCommitsUrl));
+  assert.ok(once.includes(ev.repoDir));
+  assert.ok(once.includes("https://elio.fans/sa-preview/18108/"));
+});
+
+test("DevelopmentOrchestrator enforces role boundaries and SelfTestHandoff without consuming review rounds", async () => {
+  assert.throws(() => assertRoleWriteBoundary("spec_writer", "phase2-dev/a.ts"));
+  assert.doesNotThrow(() => assertRoleWriteBoundary("spec_writer", "phase1-spec/spec.md"));
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-dev-wf-"));
+  const store = new SqliteStore(path.join(tmp, "sa.db"));
+  const config = loadRuntimeConfig();
+  config.server.workspace_root = tmp;
+  config.models.roles.developer.backend = "agy_cli";
+
+  const runId = "SA-20261211-404";
+  const ws = path.join(tmp, runId);
+  const fakeRepoDir = path.join(ws, ".dev", "demo");
+  fs.mkdirSync(path.join(fakeRepoDir, ".git"), { recursive: true });
+
+  store.createWorkflowRun({
+    run_id: runId,
+    project_name: "SARA双阶段测试",
+    kind: "development",
+    status: "研发中",
+    phase: "dev_phase1",
+    prompt: "实现计算器模块",
+    intent_contract: null,
+    workspace_dir: ws,
+    repo_url: "git@github.com:windless0530/demo.git",
+    repo_dir: fakeRepoDir,
+    branch_name: `feat/${runId}`,
+    preview_url: null,
+    preview_port: null,
+    research_doc_url: null,
+    spec_doc_url: null,
+    acceptance_doc_url: null,
+    thread_a_chat_id: null,
+    thread_a_root_msg_id: null,
+    worker_chat_id: null,
+    current_round: 0,
+    spec_sha256: null,
+    open_questions_json: null,
+    metadata_json: null,
+  });
+
+  const specBody = `# Spec\n## 验收标准与可体验环境产物\n单测通过\n## 分支契约\n分支 feat/${runId}`;
+  const expectedSha = sha256(specBody);
+  let devCalls = 0;
+  let devReviewerPhase2Calls = 0;
+
+  const mock = new MockBackend((req) => {
+    if (req.role === "spec_writer") {
+      return {
+        text: specBody,
+        backend: "agy_cli",
+        model: "mock",
+        finishReason: "stop",
+        toolTrace: [],
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+        durationMs: 5,
+      };
+    }
+    if (req.role === "developer") {
+      devCalls += 1;
+      if (devCalls === 1) {
+        // First attempt fails SelfTestHandoff (wrong hash) -> should bounce without consuming dev_reviewer
+        return {
+          text: '```json\n{"specVersion":"bad","branch":"feat/' + runId + '","commitSha":"abcdef1","testCases":[{"name":"t","command":"npm test","exitCode":0}],"previewRequired":false}\n```',
+          backend: "agy_cli",
+          model: "mock",
+          finishReason: "stop",
+          toolTrace: [],
+          usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+          durationMs: 5,
+        };
+      }
+      return {
+        text:
+          'Implementation ready.\n```json\n{"specVersion":"' +
+          expectedSha +
+          '","branch":"feat/' +
+          runId +
+          '","commitSha":"abcdef1234","testCases":[{"name":"unit","command":"npm test","exitCode":0}],"previewRequired":false}\n```',
+        backend: "agy_cli",
+        model: "mock",
+        finishReason: "stop",
+        toolTrace: [],
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+        durationMs: 5,
+      };
+    }
+    // dev_reviewer
+    const promptStr = String(req.messages[0]?.content ?? "");
+    if (promptStr.includes("SelfTestHandoff")) {
+      devReviewerPhase2Calls += 1;
+    }
+    return {
+      text: '```json\n{"approved": true, "summary": "LGTM", "issues": []}\n```',
+      backend: "agy_cli",
+      model: "mock",
+      finishReason: "stop",
+      toolTrace: [],
+      usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+      durationMs: 5,
+    };
+  });
+
+  const backends = new BackendRegistry();
+  backends.register(mock);
+  const loop = new AgentLoop(config, backends, new ToolRegistry());
+
+  const fakeProvisioner = new RepoProvisioner(config);
+  fakeProvisioner.provisionRepo = async () => ({
+    ok: true,
+    repo: {
+      repoUrl: "git@github.com:windless0530/demo.git",
+      repoName: "demo",
+      repoDir: fakeRepoDir,
+      branchName: `feat/${runId}`,
+    },
+  });
+
+  const fakeDelivery = new DevDeliveryGate(config, async (args) => {
+    if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") {
+      return { stdout: `feat/${runId}\n`, stderr: "" };
+    }
+    if (args[0] === "rev-parse" && args[1] === "HEAD") {
+      return { stdout: "abcdef1234567890\n", stderr: "" };
+    }
+    return { stdout: "", stderr: "" };
+  });
+
+  const orch = new DevelopmentOrchestrator(
+    config,
+    store,
+    loop,
+    fakeProvisioner,
+    fakeDelivery,
+    undefined,
+    { getGitDiff: async () => "+export const ok = true;" },
+  );
+
+  try {
+    const res = await orch.run({
+      runId,
+      prompt: "实现计算器模块",
+      repoHint: "windless0530/demo",
+      workspaceDir: ws,
+    });
+    assert.equal(res.status, "awaiting_acceptance");
+    assert.equal(devCalls, 2);
+    assert.equal(devReviewerPhase2Calls, 1); // first bad handoff did not consume review round
+    assert.equal(store.getWorkflowRun(runId)?.status, "研发待验收");
+    assert.equal(store.getWorkflowRun(runId)?.spec_sha256, expectedSha);
+  } finally {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

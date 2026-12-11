@@ -1,0 +1,632 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { promisify } from "node:util";
+import type { RoleName, RuntimeConfig } from "../../config/schema.js";
+import type { SqliteStore } from "../../store/sqlite-store.js";
+
+const execFileAsync = promisify(execFile);
+
+export type DocFormat = "xml" | "markdown";
+export type TaskDocType = "research" | "spec" | "acceptance";
+
+export interface PublishedDocument {
+  documentId: string;
+  url: string;
+  title: string;
+  docFormat: DocFormat;
+  usedUserFallback: boolean;
+  diagnostic?: string;
+}
+
+export interface FeishuDocComment {
+  commentId: string;
+  userId: string;
+  text: string;
+  isSolved: boolean;
+  createTime?: string;
+}
+
+export function detectDocFormat(content: string): DocFormat {
+  const trimmed = content.trim();
+  if (
+    /^<(?:docx|document|doc|section|page|heading|paragraph)\b/i.test(trimmed) ||
+    /<\/(?:docx|document|doc)>$/i.test(trimmed)
+  ) {
+    return "xml";
+  }
+  return "markdown";
+}
+
+export function formatTaskDocTitle(
+  runId: string,
+  docType: TaskDocType,
+  projectName: string,
+): string {
+  const tag =
+    docType === "research" ? "方案" : docType === "spec" ? "Spec" : "验收";
+  const shortName =
+    projectName.length > 20 ? projectName.slice(0, 20) : projectName;
+  return `${runId}｜【${tag}】${shortName}`;
+}
+
+export function isPartialMediaPermissionError(output: string): boolean {
+  return (
+    output.includes("99991672") ||
+    /drive:file:upload|media.*permission|无.*上传权限|permission denied.*media/i.test(
+      output,
+    )
+  );
+}
+
+export type CliRunner = (
+  args: string[],
+  cwd: string,
+) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
+
+async function defaultLarkCliRunner(
+  args: string[],
+  cwd: string,
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  try {
+    const { stdout, stderr } = await execFileAsync("lark-cli", args, {
+      cwd,
+      timeout: 120_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    return { stdout, stderr, exitCode: 0 };
+  } catch (err: any) {
+    return {
+      stdout: String(err?.stdout ?? ""),
+      stderr: String(err?.stderr ?? err?.message ?? ""),
+      exitCode: Number(err?.code ?? 1),
+    };
+  }
+}
+
+export class LarkCliClient {
+  private readonly monthFolderCache = new Map<string, string>();
+  private readonly feedGroupIdCache = new Map<string, string>();
+
+  constructor(
+    private readonly config: RuntimeConfig,
+    private readonly store: SqliteStore,
+    private readonly runner: CliRunner = defaultLarkCliRunner,
+  ) {}
+
+  private profileArgs(role: RoleName): string[] {
+    const profile = this.config.feishu.bots[role]?.lark_cli_profile;
+    return profile ? ["--profile", profile] : [];
+  }
+
+  /**
+   * Ensures `<drive_root_folder>/10-任务/YYYY-MM/` exists (best-effort; degrades gracefully on personal edition).
+   */
+  async ensureMonthlyTaskFolder(
+    role: RoleName,
+    cwd: string,
+    now = new Date(),
+  ): Promise<string | undefined> {
+    const rootFolder = this.config.feishu.drive_root_folder?.trim();
+    if (!rootFolder) return undefined;
+
+    const ym = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+    const cacheKey = `${rootFolder}/${ym}`;
+    if (this.monthFolderCache.has(cacheKey)) {
+      return this.monthFolderCache.get(cacheKey);
+    }
+
+    const tasksFolder = await this.findOrCreateSubfolder(
+      role,
+      rootFolder,
+      "10-任务",
+      cwd,
+    );
+    if (!tasksFolder) return rootFolder;
+
+    const monthFolder = await this.findOrCreateSubfolder(
+      role,
+      tasksFolder,
+      ym,
+      cwd,
+    );
+    const resolved = monthFolder || tasksFolder;
+    this.monthFolderCache.set(cacheKey, resolved);
+    return resolved;
+  }
+
+  private async findOrCreateSubfolder(
+    role: RoleName,
+    parentToken: string,
+    name: string,
+    cwd: string,
+  ): Promise<string | undefined> {
+    const createRes = await this.runner(
+      [
+        ...this.profileArgs(role),
+        "drive",
+        "+create-folder",
+        "--parent-token",
+        parentToken,
+        "--name",
+        name,
+        "--as",
+        "bot",
+      ],
+      cwd,
+    );
+    const token = extractJsonField(createRes.stdout, [
+      "token",
+      "folder_token",
+      "node_token",
+    ]);
+    return token || undefined;
+  }
+
+  /**
+   * Publishes or updates (in-place!) a task document with:
+   * - Automatic XML vs Markdown detection
+   * - Task workspace `cwd` passthrough for `@./` local SVG/PNG/HTML assets
+   * - Personal edition tolerance (never calls enterprise secure-label APIs on personal edition)
+   * - Partial media permission failure (99991672): preserves stdout+stderr AND updates SAME document_id with `--as user` (NEVER creates a duplicate doc!)
+   */
+  async publishOrUpdateTaskDocument(params: {
+    runId: string;
+    projectName: string;
+    docType: TaskDocType;
+    authorRole: RoleName;
+    content: string;
+    workspaceDir: string;
+  }): Promise<PublishedDocument> {
+    const docFormat = detectDocFormat(params.content);
+    const title = formatTaskDocTitle(
+      params.runId,
+      params.docType,
+      params.projectName,
+    );
+    const existing = this.store.findDocumentBindingByRunAndType(
+      params.runId,
+      params.docType,
+    );
+
+    const contentFile = path.join(
+      params.workspaceDir,
+      `.publish-${params.docType}.${docFormat === "xml" ? "xml" : "md"}`,
+    );
+    fs.writeFileSync(contentFile, params.content, "utf8");
+
+    let documentId = existing?.file_token || "";
+    let url = existing?.url || "";
+    let usedUserFallback = false;
+    let diagnostic = "";
+
+    if (documentId) {
+      // Update existing document in-place
+      const updateRes = await this.runUpdateDoc(
+        params.authorRole,
+        documentId,
+        contentFile,
+        docFormat,
+        "bot",
+        params.workspaceDir,
+      );
+      const combined = `${updateRes.stdout}\n${updateRes.stderr}`;
+      if (
+        (updateRes.exitCode !== 0 || isPartialMediaPermissionError(combined)) &&
+        this.config.feishu.enable_user_fallback_for_media
+      ) {
+        diagnostic = combined.slice(0, 2000);
+        const fallbackRes = await this.runUpdateDoc(
+          params.authorRole,
+          documentId,
+          contentFile,
+          docFormat,
+          "user",
+          params.workspaceDir,
+        );
+        usedUserFallback = true;
+        if (fallbackRes.exitCode !== 0) {
+          diagnostic += `\n[user fallback failed]: ${fallbackRes.stderr.slice(0, 1000)}`;
+        }
+      }
+    } else {
+      // Create new document in monthly folder
+      const folderToken = await this.ensureMonthlyTaskFolder(
+        params.authorRole,
+        params.workspaceDir,
+      );
+      const createArgs = [
+        ...this.profileArgs(params.authorRole),
+        "docs",
+        "+create",
+        "--title",
+        title,
+        "--doc-format",
+        docFormat,
+        "--content",
+        `@${contentFile}`,
+        "--as",
+        "bot",
+      ];
+      if (folderToken) {
+        createArgs.push("--parent-token", folderToken);
+      }
+
+      const createRes = await this.runner(createArgs, params.workspaceDir);
+      const combined = `${createRes.stdout}\n${createRes.stderr}`;
+      documentId =
+        extractJsonField(createRes.stdout, ["document_id", "doc_token", "token"]) ||
+        "";
+      url =
+        extractJsonField(createRes.stdout, ["url", "doc_url"]) ||
+        (documentId ? `https://feishu.cn/docx/${documentId}` : "");
+
+      // Critical rule: if document WAS created by bot, but media upload partially failed (99991672),
+      // DO NOT create a second document! Retry in-place on the SAME documentId with `--as user`.
+      if (
+        documentId &&
+        (createRes.exitCode !== 0 || isPartialMediaPermissionError(combined)) &&
+        this.config.feishu.enable_user_fallback_for_media
+      ) {
+        diagnostic = combined.slice(0, 2000);
+        usedUserFallback = true;
+        await this.runUpdateDoc(
+          params.authorRole,
+          documentId,
+          contentFile,
+          docFormat,
+          "user",
+          params.workspaceDir,
+        );
+      } else if (!documentId && this.config.feishu.enable_user_fallback_for_media) {
+        // Creation itself failed under bot -> fallback to user identity once
+        diagnostic = combined.slice(0, 2000);
+        const userArgs = createArgs.map((a, idx) =>
+          idx > 0 && createArgs[idx - 1] === "--as" ? "user" : a,
+        );
+        const userRes = await this.runner(userArgs, params.workspaceDir);
+        usedUserFallback = true;
+        documentId =
+          extractJsonField(userRes.stdout, ["document_id", "doc_token", "token"]) ||
+          "";
+        url =
+          extractJsonField(userRes.stdout, ["url", "doc_url"]) ||
+          (documentId ? `https://feishu.cn/docx/${documentId}` : "");
+      }
+    }
+
+    if (documentId) {
+      this.store.upsertDocumentBinding({
+        file_token: documentId,
+        run_id: params.runId,
+        doc_type: params.docType,
+        author_role: params.authorRole,
+        title,
+        url,
+      });
+    }
+
+    return {
+      documentId,
+      url,
+      title,
+      docFormat,
+      usedUserFallback,
+      diagnostic: diagnostic || undefined,
+    };
+  }
+
+  private async runUpdateDoc(
+    role: RoleName,
+    documentId: string,
+    contentFile: string,
+    docFormat: DocFormat,
+    asIdentity: "bot" | "user",
+    cwd: string,
+  ) {
+    return this.runner(
+      [
+        ...this.profileArgs(role),
+        "docs",
+        "+update",
+        "--doc",
+        documentId,
+        "--command",
+        "overwrite",
+        "--doc-format",
+        docFormat,
+        "--content",
+        `@${contentFile}`,
+        "--as",
+        asIdentity,
+      ],
+      cwd,
+    );
+  }
+
+  async fetchDocumentContent(
+    role: RoleName,
+    documentId: string,
+    cwd: string,
+  ): Promise<string> {
+    const res = await this.runner(
+      [...this.profileArgs(role), "docs", "+fetch", "--doc", documentId, "--as", "bot"],
+      cwd,
+    );
+    if (res.exitCode === 0) return res.stdout;
+    if (this.config.feishu.enable_user_fallback_for_media) {
+      const u = await this.runner(
+        [...this.profileArgs(role), "docs", "+fetch", "--doc", documentId, "--as", "user"],
+        cwd,
+      );
+      if (u.exitCode === 0) return u.stdout;
+    }
+    throw new Error(`Failed to fetch doc ${documentId}: ${res.stderr.slice(0, 400)}`);
+  }
+
+  async listUnresolvedComments(
+    role: RoleName,
+    fileToken: string,
+    cwd: string,
+  ): Promise<FeishuDocComment[]> {
+    const res = await this.runner(
+      [
+        ...this.profileArgs(role),
+        "drive",
+        "+list-comments",
+        "--token",
+        fileToken,
+        "--type",
+        "docx",
+        "--solved-status",
+        "false",
+        "--as",
+        "bot",
+      ],
+      cwd,
+    );
+    if (res.exitCode !== 0) return [];
+    try {
+      const parsed = JSON.parse(res.stdout);
+      const items =
+        parsed?.data?.items || parsed?.items || (Array.isArray(parsed) ? parsed : []);
+      return items
+        .filter((it: any) => !it.is_solved)
+        .map((it: any) => ({
+          commentId: String(it.comment_id || it.id || ""),
+          userId: String(it.user_id || it.sender_id || ""),
+          text: extractCommentText(it),
+          isSolved: Boolean(it.is_solved),
+          createTime: it.create_time ? String(it.create_time) : undefined,
+        }))
+        .filter((c: FeishuDocComment) => Boolean(c.commentId && c.text));
+    } catch {
+      return [];
+    }
+  }
+
+  async replyToComment(
+    role: RoleName,
+    fileToken: string,
+    commentId: string,
+    text: string,
+    cwd: string,
+  ): Promise<boolean> {
+    const contentJson = JSON.stringify([{ type: "text", text }]);
+    const res = await this.runner(
+      [
+        ...this.profileArgs(role),
+        "drive",
+        "+add-reply",
+        "--token",
+        fileToken,
+        "--type",
+        "docx",
+        "--comment-id",
+        commentId,
+        "--content",
+        contentJson,
+        "--as",
+        "bot",
+      ],
+      cwd,
+    );
+    return res.exitCode === 0;
+  }
+
+  /**
+   * Attempts to invite worker bots into a topic group using `--as user` (bypasses Feishu 230003
+   * cross-app bot-to-bot invitation restriction when user OAuth token is logged in via `lark-cli auth login`).
+   */
+  async inviteBotsAsUser(
+    chatId: string,
+    botAppIds: string[],
+    cwd: string,
+  ): Promise<{ ok: boolean; invitedCount: number; diagnostic?: string }> {
+    if (botAppIds.length === 0) return { ok: true, invitedCount: 0 };
+    const res = await this.runner(
+      [
+        "im",
+        "chat.members",
+        "create",
+        "--params",
+        JSON.stringify({
+          chat_id: chatId,
+          member_id_type: "app_id",
+          succeed_type: 1,
+        }),
+        "--data",
+        JSON.stringify({ id_list: botAppIds }),
+        "--as",
+        "user",
+      ],
+      cwd,
+    );
+    if (res.exitCode === 0) {
+      return { ok: true, invitedCount: botAppIds.length };
+    }
+    return {
+      ok: false,
+      invitedCount: 0,
+      diagnostic: `${res.stdout} ${res.stderr}`.trim().slice(0, 300),
+    };
+  }
+
+  /**
+   * Resolves a Feishu Feed Group (标签) ID (`ofg_xxx`) by display name via
+   * `lark-cli im +feed-group-list --page-all --format json --as user`, with in-memory caching.
+   */
+  async resolveFeedGroupIdByName(
+    labelName: string,
+    cwd: string,
+    forceRefresh = false,
+  ): Promise<string | null> {
+    const target = labelName.trim();
+    if (!target) return null;
+    if (!forceRefresh && this.feedGroupIdCache.has(target)) {
+      return this.feedGroupIdCache.get(target)!;
+    }
+
+    const res = await this.runner(
+      ["im", "+feed-group-list", "--page-all", "--format", "json", "--as", "user"],
+      cwd,
+    );
+    if (res.exitCode !== 0) {
+      return null;
+    }
+
+    try {
+      const parsed = JSON.parse(res.stdout);
+      const groups: any[] =
+        parsed?.data?.groups || parsed?.groups || (Array.isArray(parsed) ? parsed : []);
+
+      const normalize = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
+      const targetNorm = normalize(target);
+
+      let matchedId: string | null = null;
+      for (const g of groups) {
+        const name = String(g?.name || "").trim();
+        const gid = String(g?.group_id || g?.feed_group_id || "").trim();
+        if (!name || !gid) continue;
+        this.feedGroupIdCache.set(name, gid);
+        if (name === target || normalize(name) === targetNorm) {
+          matchedId = gid;
+        }
+      }
+      if (matchedId) {
+        this.feedGroupIdCache.set(target, matchedId);
+      }
+      return matchedId;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Tags a Feishu chat (`oc_xxx`) into an existing Feed Group (e.g. "Super Agent | 方案" / "Super Agent | 研发")
+   * via `lark-cli im feed.groups batch_add_item --as user`.
+   */
+  async assignChatToFeedGroupByName(
+    chatId: string,
+    labelName: string,
+    cwd: string,
+  ): Promise<{
+    ok: boolean;
+    feedGroupId?: string;
+    skipped?: boolean;
+    diagnostic?: string;
+  }> {
+    const target = labelName.trim();
+    if (!chatId || !target) return { ok: false, skipped: true };
+
+    const feedGroupId = await this.resolveFeedGroupIdByName(target, cwd);
+    if (!feedGroupId) {
+      return {
+        ok: false,
+        diagnostic: `未找到标签 "${target}" 或未完成 lark-cli --as user 授权（请执行 lark-cli auth login --scope "im:feed_group_v1:read im:feed_group_v1:write"）`,
+      };
+    }
+
+    const res = await this.runner(
+      [
+        "im",
+        "feed.groups",
+        "batch_add_item",
+        "--as",
+        "user",
+        "--params",
+        JSON.stringify({ feed_group_id: feedGroupId }),
+        "--data",
+        JSON.stringify({
+          items: [{ feed_id: chatId, feed_type: "chat" }],
+        }),
+      ],
+      cwd,
+    );
+
+    if (res.exitCode !== 0) {
+      return {
+        ok: false,
+        feedGroupId,
+        diagnostic: `${res.stdout} ${res.stderr}`.trim().slice(0, 300),
+      };
+    }
+
+    try {
+      const parsed = JSON.parse(res.stdout || "{}");
+      const failed = parsed?.data?.failed_items || parsed?.failed_items || [];
+      if (Array.isArray(failed) && failed.length > 0) {
+        return {
+          ok: false,
+          feedGroupId,
+          diagnostic: JSON.stringify(failed).slice(0, 300),
+        };
+      }
+    } catch {
+      // empty or non-JSON success body
+    }
+
+    return { ok: true, feedGroupId };
+  }
+}
+
+function extractCommentText(item: any): string {
+  if (typeof item.text === "string") return item.text.trim();
+  const replies = item?.reply_list?.replies;
+  if (Array.isArray(replies) && replies.length > 0) {
+    const elements = replies[0]?.content?.elements;
+    if (Array.isArray(elements)) {
+      return elements
+        .map((el: any) => el?.text_run?.text || el?.text || "")
+        .join("")
+        .trim();
+    }
+  }
+  return "";
+}
+
+function extractJsonField(raw: string, keys: string[]): string | null {
+  try {
+    const parsed = JSON.parse(raw);
+    const search = (obj: any): string | null => {
+      if (!obj || typeof obj !== "object") return null;
+      for (const k of keys) {
+        if (typeof obj[k] === "string" && obj[k].trim()) return obj[k].trim();
+      }
+      for (const val of Object.values(obj)) {
+        const hit = search(val);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const found = search(parsed);
+    if (found) return found;
+  } catch {
+    // fallback regex
+  }
+  for (const k of keys) {
+    const m = raw.match(new RegExp(`"${k}"\\s*:\\s*"([^"]+)"`));
+    if (m?.[1]) return m[1];
+  }
+  return null;
+}

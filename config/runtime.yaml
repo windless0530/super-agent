@@ -1,0 +1,135 @@
+# Super Agent Runtime Configuration (No Secrets Stored Here)
+server:
+  host: "127.0.0.1"
+  port: 3080
+  base_path: "/super-agent"
+  public_url: "https://elio.fans/super-agent"
+  preview_url_template: "https://elio.fans/sa-preview/{port}/"
+  preview_port_min: 18100
+  preview_port_max: 18199
+  db_path: "/home/ubuntu/super-agent-workspace/super-agent.db"
+  workspace_root: "/home/ubuntu/super-agent-workspace"
+  assets_dir: "assets/web"
+  memory_limit_mb: 2048
+
+concurrency:
+  max_concurrent_workflows: 1
+  max_concurrent_cli_subprocesses: 2
+  comment_poll_interval_ms: 45000
+  outbox_poll_interval_ms: 2000
+  card_callback_probe_interval_ms: 30000
+
+skills:
+  host_skill_dirs:
+    - "/home/ubuntu/.agents/skills"
+    - "/home/ubuntu/.claude/skills"
+    - "./skills"
+  reload_ttl_ms: 15000
+  max_file_bytes: 65536
+  default_doc_skills:
+    - "lark-doc"
+    - "lark-whiteboard"
+
+git:
+  platform: "github"
+  default_namespace: "windless0530"
+  auth_mode: "ssh"
+  auto_create_repo: false
+  branch_prefix: "feat/"
+  protected_branches:
+    - "main"
+    - "master"
+    - "develop"
+
+feishu:
+  edition: "personal"
+  owner_open_id: "ou_f70e9c988c9daaeae25115fbfc8bbfd1"
+  owner_union_id: "on_8bd1b808ef076f86642923601b6acf56"
+  credentials_file: "/home/ubuntu/.config/super-agent/feishu-bots.json"
+  drive_root_folder: ""
+  enable_user_fallback_for_media: true
+  chat_group_labels:
+    research: "Super Agent | 方案"
+    development: "Super Agent | 研发"
+  bots:
+    commander:
+      display_name: "SA-先知"
+      app_id: "cli_aa73e35662385c02"
+      open_id: "ou_78d242e539714695528ca19922f67349"
+      lark_cli_profile: "sa-router"
+    planner:
+      display_name: "SA-方案-导师"
+      app_id: "cli_aa73f547f0f89c1a"
+      open_id: "ou_a0e16813edb50916deed94aa3147fc3f"
+      lark_cli_profile: "sa-design"
+    plan_reviewer:
+      display_name: "SA-方案-圣裁"
+      app_id: "cli_aa73f5dd27f8dbf7"
+      open_id: "ou_a5aa60944c2b72f6560c35ae4d226a70"
+      lark_cli_profile: "sa-design-reviewer"
+    spec_writer:
+      display_name: "SA-研发-导师"
+      app_id: "cli_aa73f5c27b39dbf6"
+      open_id: "ou_b3000bc567d368d32db1b2411ddc5c9f"
+      lark_cli_profile: "sa-develop-planner"
+    developer:
+      display_name: "SA-研发-战神"
+      app_id: "cli_aa73f5e12e789c14"
+      open_id: "ou_4ce3418f53f6a31dcbac0bc6d44bba68"
+      lark_cli_profile: "sa-develop-executor"
+    dev_reviewer:
+      display_name: "SA-研发-圣裁"
+      app_id: "cli_aa73f6094ff99c17"
+      open_id: "ou_d758f540406e35083d53a5030734fd44"
+      lark_cli_profile: "sa-develop-reviewer"
+
+models:
+  defaults:
+    model_context_window: 1000000
+    sse_idle_timeout_ms: 300000
+    hard_timeout_ms: 1800000
+    max_timeout_retries: 1
+    max_length_continuations: 3
+  roles:
+    commander:
+      backend: "agy_cli"
+      model: "gemini-4-hydrogen-medium"
+      effort: "medium"
+      max_turns: 8
+      context_budget_tokens: 200000
+      model_context_window: 1000000
+    planner:
+      backend: "agy_cli"
+      model: "gemini-4-neon-high"
+      effort: "high"
+      max_turns: 25
+      context_budget_tokens: 500000
+      model_context_window: 1000000
+    plan_reviewer:
+      backend: "agy_cli"
+      model: "gemini-4-carbon-high"
+      effort: "high"
+      max_turns: 15
+      context_budget_tokens: 500000
+      model_context_window: 1000000
+    spec_writer:
+      backend: "agy_cli"
+      model: "gemini-4-neon-high"
+      effort: "high"
+      max_turns: 20
+      context_budget_tokens: 500000
+      model_context_window: 1000000
+    developer:
+      backend: "claude_cli"
+      settings_file: "/home/ubuntu/.config/ai/glm.json"
+      model: "glm-5.4"
+      max_turns: 40
+      context_budget_tokens: 500000
+      model_context_window: 1000000
+    dev_reviewer:
+      backend: "agy_cli"
+      model: "gemini-4-carbon-high"
+      effort: "high"
+      max_turns: 20
+      context_budget_tokens: 500000
+      model_context_window: 1000000
