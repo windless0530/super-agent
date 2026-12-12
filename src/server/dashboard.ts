@@ -892,25 +892,24 @@ export function renderDashboardHtml(basePath: string): string {
       flex: 1 1 260px;
       min-width: 220px;
     }
-    .ctrl-date-group {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
     .date-pills {
       display: inline-flex;
       align-items: stretch;
       gap: 2px;
-      border-bottom: 1px solid var(--border);
-      background: transparent;
+      max-width: 100%;
+      overflow-x: auto;
+      overflow-y: hidden;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+      background: linear-gradient(to top, var(--border) 1px, transparent 1px);
     }
+    .date-pills::-webkit-scrollbar { display: none; }
     .date-pill-btn {
+      flex: 0 0 auto;
       height: 36px;
       padding: 0 11px;
       border: none;
       border-bottom: 2px solid transparent;
-      margin-bottom: -1px;
       background: transparent;
       color: var(--ink-secondary);
       font-family: inherit;
@@ -936,8 +935,19 @@ export function renderDashboardHtml(basePath: string): string {
       font-weight: 700;
       border-bottom-color: var(--accent-blue);
     }
-    .ctrl-count {
+    .ctrl-pickers {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: nowrap;
+    }
+    .ctrl-actions {
       margin-left: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .ctrl-count {
       font-family: var(--font-mono);
       font-size: 13px;
       color: var(--ink-secondary);
@@ -1013,11 +1023,13 @@ export function renderDashboardHtml(basePath: string): string {
       align-items: center;
       gap: 8px;
       margin-bottom: 8px;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
+      min-width: 0;
     }
     .run-id-group {
       display: inline-flex;
       align-items: stretch;
+      flex-shrink: 0;
       border: 1px solid var(--border-strong);
       background: var(--bg-subtle);
     }
@@ -1029,6 +1041,7 @@ export function renderDashboardHtml(basePath: string): string {
       color: var(--ink-primary);
       padding: 2px 8px;
       line-height: 20px;
+      white-space: nowrap;
     }
     .btn-copy {
       border: none;
@@ -1039,6 +1052,7 @@ export function renderDashboardHtml(basePath: string): string {
       font-weight: 600;
       padding: 2px 8px;
       cursor: pointer;
+      white-space: nowrap;
     }
     .btn-copy:hover { background: var(--accent-blue); color: #ffffff; }
     .btn-copy.copied { background: var(--accent-green); color: #ffffff; }
@@ -1046,6 +1060,10 @@ export function renderDashboardHtml(basePath: string): string {
       font-size: 15px;
       font-weight: 700;
       color: var(--ink-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 360px;
     }
     .artifact-row {
       display: flex;
@@ -1336,12 +1354,127 @@ export function renderDashboardHtml(basePath: string): string {
     .toast.ok { border-left-color: var(--accent-green); }
 
     @media (max-width: 1120px) {
-      .summary-grid { grid-template-columns: repeat(2, 1fr); }
+      .summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .hero-telemetry { display: none; }
     }
     @media (max-width: 680px) {
-      .summary-grid { grid-template-columns: 1fr; }
-      :root { --gutter-x: 14px; }
+      :root { --gutter-x: 12px; }
+      .workspace { padding: 14px var(--gutter-x) 36px; }
+      .hero-inner { padding: 12px var(--gutter-x); }
+      .brand-mark img { height: 48px; max-width: 100%; }
+
+      /* Compress 4 KPI cards into 2 rows: Row 1 = total (full width), Row 2 = 3 cards */
+      .summary-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 8px;
+        margin-bottom: 12px;
+      }
+      .tile-total {
+        grid-column: 1 / -1;
+      }
+      .metro-tile {
+        min-width: 0;
+        min-height: 0;
+        padding: 10px 9px 9px;
+      }
+      .tile-total.metro-tile {
+        padding: 11px 12px 10px;
+      }
+      .tile-head { gap: 4px; }
+      .tile-title {
+        font-size: 11px;
+        letter-spacing: 0.02em;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .tile-hint { display: none; }
+      .tile-total .tile-hint { display: inline; font-size: 10px; white-space: nowrap; }
+      .tile-kpi {
+        font-size: 24px;
+        margin: 4px 0 6px;
+      }
+      .tile-total .tile-kpi {
+        font-size: 26px;
+      }
+      .dist-bar {
+        height: 4px;
+        margin-bottom: 6px;
+      }
+      .dist-legend {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 6px;
+      }
+      .dist-item {
+        gap: 4px;
+        font-size: 11px;
+        white-space: nowrap;
+        min-width: 0;
+      }
+      .swatch { width: 6px; height: 6px; }
+      .tile-foot {
+        font-size: 10px;
+        gap: 2px 6px;
+        line-height: 1.35;
+      }
+      .tile-foot > span { white-space: nowrap; }
+
+      /* Controls bar: 4 clean mobile rows */
+      .controls-bar {
+        padding: 10px 12px;
+        gap: 10px;
+        flex-direction: column;
+        align-items: stretch;
+      }
+      .ctrl-search {
+        flex: 0 0 auto;
+        width: 100%;
+        min-width: 0;
+      }
+      .date-pills {
+        display: flex;
+        width: 100%;
+        max-width: 100%;
+        gap: 0;
+      }
+      .date-pill-btn {
+        height: 34px;
+        padding: 0 9px;
+      }
+      .ctrl-pickers {
+        display: flex;
+        align-items: center;
+        justify-content: flex-start;
+        gap: 8px;
+        width: 100%;
+      }
+      .ctrl-pickers .metro-cal,
+      .ctrl-pickers .metro-dd-status {
+        flex: 1 1 0;
+        width: auto;
+        min-width: 0;
+        max-width: 180px;
+      }
+      .metro-cal-btn,
+      .metro-dd-btn {
+        padding: 0 28px 0 10px;
+        font-size: 12px;
+      }
+      .metro-cal-icon { right: 9px; }
+      .metro-dd-caret { right: 9px; }
+      .metro-cal-pop { max-width: calc(100vw - 48px); }
+      .ctrl-actions {
+        margin-left: 0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        width: 100%;
+      }
+      .ctrl-count {
+        padding: 0;
+        font-size: 12px;
+      }
     }
   </style>
 </head>
@@ -1443,9 +1576,9 @@ export function renderDashboardHtml(basePath: string): string {
     <!-- Row 2: Metro Controls Bar (URL-synced) -->
     <section class="controls-bar" aria-label="筛选控件">
       <input id="f-q" class="ctrl-input ctrl-search" type="search" placeholder="搜索项目编号（SA-YYYYMMDD-NNN）或项目名称..." />
-      <div class="ctrl-date-group">
-        <div class="date-pills" id="date-pills" role="group" aria-label="快捷日期筛选"></div>
+      <div class="date-pills" id="date-pills" role="group" aria-label="快捷日期筛选"></div>
 
+      <div class="ctrl-pickers">
         <div class="metro-cal" id="metro-cal">
           <button type="button" class="metro-cal-btn" id="metro-cal-btn" aria-haspopup="dialog" aria-expanded="false">
             <span class="metro-dd-label" id="metro-cal-label">日期：全部</span>
@@ -1488,38 +1621,40 @@ export function renderDashboardHtml(basePath: string): string {
             </div>
           </div>
         </div>
-      </div>
 
-      <div class="metro-dd metro-dd-status" id="dd-status" data-value="">
-        <button type="button" class="metro-dd-btn" aria-haspopup="listbox" aria-expanded="false">
-          <span class="metro-dd-label">全部状态</span>
-          <svg class="metro-dd-caret" viewBox="0 0 10 6" aria-hidden="true">
-            <path d="M1 1l4 4 4-4" fill="none" stroke="#4a5568" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter"/>
-          </svg>
-        </button>
-        <div class="metro-dd-menu" role="listbox">
-          <button type="button" class="metro-dd-opt selected" role="option" data-val="">全部状态</button>
-          <div class="metro-dd-group">按状态分组</div>
-          <button type="button" class="metro-dd-opt" role="option" data-val="待验收">待验收（全部）</button>
-          <button type="button" class="metro-dd-opt" role="option" data-val="进行中">进行中（全部）</button>
-          <button type="button" class="metro-dd-opt" role="option" data-val="已交付">已交付（全部）</button>
-          <button type="button" class="metro-dd-opt" role="option" data-val="异常">异常（全部）</button>
-          <button type="button" class="metro-dd-opt" role="option" data-val="已归档">已归档（全部）</button>
-          <div class="metro-dd-group">精确状态（9 态）</div>
-          <button type="button" class="metro-dd-opt" role="option" data-val="等待澄清">等待澄清</button>
-          <button type="button" class="metro-dd-opt" role="option" data-val="调研中">调研中</button>
-          <button type="button" class="metro-dd-opt" role="option" data-val="调研待验收">调研待验收</button>
-          <button type="button" class="metro-dd-opt" role="option" data-val="调研成功">调研成功</button>
-          <button type="button" class="metro-dd-opt" role="option" data-val="调研失败">调研失败</button>
-          <button type="button" class="metro-dd-opt" role="option" data-val="研发中">研发中</button>
-          <button type="button" class="metro-dd-opt" role="option" data-val="研发待验收">研发待验收</button>
-          <button type="button" class="metro-dd-opt" role="option" data-val="研发成功">研发成功</button>
-          <button type="button" class="metro-dd-opt" role="option" data-val="研发失败">研发失败</button>
+        <div class="metro-dd metro-dd-status" id="dd-status" data-value="">
+          <button type="button" class="metro-dd-btn" aria-haspopup="listbox" aria-expanded="false">
+            <span class="metro-dd-label">全部状态</span>
+            <svg class="metro-dd-caret" viewBox="0 0 10 6" aria-hidden="true">
+              <path d="M1 1l4 4 4-4" fill="none" stroke="#4a5568" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter"/>
+            </svg>
+          </button>
+          <div class="metro-dd-menu" role="listbox">
+            <button type="button" class="metro-dd-opt selected" role="option" data-val="">全部状态</button>
+            <div class="metro-dd-group">按状态分组</div>
+            <button type="button" class="metro-dd-opt" role="option" data-val="待验收">待验收（全部）</button>
+            <button type="button" class="metro-dd-opt" role="option" data-val="进行中">进行中（全部）</button>
+            <button type="button" class="metro-dd-opt" role="option" data-val="已交付">已交付（全部）</button>
+            <button type="button" class="metro-dd-opt" role="option" data-val="异常">异常（全部）</button>
+            <button type="button" class="metro-dd-opt" role="option" data-val="已归档">已归档（全部）</button>
+            <div class="metro-dd-group">精确状态（9 态）</div>
+            <button type="button" class="metro-dd-opt" role="option" data-val="等待澄清">等待澄清</button>
+            <button type="button" class="metro-dd-opt" role="option" data-val="调研中">调研中</button>
+            <button type="button" class="metro-dd-opt" role="option" data-val="调研待验收">调研待验收</button>
+            <button type="button" class="metro-dd-opt" role="option" data-val="调研成功">调研成功</button>
+            <button type="button" class="metro-dd-opt" role="option" data-val="调研失败">调研失败</button>
+            <button type="button" class="metro-dd-opt" role="option" data-val="研发中">研发中</button>
+            <button type="button" class="metro-dd-opt" role="option" data-val="研发待验收">研发待验收</button>
+            <button type="button" class="metro-dd-opt" role="option" data-val="研发成功">研发成功</button>
+            <button type="button" class="metro-dd-opt" role="option" data-val="研发失败">研发失败</button>
+          </div>
         </div>
       </div>
 
-      <div class="ctrl-count" id="filtered-count">显示 <strong>0</strong> / 0 项</div>
-      <button id="btn-reset" class="btn-metro" type="button">重置</button>
+      <div class="ctrl-actions">
+        <div class="ctrl-count" id="filtered-count">显示 <strong>0</strong> / 0 项</div>
+        <button id="btn-reset" class="btn-metro" type="button">重置</button>
+      </div>
     </section>
 
     <!-- Row 3: 5-Column Metro Task Table -->
@@ -2119,7 +2254,7 @@ export function renderDashboardHtml(basePath: string): string {
           '<td>' +
             '<div class="proj-top">' +
               '<span class="run-id-group"><span class="run-id-text">' + esc(item.runId) + '</span><button type="button" class="btn-copy" onclick="copyRunId(\\'' + esc(item.runId) + '\\',this)">复制</button></span>' +
-              '<span class="proj-name">' + esc(item.projectName) + '</span>' +
+              '<span class="proj-name" title="' + esc(item.projectName) + '">' + esc(item.projectName) + '</span>' +
             '</div>' +
             (artifacts.length > 0 ? '<div class="artifact-row">' + artifacts.join('') + '</div>' : '') +
           '</td>' +
