@@ -3,6 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import {
+  AgentAbortError,
+  HarnessRegistry,
+  type AgentHarness,
+  type HarnessExecutionContext,
+  type HarnessExecutionResult,
+} from "../../src/agents/index.js";
 import { loadRuntimeConfig } from "../../src/config/loader.js";
 import { createSuperAgentApp } from "../../src/index.js";
 
@@ -35,6 +42,19 @@ test("E2E HTTP Server: dashboard, SVG asset fallback, skills API, workflows, rep
     assert.ok(html1.includes("执行流水线"));
     const html2 = await fetch(`${baseUrl}/super-agent/dashboard`).then((r) => r.text());
     assert.ok(html2.includes("border-radius: 0 !important"));
+    assert.ok(
+      html2.includes(
+        '--font-sans: "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;',
+      ),
+    );
+    assert.ok(
+      html2.includes(
+        '--font-mono: "Cascadia Mono", Consolas, ui-monospace, SFMono-Regular, Menlo, monospace;',
+      ),
+    );
+    assert.ok(html2.includes("text-rendering: optimizeLegibility;"));
+    assert.ok(html2.includes("font-variant-numeric: tabular-nums;"));
+    assert.ok(!/fonts\.googleapis\.com|fonts\.gstatic\.com|@import\s+url/i.test(html2));
 
     // 3. Banner & favicon return 200 OK (real PNG from assets/web/ or SVG fallback)
     const bannerRes = await fetch(`${baseUrl}/assets/banner.png`);
@@ -106,6 +126,139 @@ test("E2E HTTP Server: dashboard, SVG asset fallback, skills API, workflows, rep
     assert.ok(Array.isArray(arbRes.arbitrations));
     const ceRes = await fetch(`${baseUrl}/api/feishu/comment-edits`).then((r) => r.json() as Promise<any>);
     assert.ok(Array.isArray(ceRes.tasks));
+
+    // 8. GET /api/agents exposes all 6 fixed-role singletons with snapshots
+    const agentsRes = await fetch(`${baseUrl}/api/agents`).then((r) => r.json() as Promise<any>);
+    assert.equal(agentsRes.count, 6);
+    assert.ok(Array.isArray(agentsRes.agents));
+    const plannerSnap = agentsRes.agents.find((a: any) => a.role === "planner");
+    const devSnap = agentsRes.agents.find((a: any) => a.role === "developer");
+    assert.equal(plannerSnap.status, "idle");
+    assert.equal(plannerSnap.harness, "agy_cli");
+    assert.equal(devSnap.harness, "claude_code");
+    assert.ok(plannerSnap.externalIdentity?.feishuBot?.appId);
+
+    const singleRes = await fetch(`${baseUrl}/api/agents/planner`);
+    assert.equal(singleRes.status, 200);
+    const unknownAgentRes = await fetch(`${baseUrl}/api/agents/no-such-agent`);
+    assert.equal(unknownAgentRes.status, 404);
+  } finally {
+    await app.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("E2E Agent Control API: GET /api/agents reflects live busy/usage and POST /api/agents/:id/abort aborts by session or role", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-e2e-agents-"));
+  const config = loadRuntimeConfig();
+  config.server.port = 0;
+  config.server.host = "127.0.0.1";
+  config.server.db_path = path.join(tmp, "e2e-agents.db");
+  config.server.workspace_root = tmp;
+  config.models.default_harness = "builtin_loop";
+  delete config.models.roles.developer.harness;
+
+  const pendingResolvers = new Map<string, (res: HarnessExecutionResult) => void>();
+  const mockHarness: AgentHarness = {
+    kind: "builtin_loop",
+    execute(ctx: HarnessExecutionContext): Promise<HarnessExecutionResult> {
+      return new Promise((resolve, reject) => {
+        const onAbort = () => {
+          pendingResolvers.delete(ctx.sessionId);
+          reject(new AgentAbortError(`Aborted session ${ctx.sessionId}`));
+        };
+        if (ctx.signal.aborted) {
+          onAbort();
+          return;
+        }
+        ctx.signal.addEventListener("abort", onAbort, { once: true });
+        pendingResolvers.set(ctx.sessionId, (res) => {
+          ctx.signal.removeEventListener("abort", onAbort);
+          resolve(res);
+        });
+      });
+    },
+  };
+
+  const harnesses = new HarnessRegistry().register(mockHarness);
+  const app = createSuperAgentApp(config, {
+    enableFeishu: false,
+    enableCommentPolling: false,
+    harnesses,
+  });
+
+  const { host, port } = await app.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const planner = app.agentRegistry.getByRole("planner");
+    const run1 = planner.run({
+      sessionId: "e2e-sess-1",
+      systemPrompt: "sys",
+      messages: [{ role: "user", content: "task 1" }],
+      workspaceDir: tmp,
+    });
+    const run2 = planner.run({
+      sessionId: "e2e-sess-2",
+      systemPrompt: "sys",
+      messages: [{ role: "user", content: "task 2" }],
+      workspaceDir: tmp,
+    });
+    // Attach rejection handlers up front so async HTTP abort never triggers unhandledRejection
+    const run1Expect = assert.rejects(() => run1, /Aborted session e2e-sess-1/);
+    const run2Expect = assert.rejects(() => run2, /Aborted session e2e-sess-2/);
+
+    // Verify GET /api/agents shows busy with 2 active sessions
+    const liveList = await fetch(`${baseUrl}/api/agents`).then((r) => r.json() as Promise<any>);
+    const livePlanner = liveList.agents.find((a: any) => a.id === "planner");
+    assert.equal(livePlanner.status, "busy");
+    assert.equal(livePlanner.activeSessionCount, 2);
+
+    // Abort ONLY e2e-sess-1 via POST /api/agents/planner/abort
+    const abortOneRes = await fetch(`${baseUrl}/api/agents/planner/abort`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId: "e2e-sess-1", reason: "operator_cancel" }),
+    });
+    assert.equal(abortOneRes.status, 200);
+    const abortOneJson = (await abortOneRes.json()) as any;
+    assert.equal(abortOneJson.ok, true);
+    assert.deepEqual(abortOneJson.abortedSessionIds, ["e2e-sess-1"]);
+    await run1Expect;
+
+    // Aborting non-existent sessionId returns 404
+    const missingSessRes = await fetch(`${baseUrl}/api/agents/planner/abort`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId: "e2e-sess-1" }),
+    });
+    assert.equal(missingSessRes.status, 404);
+
+    // e2e-sess-2 is still alive -> abortAll via POST /api/agents/planner/abort without sessionId
+    const abortAllRes = await fetch(`${baseUrl}/api/agents/planner/abort`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(abortAllRes.status, 200);
+    const abortAllJson = (await abortAllRes.json()) as any;
+    assert.equal(abortAllJson.ok, true);
+    assert.deepEqual(abortAllJson.abortedSessionIds, ["e2e-sess-2"]);
+    await run2Expect;
+
+    // Unknown agent returns 404
+    const unknownAbort = await fetch(`${baseUrl}/api/agents/unknown/abort`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(unknownAbort.status, 404);
+
+    // Final snapshot reflects idle and 2 failed runs
+    const finalSnap = await fetch(`${baseUrl}/api/agents/planner`).then((r) => r.json() as Promise<any>);
+    assert.equal(finalSnap.agent.status, "idle");
+    assert.equal(finalSnap.agent.totalRuns, 2);
+    assert.equal(finalSnap.agent.failedRuns, 2);
   } finally {
     await app.stop();
     fs.rmSync(tmp, { recursive: true, force: true });

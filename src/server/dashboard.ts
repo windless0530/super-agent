@@ -4,8 +4,8 @@ export const FALLBACK_BANNER_SVG = `<svg xmlns="http://www.w3.org/2000/svg" view
   <rect width="580" height="120" fill="#ffffff"/>
   <rect x="0" y="24" width="72" height="72" fill="#0078d4"/>
   <rect x="18" y="42" width="36" height="36" fill="#ffffff"/>
-  <text x="92" y="66" font-family="Segoe UI,system-ui,sans-serif" font-size="38" font-weight="700" fill="#141937">Super <tspan fill="#0078d4">Agent</tspan></text>
-  <text x="94" y="92" font-family="Segoe UI,system-ui,sans-serif" font-size="13" letter-spacing="3" fill="#52607a">MULTI-AGENT WORKFLOW</text>
+  <text x="92" y="66" font-family="&quot;Segoe UI&quot;,-apple-system,BlinkMacSystemFont,&quot;PingFang SC&quot;,&quot;Hiragino Sans GB&quot;,&quot;Microsoft YaHei&quot;,sans-serif" font-size="38" font-weight="700" fill="#141937">Super <tspan fill="#0078d4">Agent</tspan></text>
+  <text x="94" y="92" font-family="&quot;Cascadia Mono&quot;,Consolas,ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" letter-spacing="3" fill="#52607a">MULTI-AGENT WORKFLOW</text>
 </svg>`;
 
 export const FALLBACK_FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
@@ -329,6 +329,10 @@ export function renderDashboardHtml(basePath: string): string {
 
       --container-max: 1440px;
       --gutter-x: 28px;
+
+      /* Self-contained system font stacks (zero external font requests) */
+      --font-sans: "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --font-mono: "Cascadia Mono", Consolas, ui-monospace, SFMono-Regular, Menlo, monospace;
     }
 
     *, *::before, *::after {
@@ -341,10 +345,15 @@ export function renderDashboardHtml(basePath: string): string {
       padding: 0;
       background: var(--bg-canvas);
       color: var(--ink-primary);
-      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+      font-family: var(--font-sans);
       font-size: 14px;
       line-height: 1.5;
       -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    button, input, textarea, select {
+      font-family: inherit;
     }
 
     /* Full-width Metro Banner (logo strictly left-aligned with workspace below) */
@@ -409,6 +418,7 @@ export function renderDashboardHtml(basePath: string): string {
       line-height: 1.2;
     }
     .hero-clock {
+      font-family: var(--font-mono);
       font-size: 12px;
       font-weight: 500;
       color: var(--ink-muted);
@@ -430,12 +440,14 @@ export function renderDashboardHtml(basePath: string): string {
       min-width: 112px;
     }
     .telemetry-label {
+      font-family: var(--font-mono);
       font-size: 11px;
       letter-spacing: 0.06em;
       text-transform: uppercase;
       color: var(--ink-muted);
     }
     .telemetry-val {
+      font-family: var(--font-mono);
       font-size: 14px;
       font-weight: 700;
       color: var(--ink-primary);
@@ -496,7 +508,13 @@ export function renderDashboardHtml(basePath: string): string {
       font-size: 11px;
       color: var(--ink-muted);
     }
+    .tile-hint-en {
+      font-family: var(--font-mono);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
     .tile-kpi {
+      font-family: var(--font-sans);
       font-size: 36px;
       font-weight: 700;
       line-height: 1.1;
@@ -543,6 +561,7 @@ export function renderDashboardHtml(basePath: string): string {
       flex-shrink: 0;
     }
     .dist-num {
+      font-family: var(--font-mono);
       font-weight: 700;
       font-variant-numeric: tabular-nums;
       color: var(--ink-primary);
@@ -556,7 +575,12 @@ export function renderDashboardHtml(basePath: string): string {
       gap: 12px;
       flex-wrap: wrap;
     }
-    .tile-foot strong { color: var(--ink-secondary); font-weight: 600; }
+    .tile-foot strong {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-secondary);
+      font-weight: 600;
+    }
 
     /* Row 2: Metro Controls Bar */
     .controls-bar {
@@ -678,6 +702,7 @@ export function renderDashboardHtml(basePath: string): string {
       color: var(--ink-primary);
     }
     .metro-cal-ym {
+      font-family: var(--font-mono);
       font-size: 13px;
       font-weight: 700;
       color: var(--ink-primary);
@@ -707,7 +732,7 @@ export function renderDashboardHtml(basePath: string): string {
       border: 1px solid transparent;
       background: transparent;
       color: var(--ink-primary);
-      font-family: inherit;
+      font-family: var(--font-mono);
       font-size: 12px;
       font-variant-numeric: tabular-nums;
       cursor: pointer;
@@ -769,6 +794,7 @@ export function renderDashboardHtml(basePath: string): string {
       font-family: inherit;
       font-size: 13px;
       font-weight: 500;
+      font-variant-numeric: tabular-nums;
       text-align: left;
       cursor: pointer;
       display: flex;
@@ -828,6 +854,7 @@ export function renderDashboardHtml(basePath: string): string {
       padding: 7px 12px 4px;
       font-size: 11px;
       font-weight: 700;
+      font-variant-numeric: tabular-nums;
       letter-spacing: 0.04em;
       color: var(--ink-muted);
       border-top: 1px solid var(--border);
@@ -840,6 +867,7 @@ export function renderDashboardHtml(basePath: string): string {
       color: var(--ink-primary);
       font-family: inherit;
       font-size: 13px;
+      font-variant-numeric: tabular-nums;
       text-align: left;
       padding: 8px 12px;
       cursor: pointer;
@@ -902,6 +930,7 @@ export function renderDashboardHtml(basePath: string): string {
     }
     .ctrl-count {
       margin-left: auto;
+      font-family: var(--font-mono);
       font-size: 13px;
       color: var(--ink-secondary);
       font-variant-numeric: tabular-nums;
@@ -911,6 +940,7 @@ export function renderDashboardHtml(basePath: string): string {
     .ctrl-count strong {
       color: var(--ink-primary);
       font-weight: 700;
+      font-variant-numeric: tabular-nums;
     }
     .btn-metro {
       height: 36px;
@@ -984,9 +1014,10 @@ export function renderDashboardHtml(basePath: string): string {
       background: var(--bg-subtle);
     }
     .run-id-text {
-      font-family: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+      font-family: var(--font-mono);
       font-size: 12px;
       font-weight: 600;
+      font-variant-numeric: tabular-nums;
       color: var(--ink-primary);
       padding: 2px 8px;
       line-height: 20px;
@@ -1047,6 +1078,7 @@ export function renderDashboardHtml(basePath: string): string {
 
     /* Col 2: Start Time */
     .time-date {
+      font-family: var(--font-mono);
       font-weight: 600;
       font-size: 13px;
       font-variant-numeric: tabular-nums;
@@ -1054,6 +1086,7 @@ export function renderDashboardHtml(basePath: string): string {
       white-space: nowrap;
     }
     .time-clock {
+      font-family: var(--font-mono);
       font-size: 12px;
       font-variant-numeric: tabular-nums;
       color: var(--ink-muted);
@@ -1217,6 +1250,7 @@ export function renderDashboardHtml(basePath: string): string {
     .modal-title {
       font-size: 16px;
       font-weight: 700;
+      font-variant-numeric: tabular-nums;
       color: var(--ink-primary);
       margin: 0 0 6px;
     }
@@ -1252,6 +1286,7 @@ export function renderDashboardHtml(basePath: string): string {
       padding: 11px 18px;
       font-size: 13px;
       font-weight: 600;
+      font-variant-numeric: tabular-nums;
       border-left: 4px solid var(--accent-blue);
       opacity: 0;
       pointer-events: none;
@@ -1333,7 +1368,7 @@ export function renderDashboardHtml(basePath: string): string {
       <div class="metro-tile tile-pending clickable" onclick="quickFilterStatus('待验收')">
         <div class="tile-head">
           <span class="tile-title">待人工验收</span>
-          <span class="tile-hint">Gate</span>
+          <span class="tile-hint tile-hint-en">Gate</span>
         </div>
         <div class="tile-kpi" id="kpi-pending">0</div>
         <div class="tile-foot">
@@ -1345,7 +1380,7 @@ export function renderDashboardHtml(basePath: string): string {
       <div class="metro-tile tile-active clickable" onclick="quickFilterStatus('进行中')">
         <div class="tile-head">
           <span class="tile-title">活跃执行中</span>
-          <span class="tile-hint">Running</span>
+          <span class="tile-hint tile-hint-en">Running</span>
         </div>
         <div class="tile-kpi" id="kpi-active">0</div>
         <div class="tile-foot">
@@ -1358,7 +1393,7 @@ export function renderDashboardHtml(basePath: string): string {
       <div class="metro-tile tile-archived clickable" onclick="quickFilterStatus('已归档')">
         <div class="tile-head">
           <span class="tile-title">已归档结论</span>
-          <span class="tile-hint">Closed</span>
+          <span class="tile-hint tile-hint-en">Closed</span>
         </div>
         <div class="tile-kpi" id="kpi-archived">0</div>
         <div class="tile-foot">

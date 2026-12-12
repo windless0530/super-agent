@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ToolTraceEntry } from "../backends/types.js";
+import type { AgentRegistry } from "../agents/registry.js";
+import type { ToolTraceEntry } from "../agents/types.js";
 import type { RuntimeConfig } from "../config/schema.js";
-import type { AgentLoop } from "../runtime/agent-loop.js";
 import type { HostSkillCatalog } from "../skills/host-skill-catalog.js";
 import type { SqliteStore } from "../store/sqlite-store.js";
 
@@ -108,7 +108,7 @@ export class ResearchWorkflow {
   constructor(
     private readonly config: RuntimeConfig,
     private readonly store: SqliteStore,
-    private readonly agentLoop: AgentLoop,
+    private readonly agents: AgentRegistry,
     private readonly skillCatalog?: HostSkillCatalog,
     private readonly options: {
       maxRounds?: number;
@@ -214,8 +214,8 @@ export class ResearchWorkflow {
         "请完成本轮调研并输出更新后的完整技术方案文档。",
       ].filter(Boolean);
 
-      const plannerRes = await this.agentLoop.run({
-        role: "planner",
+      const plannerRes = await this.agents.getByRole("planner").run({
+        label: `research:${params.runId}:round-${round}`,
         systemPrompt: plannerSystem,
         messages: [{ role: "user", content: plannerPromptParts.join("\n\n") }],
         workspaceDir: params.workspaceDir,
@@ -268,8 +268,8 @@ export class ResearchWorkflow {
         .filter(Boolean)
         .join("\n\n");
 
-      const reviewerRes = await this.agentLoop.run({
-        role: "plan_reviewer",
+      const reviewerRes = await this.agents.getByRole("plan_reviewer").run({
+        label: `research-review:${params.runId}:round-${round}`,
         systemPrompt: reviewerSystem,
         messages: [{ role: "user", content: reviewerPrompt }],
         workspaceDir: params.workspaceDir,

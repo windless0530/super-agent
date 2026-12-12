@@ -17,8 +17,29 @@ export const ALL_ROLES: readonly RoleName[] = [
 
 export type BackendKind = "direct_http" | "claude_cli" | "agy_cli";
 
+export type HarnessKind =
+  | "builtin_loop"
+  | "claude_code"
+  | "codex_cli"
+  | "cloud_runner"
+  | "agy_cli";
+
+export interface RoleToolPolicyConfig {
+  allow_write?: boolean;
+  allow_shell?: boolean;
+  allowed_tools?: string[];
+  denied_tools?: string[];
+}
+
+export interface CloudRunnerEndpointConfig {
+  endpoint?: string;
+  api_key?: string;
+  headers?: Record<string, string>;
+}
+
 export interface RoleModelConfig {
-  backend: BackendKind;
+  harness?: HarnessKind;
+  backend?: BackendKind;
   model?: string;
   settings_file?: string;
   effort?: "none" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -26,6 +47,9 @@ export interface RoleModelConfig {
   max_turns: number;
   context_budget_tokens: number;
   model_context_window: number;
+  default_skills?: string[];
+  tool_policy?: RoleToolPolicyConfig;
+  cloud_runner?: CloudRunnerEndpointConfig;
 }
 
 export interface BotConfig {
@@ -92,13 +116,45 @@ export interface RuntimeConfig {
     bots: Record<RoleName, BotConfig>;
   };
   models: {
+    default_harness?: HarnessKind;
     defaults: {
+      default_harness?: HarnessKind;
       model_context_window: number;
       sse_idle_timeout_ms: number;
       hard_timeout_ms: number;
       max_timeout_retries: number;
       max_length_continuations: number;
+      cloud_runner?: CloudRunnerEndpointConfig;
     };
     roles: Record<RoleName, RoleModelConfig>;
   };
+}
+
+export function mapLegacyBackendToHarness(backend: BackendKind): HarnessKind {
+  switch (backend) {
+    case "direct_http":
+      return "builtin_loop";
+    case "claude_cli":
+      return "claude_code";
+    case "agy_cli":
+      return "agy_cli";
+  }
+}
+
+export function resolveRoleHarnessKind(
+  config: RuntimeConfig,
+  role: RoleName,
+): HarnessKind {
+  const roleCfg = config.models.roles[role];
+  if (roleCfg?.harness) {
+    return roleCfg.harness;
+  }
+  if (roleCfg?.backend) {
+    return mapLegacyBackendToHarness(roleCfg.backend);
+  }
+  return (
+    config.models.default_harness ??
+    config.models.defaults?.default_harness ??
+    "builtin_loop"
+  );
 }

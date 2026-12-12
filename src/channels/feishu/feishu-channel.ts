@@ -14,7 +14,7 @@ import {
   type RoleName,
   type RuntimeConfig,
 } from "../../config/schema.js";
-import type { AgentLoop } from "../../runtime/agent-loop.js";
+import type { AgentRegistry } from "../../agents/registry.js";
 import type { Semaphore } from "../../runtime/semaphore.js";
 import type {
   DashboardStatus,
@@ -80,7 +80,7 @@ export class FeishuChannel {
     private readonly config: RuntimeConfig,
     private readonly store: SqliteStore,
     private readonly workflowSemaphore: Semaphore,
-    private readonly agentLoop: AgentLoop,
+    private readonly agents: AgentRegistry,
     private readonly clarifier: IntentClarifier,
     private readonly researchWorkflow: ResearchWorkflow,
     private readonly devOrchestrator: DevelopmentOrchestrator,
@@ -507,8 +507,8 @@ export class FeishuChannel {
     const timer = setTimeout(() => controller.abort(), 12_000);
     timer.unref?.();
     try {
-      const res = await this.agentLoop.run({
-        role: "commander",
+      const res = await this.agents.getByRole("commander").run({
+        label: "summarize-project-title",
         systemPrompt:
           "将用户任务需求概括为一个精炼的中文任务标题，严格不超过 20 个字，不要带引号、标点或前缀解释，只输出标题本身。",
         messages: [{ role: "user", content: prompt.slice(0, 1200) }],
@@ -1435,8 +1435,8 @@ export class FeishuChannel {
     replyToMessageId: string,
   ): Promise<void> {
     try {
-      const res = await this.agentLoop.run({
-        role,
+      const res = await this.agents.getByRole(role).run({
+        label: `contextual-qa:${run.run_id}`,
         systemPrompt: [
           `你是 ${this.config.feishu.bots[role].display_name}（${role}）。`,
           `当前上下文任务：${run.run_id}「${run.project_name}」，状态=${run.status}，分支=${run.branch_name || "无"}。`,

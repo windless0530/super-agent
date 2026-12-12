@@ -20,21 +20,46 @@ export class Semaphore {
     return this.maxConcurrency;
   }
 
-  async acquire(): Promise<() => void> {
+  async acquire(signal?: AbortSignal): Promise<() => void> {
+    if (signal?.aborted) {
+      const err = new Error(
+        signal.reason instanceof Error
+          ? signal.reason.message
+          : String(signal.reason || "Aborted while waiting for semaphore"),
+      );
+      err.name = "AbortError";
+      throw err;
+    }
     if (this.current < this.maxConcurrency) {
       this.current += 1;
       return this.createRelease();
     }
-    return new Promise<() => void>((resolve) => {
-      this.queue.push(() => {
+    return new Promise<() => void>((resolve, reject) => {
+      const onGrant = () => {
+        signal?.removeEventListener("abort", onAbort);
         this.current += 1;
         resolve(this.createRelease());
-      });
+      };
+      const onAbort = () => {
+        const idx = this.queue.indexOf(onGrant);
+        if (idx !== -1) {
+          this.queue.splice(idx, 1);
+        }
+        const err = new Error(
+          signal?.reason instanceof Error
+            ? signal.reason.message
+            : String(signal?.reason || "Aborted while waiting for semaphore"),
+        );
+        err.name = "AbortError";
+        reject(err);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.queue.push(onGrant);
     });
   }
 
-  async run<T>(fn: () => Promise<T>): Promise<T> {
-    const release = await this.acquire();
+  async run<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const release = await this.acquire(signal);
     try {
       return await fn();
     } finally {

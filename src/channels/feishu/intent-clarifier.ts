@@ -1,4 +1,4 @@
-import type { AgentLoop } from "../../runtime/agent-loop.js";
+import type { AgentRegistry } from "../../agents/registry.js";
 import type { WorkflowKind } from "../../store/sqlite-store.js";
 
 export interface ClarificationQuestion {
@@ -58,7 +58,7 @@ function escapeXml(text: string): string {
 }
 
 export class IntentClarifier {
-  constructor(private readonly agentLoop?: AgentLoop) {}
+  constructor(private readonly agents?: AgentRegistry) {}
 
   /**
    * Non-intrusive clarity assessment:
@@ -89,7 +89,7 @@ export class IntentClarifier {
     }
 
     // Fast heuristic: detailed prompts (> 80 chars) or prompts with clear scope don't bother LLM unless needed
-    if (!this.agentLoop) {
+    if (!this.agents) {
       return {
         needsClarification: false,
         reason: "默认不打扰，需求可直接开工",
@@ -98,8 +98,8 @@ export class IntentClarifier {
     }
 
     try {
-      const res = await this.agentLoop.run({
-        role: "commander",
+      const res = await this.agents.getByRole("commander").run({
+        label: `clarify:${params.kind}`,
         systemPrompt: [
           "你是 SA-先知 的前置需求清晰度评估器（非强制澄清）。",
           "原则：默认不打扰！只有当需求存在真正影响架构选型、业务边界或验收标准的【高影响歧义】时才返回 needsClarification=true；否则一律返回 needsClarification=false 直接开工。",

@@ -24,10 +24,19 @@ export function loadRuntimeConfig(
 ): RuntimeConfig {
   const absPath = path.resolve(expandHome(configPath));
   const raw = fs.readFileSync(absPath, "utf8");
-  const parsed = YAML.parse(raw) as RuntimeConfig;
+  const parsed = YAML.parse(raw) as RuntimeConfig & {
+    default_harness?: RuntimeConfig["models"]["default_harness"];
+  };
 
   if (!parsed || !parsed.server || !parsed.feishu || !parsed.models) {
     throw new Error(`Invalid runtime config at ${absPath}`);
+  }
+
+  if (!parsed.models.default_harness) {
+    parsed.models.default_harness =
+      parsed.default_harness ??
+      parsed.models.defaults?.default_harness ??
+      "builtin_loop";
   }
 
   parsed.server.db_path = expandHome(parsed.server.db_path);

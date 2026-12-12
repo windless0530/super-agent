@@ -1,13 +1,13 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import type { AgentRegistry } from "../agents/registry.js";
 import type { DocCommentEditService } from "../channels/feishu/doc-edit-tools.js";
 import type {
   FeishuChannel,
   FeishuInboundEvent,
 } from "../channels/feishu/feishu-channel.js";
 import type { RoleName, RuntimeConfig } from "../config/schema.js";
-import type { AgentLoop } from "../runtime/agent-loop.js";
 import type { Semaphore } from "../runtime/semaphore.js";
 import type { HostSkillCatalog } from "../skills/host-skill-catalog.js";
 import type {
@@ -27,7 +27,7 @@ export interface HttpServerDeps {
   config: RuntimeConfig;
   store: SqliteStore;
   skillCatalog: HostSkillCatalog;
-  agentLoop: AgentLoop;
+  agentRegistry: AgentRegistry;
   feishuChannel: FeishuChannel;
   commentService: DocCommentEditService;
   workflowSemaphore: Semaphore;
@@ -119,7 +119,86 @@ export class SuperAgentHttpServer {
             maxCliSubprocesses: this.deps.cliSemaphore.limit,
           },
           bots: this.deps.feishuChannel.getBotStatuses(),
+          agents: this.deps.agentRegistry.getSnapshots().map((a) => ({
+            id: a.id,
+            role: a.role,
+            displayName: a.displayName,
+            status: a.status,
+            harness: a.harness,
+            activeSessionCount: a.activeSessionCount,
+            totalRuns: a.totalRuns,
+            failedRuns: a.failedRuns,
+          })),
         });
+        return;
+      }
+
+      // GET /api/agents (read-only AgentRegistry snapshots)
+      if (method === "GET" && routePath === "/api/agents") {
+        const agents = this.deps.agentRegistry.getSnapshots();
+        this.sendJson(res, 200, {
+          count: agents.length,
+          defaultHarness: this.deps.agentRegistry.defaultHarness,
+          agents,
+        });
+        return;
+      }
+
+      // POST /api/agents/:id/abort (abort specific sessionId or all sessions for agent)
+      const agentAbortMatch = routePath.match(/^\/api\/agents\/([^/]+)\/abort$/);
+      if (method === "POST" && agentAbortMatch) {
+        const agentId = decodeURIComponent(agentAbortMatch[1]);
+        const body: Record<string, any> = await readJsonBody(req).catch(() => ({}));
+        const rawSessionId = body.sessionId ?? urlObj.searchParams.get("sessionId");
+        const sessionId =
+          typeof rawSessionId === "string" && rawSessionId.trim().length > 0
+            ? rawSessionId.trim()
+            : undefined;
+        const reason =
+          typeof body.reason === "string" && body.reason.trim().length > 0
+            ? body.reason.trim()
+            : undefined;
+
+        const abortRes = this.deps.agentRegistry.abort(agentId, sessionId, reason);
+        if (!abortRes.found) {
+          this.sendJson(res, 404, {
+            ok: false,
+            error: `Agent not found: ${agentId}`,
+          });
+          return;
+        }
+        if (sessionId && !abortRes.aborted) {
+          this.sendJson(res, 404, {
+            ok: false,
+            agentId: abortRes.agentId,
+            role: abortRes.role,
+            aborted: false,
+            abortedSessionIds: [],
+            error: `Active session not found on agent ${abortRes.agentId}: ${sessionId}`,
+          });
+          return;
+        }
+        this.sendJson(res, 200, {
+          ok: true,
+          agentId: abortRes.agentId,
+          role: abortRes.role,
+          aborted: abortRes.aborted,
+          abortedSessionIds: abortRes.abortedSessionIds,
+          agent: this.deps.agentRegistry.getSnapshot(agentId),
+        });
+        return;
+      }
+
+      // GET /api/agents/:id (single agent read-only snapshot)
+      const agentGetMatch = routePath.match(/^\/api\/agents\/([^/]+)$/);
+      if (method === "GET" && agentGetMatch) {
+        const agentId = decodeURIComponent(agentGetMatch[1]);
+        const snapshot = this.deps.agentRegistry.getSnapshot(agentId);
+        if (!snapshot) {
+          this.sendJson(res, 404, { error: `Agent not found: ${agentId}` });
+          return;
+        }
+        this.sendJson(res, 200, { agent: snapshot });
         return;
       }
 
@@ -222,20 +301,29 @@ export class SuperAgentHttpServer {
       // POST /api/chat
       if (method === "POST" && routePath === "/api/chat") {
         const body = await readJsonBody(req);
-        const role = (body.role || "commander") as RoleName;
+        const role = String(body.role || "commander");
         const message = String(body.message || "").trim();
         if (!message) {
           this.sendJson(res, 400, { error: "message is required" });
           return;
         }
-        const result = await this.deps.agentLoop.run({
-          role,
+        const agent = this.deps.agentRegistry.get(role);
+        if (!agent) {
+          this.sendJson(res, 404, { error: `Agent not found: ${role}` });
+          return;
+        }
+        const result = await agent.run({
+          label: "http-chat",
+          sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
           systemPrompt: String(
             body.systemPrompt ||
-              `You are ${this.deps.config.feishu.bots[role]?.display_name || role}. Reply concisely.`,
+              `You are ${agent.displayName}. Reply concisely.`,
           ),
           messages: [{ role: "user", content: message }],
-          workspaceDir: this.deps.config.server.workspace_root,
+          workspaceDir:
+            typeof body.workspaceDir === "string" && body.workspaceDir.trim()
+              ? body.workspaceDir.trim()
+              : this.deps.config.server.workspace_root,
         });
         this.sendJson(res, 200, { ok: true, result });
         return;

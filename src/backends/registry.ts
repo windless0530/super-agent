@@ -21,7 +21,7 @@ export class BackendRegistry {
   }
 
   async execute(req: AgentExecutionRequest): Promise<AgentExecutionResult> {
-    const backend = this.get(req.roleConfig.backend);
+    const backend = this.get(req.roleConfig.backend ?? "direct_http");
     return backend.execute(req);
   }
 }

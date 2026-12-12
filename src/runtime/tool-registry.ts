@@ -72,10 +72,26 @@ export function resolveInsideWorkspace(workspaceDir: string, targetPath: string)
   return resolved;
 }
 
+export interface ToolPolicyFilter {
+  allowedTools?: readonly string[];
+  deniedTools?: readonly string[];
+}
+
 export class ToolRegistry {
   private readonly tools = new Map<string, RegisteredTool>();
+  private readonly allowedSet?: Set<string>;
+  private readonly deniedSet?: Set<string>;
 
-  constructor(private readonly skillCatalog?: HostSkillCatalog) {
+  constructor(
+    private readonly skillCatalog?: HostSkillCatalog,
+    policy?: ToolPolicyFilter,
+  ) {
+    if (policy?.allowedTools && policy.allowedTools.length > 0) {
+      this.allowedSet = new Set(policy.allowedTools);
+    }
+    if (policy?.deniedTools && policy.deniedTools.length > 0) {
+      this.deniedSet = new Set(policy.deniedTools);
+    }
     this.registerBuiltins();
   }
 
@@ -83,9 +99,16 @@ export class ToolRegistry {
     this.tools.set(tool.definition.name, tool);
   }
 
+  private isAllowedByPolicy(name: string): boolean {
+    if (this.deniedSet?.has(name)) return false;
+    if (this.allowedSet && !this.allowedSet.has(name)) return false;
+    return true;
+  }
+
   listForScope(scope: ToolPermissionScope): ToolDefinition[] {
     const out: ToolDefinition[] = [];
     for (const tool of this.tools.values()) {
+      if (!this.isAllowedByPolicy(tool.definition.name)) continue;
       if (tool.requiresWrite && !scope.allowWrite) continue;
       if (tool.requiresShell && !scope.allowShell) continue;
       out.push(tool.definition);
@@ -98,6 +121,9 @@ export class ToolRegistry {
     input: Record<string, unknown>,
     scope: ToolPermissionScope,
   ): Promise<string | ContentPart[]> {
+    if (!this.isAllowedByPolicy(name)) {
+      throw new Error(`Tool ${name} is denied by agent tool policy`);
+    }
     const tool = this.tools.get(name);
     if (!tool) {
       throw new Error(`Unknown tool: ${name}`);

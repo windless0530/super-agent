@@ -3,12 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type {
-  AgentBackend,
-  AgentExecutionRequest,
-  AgentExecutionResult,
-} from "../../src/backends/types.js";
-import { BackendRegistry } from "../../src/backends/registry.js";
+import {
+  createAgentRegistryFromConfig,
+  HarnessRegistry,
+  type AgentHarness,
+  type HarnessExecutionContext,
+  type HarnessExecutionResult,
+} from "../../src/agents/index.js";
 import { DevDeliveryGate } from "../../src/collaboration/dev-delivery.js";
 import {
   assertRoleWriteBoundary,
@@ -25,17 +26,15 @@ import {
   verifySelfTestHandoff,
 } from "../../src/collaboration/self-test-gate.js";
 import { loadRuntimeConfig } from "../../src/config/loader.js";
-import { AgentLoop } from "../../src/runtime/agent-loop.js";
-import { ToolRegistry } from "../../src/runtime/tool-registry.js";
 import { SqliteStore } from "../../src/store/sqlite-store.js";
 
-class MockBackend implements AgentBackend {
-  readonly kind = "agy_cli" as const;
+class MockHarness implements AgentHarness {
   constructor(
-    private readonly handler: (req: AgentExecutionRequest) => AgentExecutionResult,
+    readonly kind: "agy_cli" | "claude_code" | "builtin_loop",
+    private readonly handler: (ctx: HarnessExecutionContext) => HarnessExecutionResult,
   ) {}
-  async execute(req: AgentExecutionRequest): Promise<AgentExecutionResult> {
-    return this.handler(req);
+  async execute(ctx: HarnessExecutionContext): Promise<HarnessExecutionResult> {
+    return this.handler(ctx);
   }
 }
 
@@ -45,8 +44,8 @@ test("ResearchWorkflow rejects zero-retrieval drafts, accepts evidence-backed dr
   const config = loadRuntimeConfig();
   let plannerRound = 0;
 
-  const mock = new MockBackend((req) => {
-    if (req.role === "planner") {
+  const mockHandler = (ctx: HarnessExecutionContext): HarnessExecutionResult => {
+    if (ctx.role === "planner") {
       plannerRound += 1;
       const trace =
         plannerRound === 1
@@ -61,7 +60,7 @@ test("ResearchWorkflow rejects zero-retrieval drafts, accepts evidence-backed dr
             ];
       return {
         text: `# 技术方案 Round ${plannerRound}\n\nOPEN-01: [BLOCKING] 确认认证模式\nOPEN-02: 确认日志保留周期`,
-        backend: "agy_cli",
+        harness: "agy_cli",
         model: "mock",
         finishReason: "stop",
         toolTrace: trace,
@@ -71,19 +70,20 @@ test("ResearchWorkflow rejects zero-retrieval drafts, accepts evidence-backed dr
     }
     return {
       text: '```json\n{"approved": true, "evidenceAuditPassed": true, "summary": "ok", "issues": []}\n```',
-      backend: "agy_cli",
+      harness: "agy_cli",
       model: "mock",
       finishReason: "stop",
       toolTrace: [],
       usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
       durationMs: 10,
     };
-  });
+  };
 
-  const backends = new BackendRegistry();
-  backends.register(mock);
-  const loop = new AgentLoop(config, backends, new ToolRegistry());
-  const wf = new ResearchWorkflow(config, store, loop);
+  const harnesses = new HarnessRegistry();
+  harnesses.register(new MockHarness("agy_cli", mockHandler));
+  harnesses.register(new MockHarness("claude_code", mockHandler));
+  const agents = createAgentRegistryFromConfig({ config, harnesses });
+  const wf = new ResearchWorkflow(config, store, agents);
 
   try {
     const runId = "SA-20261211-101";
@@ -222,7 +222,7 @@ test("DevelopmentOrchestrator enforces role boundaries and SelfTestHandoff witho
   const store = new SqliteStore(path.join(tmp, "sa.db"));
   const config = loadRuntimeConfig();
   config.server.workspace_root = tmp;
-  config.models.roles.developer.backend = "agy_cli";
+  config.models.roles.developer.harness = "agy_cli";
 
   const runId = "SA-20261211-404";
   const ws = path.join(tmp, runId);
@@ -260,11 +260,11 @@ test("DevelopmentOrchestrator enforces role boundaries and SelfTestHandoff witho
   let devCalls = 0;
   let devReviewerPhase2Calls = 0;
 
-  const mock = new MockBackend((req) => {
-    if (req.role === "spec_writer") {
+  const mockDevHandler = (ctx: HarnessExecutionContext): HarnessExecutionResult => {
+    if (ctx.role === "spec_writer") {
       return {
         text: specBody,
-        backend: "agy_cli",
+        harness: "agy_cli",
         model: "mock",
         finishReason: "stop",
         toolTrace: [],
@@ -272,13 +272,13 @@ test("DevelopmentOrchestrator enforces role boundaries and SelfTestHandoff witho
         durationMs: 5,
       };
     }
-    if (req.role === "developer") {
+    if (ctx.role === "developer") {
       devCalls += 1;
       if (devCalls === 1) {
         // First attempt fails SelfTestHandoff (wrong hash) -> should bounce without consuming dev_reviewer
         return {
           text: '```json\n{"specVersion":"bad","branch":"feat/' + runId + '","commitSha":"abcdef1","testCases":[{"name":"t","command":"npm test","exitCode":0}],"previewRequired":false}\n```',
-          backend: "agy_cli",
+          harness: "agy_cli",
           model: "mock",
           finishReason: "stop",
           toolTrace: [],
@@ -293,7 +293,7 @@ test("DevelopmentOrchestrator enforces role boundaries and SelfTestHandoff witho
           '","branch":"feat/' +
           runId +
           '","commitSha":"abcdef1234","testCases":[{"name":"unit","command":"npm test","exitCode":0}],"previewRequired":false}\n```',
-        backend: "agy_cli",
+        harness: "agy_cli",
         model: "mock",
         finishReason: "stop",
         toolTrace: [],
@@ -302,24 +302,24 @@ test("DevelopmentOrchestrator enforces role boundaries and SelfTestHandoff witho
       };
     }
     // dev_reviewer
-    const promptStr = String(req.messages[0]?.content ?? "");
+    const promptStr = String(ctx.messages[0]?.content ?? "");
     if (promptStr.includes("SelfTestHandoff")) {
       devReviewerPhase2Calls += 1;
     }
     return {
       text: '```json\n{"approved": true, "summary": "LGTM", "issues": []}\n```',
-      backend: "agy_cli",
+      harness: "agy_cli",
       model: "mock",
       finishReason: "stop",
       toolTrace: [],
       usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
       durationMs: 5,
     };
-  });
+  };
 
-  const backends = new BackendRegistry();
-  backends.register(mock);
-  const loop = new AgentLoop(config, backends, new ToolRegistry());
+  const harnesses = new HarnessRegistry();
+  harnesses.register(new MockHarness("agy_cli", mockDevHandler));
+  const agents = createAgentRegistryFromConfig({ config, harnesses });
 
   const fakeProvisioner = new RepoProvisioner(config);
   fakeProvisioner.provisionRepo = async () => ({
@@ -345,7 +345,7 @@ test("DevelopmentOrchestrator enforces role boundaries and SelfTestHandoff witho
   const orch = new DevelopmentOrchestrator(
     config,
     store,
-    loop,
+    agents,
     fakeProvisioner,
     fakeDelivery,
     undefined,

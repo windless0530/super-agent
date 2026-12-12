@@ -1,5 +1,5 @@
+import type { AgentRegistry } from "../../agents/registry.js";
 import type { RoleName, RuntimeConfig } from "../../config/schema.js";
-import type { AgentLoop } from "../../runtime/agent-loop.js";
 import { KeyedSerialQueue } from "../../runtime/semaphore.js";
 import { defaultScopeForRole } from "../../runtime/tool-registry.js";
 import type {
@@ -21,7 +21,7 @@ export class DocCommentEditService {
     private readonly config: RuntimeConfig,
     private readonly store: SqliteStore,
     private readonly larkCli: LarkCliClient,
-    private readonly agentLoop: AgentLoop,
+    private readonly agents: AgentRegistry,
     private readonly notifyFn?: (params: {
       runId: string;
       fileToken: string;
@@ -194,8 +194,8 @@ export class DocCommentEditService {
         commentEditMode: true,
       });
 
-      const editRes = await this.agentLoop.run({
-        role,
+      const editRes = await this.agents.getByRole(role).run({
+        label: `comment-edit:${binding.file_token}:${task.comment_id}`,
         scope,
         workspaceDir: cwd,
         systemPrompt: [

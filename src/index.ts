@@ -1,7 +1,9 @@
-import { AgyCliBackend } from "./backends/agy-cli.js";
-import { ClaudeCliBackend } from "./backends/claude-cli.js";
-import { DirectHttpBackend } from "./backends/direct-http.js";
-import { BackendRegistry } from "./backends/registry.js";
+import {
+  AgentRegistry,
+  createAgentRegistryFromConfig,
+  createDefaultHarnessRegistry,
+  type HarnessRegistry,
+} from "./agents/index.js";
 import { DocCommentEditService } from "./channels/feishu/doc-edit-tools.js";
 import { FeishuChannel } from "./channels/feishu/feishu-channel.js";
 import { IntentClarifier } from "./channels/feishu/intent-clarifier.js";
@@ -12,16 +14,16 @@ import { RepoProvisioner } from "./collaboration/repo-provisioner.js";
 import { ResearchWorkflow } from "./collaboration/research-workflow.js";
 import { loadRuntimeConfig } from "./config/loader.js";
 import type { RuntimeConfig } from "./config/schema.js";
-import { AgentLoop } from "./runtime/agent-loop.js";
 import { Semaphore } from "./runtime/semaphore.js";
-import { ToolRegistry } from "./runtime/tool-registry.js";
+import { SuperAgentHttpServer } from "./server/http-server.js";
 import { HostSkillCatalog } from "./skills/host-skill-catalog.js";
 import { SqliteStore } from "./store/sqlite-store.js";
-import { SuperAgentHttpServer } from "./server/http-server.js";
 
 export interface SuperAgentApp {
   config: RuntimeConfig;
   store: SqliteStore;
+  harnesses: HarnessRegistry;
+  agentRegistry: AgentRegistry;
   httpServer: SuperAgentHttpServer;
   feishuChannel: FeishuChannel;
   commentService: DocCommentEditService;
@@ -31,7 +33,11 @@ export interface SuperAgentApp {
 
 export function createSuperAgentApp(
   configOverride?: RuntimeConfig,
-  opts?: { enableFeishu?: boolean; enableCommentPolling?: boolean },
+  opts?: {
+    enableFeishu?: boolean;
+    enableCommentPolling?: boolean;
+    harnesses?: HarnessRegistry;
+  },
 ): SuperAgentApp {
   const config = configOverride ?? loadRuntimeConfig();
   const store = new SqliteStore(config.server.db_path);
@@ -50,45 +56,43 @@ export function createSuperAgentApp(
     config.skills.default_doc_skills,
   );
 
-  const backends = new BackendRegistry();
-  backends.register(
-    new DirectHttpBackend(globalThis.fetch, {
-      idleTimeoutMs: config.models.defaults.sse_idle_timeout_ms,
-      hardTimeoutMs: config.models.defaults.hard_timeout_ms,
-      maxTimeoutRetries: config.models.defaults.max_timeout_retries,
-      maxLengthContinuations: config.models.defaults.max_length_continuations,
-    }),
-  );
-  backends.register(new ClaudeCliBackend(cliSemaphore));
-  backends.register(new AgyCliBackend(cliSemaphore));
+  const harnesses =
+    opts?.harnesses ??
+    createDefaultHarnessRegistry({
+      cliSemaphore,
+      config,
+    });
 
-  const tools = new ToolRegistry(skillCatalog);
-  const agentLoop = new AgentLoop(config, backends, tools);
+  const agentRegistry = createAgentRegistryFromConfig({
+    config,
+    harnesses,
+    skillCatalog,
+  });
 
   const repoProvisioner = new RepoProvisioner(config);
   const deliveryGate = new DevDeliveryGate(config);
   const researchWorkflow = new ResearchWorkflow(
     config,
     store,
-    agentLoop,
+    agentRegistry,
     skillCatalog,
   );
   const devOrchestrator = new DevelopmentOrchestrator(
     config,
     store,
-    agentLoop,
+    agentRegistry,
     repoProvisioner,
     deliveryGate,
     skillCatalog,
   );
   const larkCli = new LarkCliClient(config, store);
-  const clarifier = new IntentClarifier(agentLoop);
+  const clarifier = new IntentClarifier(agentRegistry);
 
   const feishuChannel = new FeishuChannel(
     config,
     store,
     workflowSemaphore,
-    agentLoop,
+    agentRegistry,
     clarifier,
     researchWorkflow,
     devOrchestrator,
@@ -101,7 +105,7 @@ export function createSuperAgentApp(
     config,
     store,
     larkCli,
-    agentLoop,
+    agentRegistry,
     async ({ runId, summary }) => {
       const run = store.getWorkflowRun(runId);
       if (run?.worker_chat_id) {
@@ -123,7 +127,7 @@ export function createSuperAgentApp(
     config,
     store,
     skillCatalog,
-    agentLoop,
+    agentRegistry,
     feishuChannel,
     commentService,
     workflowSemaphore,
@@ -133,6 +137,8 @@ export function createSuperAgentApp(
   return {
     config,
     store,
+    harnesses,
+    agentRegistry,
     httpServer,
     feishuChannel,
     commentService,
@@ -173,6 +179,7 @@ export function createSuperAgentApp(
       return bound;
     },
     async stop() {
+      agentRegistry.abortAll("SuperAgent shutting down");
       commentService.stopPolling();
       await feishuChannel.stop();
       await httpServer.stop();

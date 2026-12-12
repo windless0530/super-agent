@@ -3,8 +3,8 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import type { AgentRegistry } from "../agents/registry.js";
 import type { RoleName, RuntimeConfig } from "../config/schema.js";
-import type { AgentLoop } from "../runtime/agent-loop.js";
 import type { HostSkillCatalog } from "../skills/host-skill-catalog.js";
 import type { SqliteStore } from "../store/sqlite-store.js";
 import { DevDeliveryGate, type DeliveryEvidence } from "./dev-delivery.js";
@@ -59,7 +59,7 @@ export class DevelopmentOrchestrator {
   constructor(
     private readonly config: RuntimeConfig,
     private readonly store: SqliteStore,
-    private readonly agentLoop: AgentLoop,
+    private readonly agents: AgentRegistry,
     private readonly repoProvisioner: RepoProvisioner,
     private readonly deliveryGate: DevDeliveryGate,
     private readonly skillCatalog?: HostSkillCatalog,
@@ -186,8 +186,8 @@ export class DevelopmentOrchestrator {
           .filter(Boolean)
           .join("\n\n");
 
-        const specRes = await this.agentLoop.run({
-          role: "spec_writer",
+        const specRes = await this.agents.getByRole("spec_writer").run({
+          label: `dev-phase1-spec:${params.runId}:round-${round}`,
           systemPrompt: specSystem,
           messages: [{ role: "user", content: specPrompt }],
           workspaceDir: params.workspaceDir,
@@ -214,8 +214,8 @@ export class DevelopmentOrchestrator {
         await params.onRoleMessage?.("spec_writer", specSubmitMsg);
         await params.onProgress?.(specSubmitMsg);
 
-        const reviewRes = await this.agentLoop.run({
-          role: "dev_reviewer",
+        const reviewRes = await this.agents.getByRole("dev_reviewer").run({
+          label: `dev-phase1-review:${params.runId}:round-${round}`,
           systemPrompt: [
             "你是 SA-研发-圣裁（dev_reviewer），独立于 Spec 作者评审工程规范。",
             "重点核查：是否包含「验收标准与可体验环境产物」、任务分支/推远端契约、可执行边界与风险。",
@@ -356,8 +356,8 @@ export class DevelopmentOrchestrator {
           "```",
         ].join("\n");
 
-        const devRes = await this.agentLoop.run({
-          role: "developer",
+        const devRes = await this.agents.getByRole("developer").run({
+          label: `dev-phase2:${params.runId}:round-${round}:attempt-${stAttempt}`,
           systemPrompt: devSystem,
           messages: [
             {
@@ -428,8 +428,8 @@ export class DevelopmentOrchestrator {
         ? await this.options.getGitDiff(repo.repoDir)
         : await collectRealGitDiff(repo.repoDir);
 
-      const devReviewRes = await this.agentLoop.run({
-        role: "dev_reviewer",
+      const devReviewRes = await this.agents.getByRole("dev_reviewer").run({
+        label: `dev-phase2-review:${params.runId}:round-${round}`,
         systemPrompt: [
           "你是 SA-研发-圣裁（dev_reviewer），在独立会话中严格对照冻结 Spec 审查真实 Git Diff、自测证据与可体验环境。",
           '必须输出 JSON 代码块：```json\n{"approved": true|false, "summary": "...", "issues": ["..."]}\n```',

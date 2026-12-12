@@ -84,6 +84,7 @@ feishu:
       lark_cli_profile: "sa-develop-reviewer"
 
 models:
+  default_harness: "agy_cli"
   defaults:
     model_context_window: 1000000
     sse_idle_timeout_ms: 300000
@@ -92,42 +93,37 @@ models:
     max_length_continuations: 3
   roles:
     commander:
-      backend: "agy_cli"
       model: "gemini-4-hydrogen-medium"
       effort: "medium"
       max_turns: 8
       context_budget_tokens: 200000
       model_context_window: 1000000
     planner:
-      backend: "agy_cli"
       model: "gemini-4-neon-high"
       effort: "high"
       max_turns: 25
       context_budget_tokens: 500000
       model_context_window: 1000000
     plan_reviewer:
-      backend: "agy_cli"
       model: "gemini-4-carbon-high"
       effort: "high"
       max_turns: 15
       context_budget_tokens: 500000
       model_context_window: 1000000
     spec_writer:
-      backend: "agy_cli"
       model: "gemini-4-neon-high"
       effort: "high"
       max_turns: 20
       context_budget_tokens: 500000
       model_context_window: 1000000
     developer:
-      backend: "claude_cli"
+      harness: "claude_code"
       settings_file: "/home/ubuntu/.config/ai/glm.json"
       model: "glm-5.4"
       max_turns: 40
       context_budget_tokens: 500000
       model_context_window: 1000000
     dev_reviewer:
-      backend: "agy_cli"
       model: "gemini-4-carbon-high"
       effort: "high"
       max_turns: 20
