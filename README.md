@@ -16,6 +16,7 @@
 - **飞书 6-Bot 协同与统一云盘归档**（`src/channels/feishu/`）
   - 单进程 6-Bot `WSClient` 长连接、秒级 `Get` 反应、非侵入澄清、话题 Worker 群与 Feed 标签归类、交互式验收卡片、单文档 FIFO 评论串行改稿。
   - 统一归档至飞书云空间 `Super Agent Workspace`（`00-工作台与规范/` + `10-任务/YYYY-MM/`），文档标题统一为 `SA-YYYYMMDD-NNN | 方案/spec/验收 | <项目标题>`，自动幂等复用目录并补授 Owner `full_access` 权限。
+  - 飞书云文档根目录约束：本项目涉及的飞书文档根目录固定为 [Super Agent Workspace](https://my.feishu.cn/drive/folder/WlmhfoHxVlEP6pdbnpYcFZ6onee)（`WlmhfoHxVlEP6pdbnpYcFZ6onee`）；如果有当前一级子目录不能满足需要的场景，在该根目录下审慎新建类似的新一级子目录（如 `20-xxx/`）后再在其中工作。
 - **SQLite WAL 持久化与崩溃恢复**（`src/store/sqlite-store.ts`）
   - 12 张核心与审计表，支持状态流转 + Outbox 原子事务、有序发信与重启自动恢复。
 - **零依赖 Web 项目看板**（`src/server/`）

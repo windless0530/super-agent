@@ -188,6 +188,7 @@ Super Agent Workspace/ (WlmhfoHxVlEP6pdbnpYcFZ6onee)
     └── YYYY-MM/     ← 按项目编号 SA-YYYYMMDD-NNN 中的年月自动查找复用或创建
 ```
 
+- **统一根目录与目录扩展约束**：本项目涉及的全部飞书文档必须限定在根目录 [Super Agent Workspace](https://my.feishu.cn/drive/folder/WlmhfoHxVlEP6pdbnpYcFZ6onee)（`WlmhfoHxVlEP6pdbnpYcFZ6onee`）下，严禁在根目录外（个人根目录或 Bot 私有根目录）散落建档；如遇到现有的一级子目录（`00-工作台与规范/`、`10-任务/`）无法满足的新业务场景，应先在该根目录下**审慎规划并新建同风格编号的新一级子目录**（例如 `20-xxx/`），再在对应子目录内开展文档工作。
 - **统一标题契约**：`formatTaskDocTitle` 强制格式化为 `<项目编号> | 方案/spec/验收 | <项目标题>`（如 `SA-20261211-002 | 方案 | arXiv技术报告摘要与价值分析`）。
 - **幂等目录与原地更新**：`LarkCliClient.ensureMonthlyTaskFolder` 先查询父目录复用已有 `10-任务` 与 `YYYY-MM` 子目录，缺失时通过 `drive +create-folder --folder-token` 创建；同一任务同类型文档在 `document_bindings` 唯一绑定 `file_token`，修订一律原地 `docs +update --command overwrite`。
 - **媒体补传与权限兜底**：自动检测 XML/Markdown 并以任务工作目录作为 `cwd` 支持 `@./` 本地图片/画板；遇 Bot 媒体上传权限不足（`99991672`）时在同一 `document_id` 上切 `--as user` 补传，绝不重复建档；发布后自动调用 `drive +member-add` 以 `unionid` 为 Owner 授予 `full_access`。
