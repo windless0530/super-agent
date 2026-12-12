@@ -20,6 +20,7 @@ import type {
   DashboardStatus,
   OutboxMessageRow,
   SqliteStore,
+  StageDecisionKind,
   WorkflowKind,
   WorkflowRunRow,
 } from "../../store/sqlite-store.js";
@@ -703,31 +704,50 @@ export class FeishuChannel {
         return;
       }
 
-      // Transition atomically to 调研待验收 with outbox notification
-      const summaryLines = [
-        `📋 **方案调研待验收｜${run.run_id} ${run.project_name}**`,
-        result.consensusReached
-          ? `✅ SA-方案-导师 与 SA-方案-圣裁 已在第 ${result.roundsExecuted} 轮达成一致。`
-          : `⚠️ 满 ${result.roundsExecuted} 轮仍有未决分歧，已在文档末尾保留「未决分歧」待您拍板。`,
-        result.openQuestions.length > 0
-          ? `📌 待决项：${result.openQuestions.map((q) => `${q.id}${q.blocking ? "[BLOCKING]" : ""}`).join("、")}`
-          : "",
-        docUrl ? `📄 方案文档：${docUrl}` : `📁 本地产物：${run.workspace_dir}/research/final-plan.md`,
-        `🖥️ 看板验收：${this.config.server.public_url}/?q=${encodeURIComponent(run.run_id)}`,
-        "💡 您可以回复「启动研发」进入开发阶段，或在文档内直接评论自动改稿。",
-      ].filter(Boolean);
-
+      // Transition atomically to 调研待验收 with interactive acceptance card (manual confirm/reject buttons)
       const latestRun = this.store.getWorkflowRun(runId) ?? run;
+      const dashboardUrl = `${this.config.server.public_url}/?q=${encodeURIComponent(run.run_id)}`;
+      const acceptanceCard = buildStageAcceptanceCard({
+        stage: "research",
+        runId: run.run_id,
+        projectName: run.project_name,
+        summaryLines: [
+          result.consensusReached
+            ? `✅ **SA-方案-导师** 与 **SA-方案-圣裁** 已在第 ${result.roundsExecuted} 轮达成一致。`
+            : `⚠️ 满 ${result.roundsExecuted} 轮仍有未决分歧，已在文档末尾保留「未决分歧」待您拍板。`,
+          result.openQuestions.length > 0
+            ? `📌 **待决项**：${result.openQuestions.map((q) => `${q.id}${q.blocking ? "[BLOCKING]" : ""}`).join("、")}`
+            : "📌 **待决项**：无阻塞项",
+          docUrl
+            ? `📄 **方案文档**：[打开飞书方案文档](${docUrl})`
+            : `📁 **本地产物**：\`${run.workspace_dir}/research/final-plan.md\``,
+          "💡 请点击下方按钮手动确认验收或驳回（也可在文档内评论自动改稿）。",
+        ],
+        docUrl: docUrl || undefined,
+        dashboardUrl,
+      });
+
       if (researchChatId) {
-        this.enqueueChat(
-          "planner",
-          researchChatId,
-          summaryLines.join("\n"),
-          runId,
-          12,
-        );
-        await this.drainOutbox();
+        this.store.enqueueOutbox({
+          id: `ob_res_grp_card_${runId}_${Date.now()}`,
+          idempotency_key: `research_ready_grp_card:${runId}:r${result.roundsExecuted}:${Date.now()}`,
+          run_id: runId,
+          bot_role: "commander",
+          target_type: "chat_card",
+          target_id: researchChatId,
+          payload_json: JSON.stringify(acceptanceCard),
+          priority: 11,
+          depends_on_id: null,
+        });
       }
+
+      const auditCtx = {
+        triggerSource: "research_workflow",
+        actor: "planner",
+        reason: result.consensusReached
+          ? `调研第 ${result.roundsExecuted} 轮达成一致，等待人工验收`
+          : `调研满 ${result.roundsExecuted} 轮未决，提交人工验收拍板`,
+      };
 
       if (latestRun.thread_a_root_msg_id) {
         this.store.transitionStageWithOutbox(
@@ -739,15 +759,16 @@ export class FeishuChannel {
           },
           {
             id: `ob_res_done_${runId}_${Date.now()}`,
-            idempotency_key: `research_ready:${runId}:r${result.roundsExecuted}:${Date.now()}`,
+            idempotency_key: `research_ready_card:${runId}:r${result.roundsExecuted}:${Date.now()}`,
             run_id: runId,
             bot_role: "commander",
-            target_type: "reply",
+            target_type: "card",
             target_id: latestRun.thread_a_root_msg_id,
-            payload_json: JSON.stringify({ text: summaryLines.join("\n") }),
+            payload_json: JSON.stringify(acceptanceCard),
             priority: 10,
             depends_on_id: null,
           },
+          auditCtx,
         );
       } else if (this.config.feishu.owner_open_id) {
         this.store.transitionStageWithOutbox(
@@ -759,23 +780,29 @@ export class FeishuChannel {
           },
           {
             id: `ob_res_dm_${runId}_${Date.now()}`,
-            idempotency_key: `research_ready_dm:${runId}:r${result.roundsExecuted}:${Date.now()}`,
+            idempotency_key: `research_ready_dm_card:${runId}:r${result.roundsExecuted}:${Date.now()}`,
             run_id: runId,
             bot_role: "commander",
-            target_type: "dm_text",
+            target_type: "dm_card",
             target_id: this.config.feishu.owner_open_id,
-            payload_json: JSON.stringify({ text: summaryLines.join("\n") }),
+            payload_json: JSON.stringify(acceptanceCard),
             priority: 10,
             depends_on_id: null,
           },
+          auditCtx,
         );
       } else {
-        this.store.updateWorkflowRun(runId, {
-          status: "调研待验收",
-          phase: "research_awaiting_acceptance",
-          research_doc_url: docUrl || null,
-        });
+        this.store.updateWorkflowRun(
+          runId,
+          {
+            status: "调研待验收",
+            phase: "research_awaiting_acceptance",
+            research_doc_url: docUrl || null,
+          },
+          auditCtx,
+        );
       }
+      await this.drainOutbox();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.store.updateWorkflowRun(runId, {
@@ -898,29 +925,64 @@ export class FeishuChannel {
 
       const latestDevRun = this.store.getWorkflowRun(runId) ?? run;
       if (res.delivery) {
-        const text = this.deliveryGate.formatFeishuAcceptanceSummary(
+        const dashboardUrl = `${this.config.server.public_url}/?q=${encodeURIComponent(runId)}`;
+        const summaryText = this.deliveryGate.formatFeishuAcceptanceSummary(
           latestDevRun.project_name,
           res.delivery,
           accUrl,
         );
-        if (latestDevRun.worker_chat_id) {
-          this.enqueueChat("commander", latestDevRun.worker_chat_id, text, runId, 9);
+        const devAcceptanceCard = buildStageAcceptanceCard({
+          stage: "development",
+          runId: latestDevRun.run_id,
+          projectName: latestDevRun.project_name,
+          summaryLines: [
+            summaryText,
+            "💡 请点击下方按钮手动确认验收通过、打回返工或驳回。",
+          ],
+          docUrl: accUrl || undefined,
+          previewUrl: res.delivery.previewUrl,
+          dashboardUrl,
+        });
+
+        if (devChatId) {
+          this.store.enqueueOutbox({
+            id: `ob_dev_grp_card_${runId}_${Date.now()}`,
+            idempotency_key: `dev_ready_grp_card:${runId}:${Date.now()}`,
+            run_id: runId,
+            bot_role: "commander",
+            target_type: "chat_card",
+            target_id: devChatId,
+            payload_json: JSON.stringify(devAcceptanceCard),
+            priority: 9,
+            depends_on_id: null,
+          });
         }
         if (latestDevRun.thread_a_root_msg_id) {
-          this.enqueueReply("commander", latestDevRun.thread_a_root_msg_id, text, runId, 8);
+          this.store.enqueueOutbox({
+            id: `ob_dev_card_${runId}_${Date.now()}`,
+            idempotency_key: `dev_ready_card:${runId}:${Date.now()}`,
+            run_id: runId,
+            bot_role: "commander",
+            target_type: "card",
+            target_id: latestDevRun.thread_a_root_msg_id,
+            payload_json: JSON.stringify(devAcceptanceCard),
+            priority: 8,
+            depends_on_id: null,
+          });
         } else if (this.config.feishu.owner_open_id) {
           this.store.enqueueOutbox({
             id: `ob_dev_dm_${runId}_${Date.now()}`,
-            idempotency_key: `dev_ready_dm:${runId}:${Date.now()}`,
+            idempotency_key: `dev_ready_dm_card:${runId}:${Date.now()}`,
             run_id: runId,
             bot_role: "commander",
-            target_type: "dm_text",
+            target_type: "dm_card",
             target_id: this.config.feishu.owner_open_id,
-            payload_json: JSON.stringify({ text }),
+            payload_json: JSON.stringify(devAcceptanceCard),
             priority: 8,
             depends_on_id: null,
           });
         }
+        await this.drainOutbox();
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1125,16 +1187,30 @@ export class FeishuChannel {
 
   async applyStageDecision(params: {
     runId: string;
-    decision: "approve" | "rework" | "fail";
+    decision: StageDecisionKind;
     feedback?: string;
+    repoUrl?: string;
     decidedBy: string;
+    triggerSource?: string;
   }): Promise<WorkflowRunRow | undefined> {
     const run = this.store.getWorkflowRun(params.runId);
     if (!run) return undefined;
 
     const isDevStage =
       run.status.startsWith("研发") || run.phase.startsWith("dev_");
-    const stage: "research" | "development" = isDevStage ? "development" : "research";
+    const stage: "research" | "development" =
+      params.decision === "start_dev"
+        ? "development"
+        : isDevStage
+          ? "development"
+          : "research";
+
+    const audit = {
+      triggerSource: params.triggerSource || "dashboard",
+      actor: params.decidedBy,
+      reason: params.feedback || `阶段决策: ${params.decision}`,
+      metadata: { stage, decision: params.decision },
+    };
 
     this.store.recordStageReview({
       id: `rev_${run.run_id}_${Date.now()}`,
@@ -1145,63 +1221,210 @@ export class FeishuChannel {
       decided_by: params.decidedBy,
     });
 
-    if (params.decision === "approve") {
+    if (params.decision === "approve" || params.decision === "override_approve") {
       const nextStatus: DashboardStatus =
         stage === "research" ? "调研成功" : "研发成功";
-      return this.store.updateWorkflowRun(run.run_id, {
-        status: nextStatus,
-        phase: `${stage}_approved`,
-      });
+      return this.store.updateWorkflowRun(
+        run.run_id,
+        {
+          status: nextStatus,
+          phase:
+            params.decision === "override_approve"
+              ? `${stage}_override_approved`
+              : `${stage}_approved`,
+        },
+        audit,
+      );
     }
 
     if (params.decision === "fail") {
       const nextStatus: DashboardStatus =
         stage === "research" ? "调研失败" : "研发失败";
-      return this.store.updateWorkflowRun(run.run_id, {
-        status: nextStatus,
-        phase: `${stage}_failed`,
-      });
+      return this.store.updateWorkflowRun(
+        run.run_id,
+        {
+          status: nextStatus,
+          phase: `${stage}_rejected`,
+        },
+        audit,
+      );
     }
 
-    // rework
-    const feedback = params.feedback?.trim() || "请根据验收反馈继续完善修改";
+    if (params.decision === "start_dev") {
+      const repoHint =
+        params.repoUrl?.trim() ||
+        extractRepoHintFromText(params.feedback || "") ||
+        run.repo_url;
+      const updated = this.store.updateWorkflowRun(
+        run.run_id,
+        {
+          kind: "development",
+          status: "研发中",
+          phase: "dev_starting",
+          repo_url: repoHint,
+        },
+        audit,
+      );
+      void this.workflowSemaphore.run(() => this.executeDevPhase(run.run_id));
+      return updated;
+    }
+
+    // rework or reopen
+    const feedback =
+      params.feedback?.trim() ||
+      (params.decision === "reopen"
+        ? "人工重开任务，请复核并继续完善"
+        : "请根据验收反馈继续完善修改");
+
     if (stage === "research") {
-      const updated = this.store.updateWorkflowRun(run.run_id, {
-        status: "调研中",
-        phase: "research_rework",
-      });
+      const updated = this.store.updateWorkflowRun(
+        run.run_id,
+        {
+          status: "调研中",
+          phase: params.decision === "reopen" ? "research_reopened" : "research_rework",
+        },
+        audit,
+      );
       void this.workflowSemaphore.run(() =>
         this.executeResearchPhase(run.run_id, feedback),
       );
       return updated;
     } else {
-      const updated = this.store.updateWorkflowRun(run.run_id, {
-        status: "研发中",
-        phase: "dev_rework",
-      });
+      const updated = this.store.updateWorkflowRun(
+        run.run_id,
+        {
+          status: "研发中",
+          phase: params.decision === "reopen" ? "dev_reopened" : "dev_rework",
+        },
+        audit,
+      );
       void this.workflowSemaphore.run(() =>
         this.executeDevPhase(run.run_id, null, {
           startFromPhase: "phase2",
-          humanDecisionNote: `人工验收打回返工：${feedback}`,
+          humanDecisionNote: `验收操作（${params.decision}）：${feedback}`,
         }),
       );
       return updated;
     }
   }
 
+  async resolveFeishuDeepLink(
+    runId: string,
+    target: "thread" | "group",
+  ): Promise<{
+    ok: boolean;
+    url: string;
+    source: "lark_cli" | "fallback";
+    threadId?: string;
+    diagnostic?: string;
+  }> {
+    const run = this.store.getWorkflowRun(runId);
+    if (!run) {
+      return { ok: false, url: "", source: "fallback", diagnostic: "run not found" };
+    }
+    return this.larkCli.resolveFeishuAppLink({
+      target,
+      chatId: target === "thread" ? run.thread_a_chat_id : run.worker_chat_id,
+      rootMessageId: target === "thread" ? run.thread_a_root_msg_id : null,
+      cwd: run.workspace_dir || this.config.server.workspace_root,
+    });
+  }
+
   async handleCardAction(action: FeishuCardAction): Promise<Record<string, unknown>> {
     if (!this.isOwnerAuthorized(action.operatorOpenId, action.operatorUnionId)) {
       return { toast: { type: "warning", content: "仅 Owner 可执行该操作" } };
     }
+    const actor = action.operatorOpenId || action.operatorUnionId || "feishu_card";
     const kind = String(action.actionValue.action || "");
+
     if (kind === "resolve_arbitration") {
       await this.resolveArbitration(
         String(action.actionValue.arbitrationId || ""),
         String(action.actionValue.decision || ""),
-        action.operatorOpenId || "feishu_card",
+        actor,
       );
       return { toast: { type: "success", content: "仲裁决定已生效，任务正在续跑" } };
     }
+
+    if (kind === "stage_decision") {
+      const runId = String(action.actionValue.runId || "");
+      const rawDecision = String(action.actionValue.decision || "");
+      const stage = action.actionValue.stage === "development" ? "development" : "research";
+      const run = this.store.getWorkflowRun(runId);
+      if (!run) {
+        return { toast: { type: "error", content: `未找到任务 ${runId}` } };
+      }
+
+      let resolvedLabel = "";
+      if (rawDecision === "approve_and_start_dev") {
+        await this.applyStageDecision({
+          runId,
+          decision: "approve",
+          feedback: "飞书卡片点击验收通过并启动研发",
+          decidedBy: actor,
+          triggerSource: "feishu_card",
+        });
+        await this.applyStageDecision({
+          runId,
+          decision: "start_dev",
+          feedback: "飞书卡片一键启动研发",
+          decidedBy: actor,
+          triggerSource: "feishu_card",
+        });
+        resolvedLabel = "✅ 已确认验收通过，并已自动启动研发阶段";
+      } else if (["approve", "rework", "fail"].includes(rawDecision)) {
+        await this.applyStageDecision({
+          runId,
+          decision: rawDecision as StageDecisionKind,
+          feedback:
+            rawDecision === "approve"
+              ? "飞书卡片手动确认验收通过"
+              : rawDecision === "rework"
+                ? "飞书卡片点击打回返工，请按意见继续完善"
+                : "飞书卡片点击驳回",
+          decidedBy: actor,
+          triggerSource: "feishu_card",
+        });
+        resolvedLabel =
+          rawDecision === "approve"
+            ? "✅ 已手动确认：验收通过"
+            : rawDecision === "rework"
+              ? "🔄 已打回返工，团队正在继续修订"
+              : "❌ 已驳回该阶段产物";
+      } else {
+        return { toast: { type: "warning", content: `不支持的操作: ${rawDecision}` } };
+      }
+
+      const updated = this.store.getWorkflowRun(runId) ?? run;
+      const dashboardUrl = `${this.config.server.public_url}/?q=${encodeURIComponent(runId)}`;
+      const updatedCard = buildStageAcceptanceCard({
+        stage,
+        runId,
+        projectName: updated.project_name,
+        summaryLines: [
+          `**当前状态**：${updated.status}`,
+          updated.research_doc_url && stage === "research"
+            ? `📄 **方案文档**：[打开方案文档](${updated.research_doc_url})`
+            : "",
+          updated.acceptance_doc_url && stage === "development"
+            ? `📄 **验收报告**：[打开验收报告](${updated.acceptance_doc_url})`
+            : "",
+        ].filter(Boolean),
+        docUrl:
+          (stage === "research"
+            ? updated.research_doc_url
+            : updated.acceptance_doc_url) || undefined,
+        previewUrl: updated.preview_url || undefined,
+        dashboardUrl,
+        resolvedBanner: resolvedLabel,
+      });
+
+      return {
+        toast: { type: "success", content: resolvedLabel },
+        card: updatedCard,
+      };
+    }
+
     return { toast: { type: "info", content: "操作已收到" } };
   }
 
@@ -1475,6 +1698,15 @@ export class FeishuChannel {
             throw chatErr;
           }
         }
+      } else if (row.target_type === "chat_card") {
+        await bot.client.im.message.create({
+          params: { receive_id_type: "chat_id" },
+          data: {
+            receive_id: row.target_id,
+            msg_type: "interactive",
+            content: JSON.stringify(payload),
+          },
+        });
       } else if (row.target_type === "card") {
         const content = JSON.stringify(payload);
         try {
@@ -1623,6 +1855,129 @@ export function buildDispatchCard(params: {
         actions,
       },
     ],
+  };
+}
+
+export function buildStageAcceptanceCard(params: {
+  stage: "research" | "development";
+  runId: string;
+  projectName: string;
+  summaryLines: string[];
+  docUrl?: string;
+  previewUrl?: string;
+  dashboardUrl: string;
+  resolvedBanner?: string;
+}): Record<string, unknown> {
+  const isDev = params.stage === "development";
+  const headerTitle = params.resolvedBanner
+    ? `${isDev ? "研发验收已处理" : "方案验收已处理"}｜${params.runId} ${params.projectName}`
+    : `${isDev ? "🎉 研发交付待验收" : "📋 方案调研待验收"}｜${params.runId} ${params.projectName}`;
+
+  const elements: any[] = [
+    {
+      tag: "markdown",
+      content: params.summaryLines.join("\n"),
+    },
+  ];
+
+  if (params.resolvedBanner) {
+    elements.push({
+      tag: "markdown",
+      content: `---\n**${params.resolvedBanner}**`,
+    });
+  } else {
+    const decisionButtons: any[] = [
+      {
+        tag: "button",
+        text: { tag: "plain_text", content: "验收通过" },
+        type: "primary",
+        value: {
+          action: "stage_decision",
+          runId: params.runId,
+          stage: params.stage,
+          decision: "approve",
+        },
+      },
+    ];
+    if (!isDev) {
+      decisionButtons.push({
+        tag: "button",
+        text: { tag: "plain_text", content: "通过并启动研发" },
+        type: "default",
+        value: {
+          action: "stage_decision",
+          runId: params.runId,
+          stage: params.stage,
+          decision: "approve_and_start_dev",
+        },
+      });
+    }
+    decisionButtons.push(
+      {
+        tag: "button",
+        text: { tag: "plain_text", content: "打回返工" },
+        type: "default",
+        value: {
+          action: "stage_decision",
+          runId: params.runId,
+          stage: params.stage,
+          decision: "rework",
+        },
+      },
+      {
+        tag: "button",
+        text: { tag: "plain_text", content: "驳回" },
+        type: "danger",
+        value: {
+          action: "stage_decision",
+          runId: params.runId,
+          stage: params.stage,
+          decision: "fail",
+        },
+      },
+    );
+    elements.push({ tag: "action", actions: decisionButtons });
+  }
+
+  const linkButtons: any[] = [];
+  if (params.previewUrl) {
+    linkButtons.push({
+      tag: "button",
+      text: { tag: "plain_text", content: "打开体验环境" },
+      type: "default",
+      url: params.previewUrl,
+    });
+  }
+  if (params.docUrl) {
+    linkButtons.push({
+      tag: "button",
+      text: { tag: "plain_text", content: isDev ? "查看验收报告" : "查看方案文档" },
+      type: "default",
+      url: params.docUrl,
+    });
+  }
+  linkButtons.push({
+    tag: "button",
+    text: { tag: "plain_text", content: "打开项目看板" },
+    type: "default",
+    url: params.dashboardUrl,
+  });
+  elements.push({ tag: "action", actions: linkButtons });
+
+  return {
+    config: { wide_screen_mode: true },
+    header: {
+      template: params.resolvedBanner
+        ? "green"
+        : isDev
+          ? "indigo"
+          : "orange",
+      title: {
+        tag: "plain_text",
+        content: headerTitle,
+      },
+    },
+    elements,
   };
 }
 

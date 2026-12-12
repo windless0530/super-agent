@@ -10,7 +10,7 @@ function makeTempDb(): { dir: string; dbPath: string } {
   return { dir, dbPath: path.join(dir, "test.db") };
 }
 
-test("SqliteStore creates all 11 required tables in WAL mode", () => {
+test("SqliteStore creates all required tables (11 core + workflow_status_transitions audit) in WAL mode", () => {
   const { dir, dbPath } = makeTempDb();
   const store = new SqliteStore(dbPath);
   try {
@@ -27,6 +27,7 @@ test("SqliteStore creates all 11 required tables in WAL mode", () => {
       "pending_dev_setups",
       "project_stage_reviews",
       "workflow_runs",
+      "workflow_status_transitions",
     ];
     assert.deepEqual(tables, expected);
 
@@ -111,7 +112,7 @@ test("SqliteStore atomic transitionStageWithOutbox + depends_on ordering + rollb
     assert.equal(readyAfter.length, 1);
     assert.equal(readyAfter[0].id, "ob_2");
 
-    // Failed transaction rolls back workflow_runs update
+    // Failed transaction rolls back workflow_runs update AND transition audit log
     assert.throws(() => {
       store.transaction(() => {
         store.updateWorkflowRun(runId, { status: "调研失败" });
@@ -119,6 +120,14 @@ test("SqliteStore atomic transitionStageWithOutbox + depends_on ordering + rollb
       });
     });
     assert.equal(store.getWorkflowRun(runId)?.status, "调研待验收");
+
+    // Verify immutable transition audit trail recorded create + atomic stage transition only (not rolled back one)
+    const transitions = store.listStatusTransitions(runId);
+    assert.equal(transitions.length, 2);
+    assert.equal(transitions[0].from_status, null);
+    assert.equal(transitions[0].to_status, "调研中");
+    assert.equal(transitions[1].from_status, "调研中");
+    assert.equal(transitions[1].to_status, "调研待验收");
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });

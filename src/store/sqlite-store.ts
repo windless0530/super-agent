@@ -75,12 +75,33 @@ export interface InboxEventRow {
   created_at: string;
 }
 
+export interface TransitionAuditContext {
+  triggerSource: string;
+  actor: string;
+  reason?: string | null;
+  metadata?: Record<string, unknown> | null;
+}
+
+export interface WorkflowStatusTransitionRow {
+  id: string;
+  run_id: string;
+  from_status: string | null;
+  to_status: string;
+  from_phase: string | null;
+  to_phase: string;
+  trigger_source: string;
+  actor: string;
+  reason: string | null;
+  metadata_json: string | null;
+  created_at: string;
+}
+
 export interface OutboxMessageRow {
   id: string;
   idempotency_key: string;
   run_id: string | null;
   bot_role: string;
-  target_type: "reply" | "chat" | "card" | "dm_card" | "dm_text" | "reaction";
+  target_type: "reply" | "chat" | "chat_card" | "card" | "dm_card" | "dm_text" | "reaction";
   target_id: string;
   payload_json: string;
   priority: number;
@@ -137,11 +158,19 @@ export interface PendingDevSetupRow {
   updated_at: string;
 }
 
+export type StageDecisionKind =
+  | "approve"
+  | "rework"
+  | "fail"
+  | "override_approve"
+  | "reopen"
+  | "start_dev";
+
 export interface ProjectStageReviewRow {
   id: string;
   run_id: string;
   stage: "research" | "development";
-  decision: "approve" | "rework" | "fail";
+  decision: StageDecisionKind;
   feedback: string | null;
   decided_by: string;
   created_at: string;
@@ -361,6 +390,23 @@ export class SqliteStore {
         updated_at TEXT NOT NULL,
         FOREIGN KEY (run_id) REFERENCES workflow_runs(run_id) ON DELETE CASCADE
       );
+
+      CREATE TABLE IF NOT EXISTS workflow_status_transitions (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        from_status TEXT,
+        to_status TEXT NOT NULL,
+        from_phase TEXT,
+        to_phase TEXT NOT NULL,
+        trigger_source TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        reason TEXT,
+        metadata_json TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES workflow_runs(run_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_transitions_run_time
+        ON workflow_status_transitions(run_id, created_at);
     `);
   }
 
@@ -387,7 +433,10 @@ export class SqliteStore {
   }
 
   // ---- workflow_runs ----
-  createWorkflowRun(run: Omit<WorkflowRunRow, "created_at" | "updated_at">): WorkflowRunRow {
+  createWorkflowRun(
+    run: Omit<WorkflowRunRow, "created_at" | "updated_at">,
+    audit?: Partial<TransitionAuditContext>,
+  ): WorkflowRunRow {
     const now = new Date().toISOString();
     this.db
       .prepare(
@@ -434,6 +483,17 @@ export class SqliteStore {
         now,
         now,
       );
+    this.recordStatusTransition({
+      run_id: run.run_id,
+      from_status: null,
+      to_status: run.status,
+      from_phase: null,
+      to_phase: run.phase,
+      trigger_source: audit?.triggerSource ?? "create",
+      actor: audit?.actor ?? "system",
+      reason: audit?.reason ?? `创建任务 (${run.kind})`,
+      metadata_json: audit?.metadata ? JSON.stringify(audit.metadata) : null,
+    });
     return this.getWorkflowRun(run.run_id)!;
   }
 
@@ -445,18 +505,38 @@ export class SqliteStore {
 
   listWorkflowRuns(filters?: {
     date?: string;
+    days?: number;
     q?: string;
     status?: string;
   }): WorkflowRunRow[] {
     const clauses: string[] = [];
     const params: any[] = [];
     if (filters?.date) {
-      clauses.push("substr(created_at, 1, 10) = ?");
+      clauses.push("date(created_at, 'localtime') = ?");
       params.push(filters.date);
+    } else if (filters?.days && Number.isFinite(filters.days) && filters.days > 0) {
+      const start = new Date();
+      start.setHours(0, 0, 0, 0);
+      start.setDate(start.getDate() - Math.max(0, Math.floor(filters.days) - 1));
+      clauses.push("created_at >= ?");
+      params.push(start.toISOString());
     }
     if (filters?.status) {
-      clauses.push("status = ?");
-      params.push(filters.status);
+      const groupMap: Record<string, string[]> = {
+        "待验收": ["调研待验收", "研发待验收"],
+        "进行中": ["等待澄清", "调研中", "研发中"],
+        "已交付": ["调研成功", "研发成功"],
+        "异常": ["调研失败", "研发失败"],
+        "已归档": ["调研成功", "研发成功", "调研失败", "研发失败"],
+      };
+      const grouped = groupMap[filters.status];
+      if (grouped) {
+        clauses.push(`status IN (${grouped.map(() => "?").join(", ")})`);
+        params.push(...grouped);
+      } else {
+        clauses.push("status = ?");
+        params.push(filters.status);
+      }
     }
     if (filters?.q) {
       clauses.push("(run_id LIKE ? OR project_name LIKE ? OR prompt LIKE ?)");
@@ -472,9 +552,14 @@ export class SqliteStore {
   updateWorkflowRun(
     runId: string,
     patch: Partial<Omit<WorkflowRunRow, "run_id" | "created_at">>,
+    audit?: Partial<TransitionAuditContext>,
   ): WorkflowRunRow | undefined {
     const keys = Object.keys(patch) as Array<keyof typeof patch>;
     if (keys.length === 0) return this.getWorkflowRun(runId);
+
+    const before = this.getWorkflowRun(runId);
+    if (!before) return undefined;
+
     const sets = keys.map((k) => `${k} = ?`);
     const values = keys.map((k) => patch[k] ?? null);
     sets.push("updated_at = ?");
@@ -483,19 +568,80 @@ export class SqliteStore {
     this.db
       .prepare(`UPDATE workflow_runs SET ${sets.join(", ")} WHERE run_id = ?`)
       .run(...values);
+
+    const nextStatus = patch.status ?? before.status;
+    const nextPhase = patch.phase ?? before.phase;
+    if (nextStatus !== before.status || nextPhase !== before.phase) {
+      this.recordStatusTransition({
+        run_id: runId,
+        from_status: before.status,
+        to_status: nextStatus,
+        from_phase: before.phase,
+        to_phase: nextPhase,
+        trigger_source: audit?.triggerSource ?? "workflow",
+        actor: audit?.actor ?? "system",
+        reason: audit?.reason ?? null,
+        metadata_json: audit?.metadata ? JSON.stringify(audit.metadata) : null,
+      });
+    }
+
     return this.getWorkflowRun(runId);
   }
 
+  recordStatusTransition(
+    t: Omit<WorkflowStatusTransitionRow, "id" | "created_at">,
+  ): string {
+    const id = `tr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO workflow_status_transitions (
+          id, run_id, from_status, to_status, from_phase, to_phase,
+          trigger_source, actor, reason, metadata_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        t.run_id,
+        t.from_status,
+        t.to_status,
+        t.from_phase,
+        t.to_phase,
+        t.trigger_source,
+        t.actor,
+        t.reason,
+        t.metadata_json,
+        now,
+      );
+    return id;
+  }
+
+  listStatusTransitions(runId?: string, limit = 100): WorkflowStatusTransitionRow[] {
+    if (runId) {
+      return this.db
+        .prepare(
+          "SELECT * FROM workflow_status_transitions WHERE run_id = ? ORDER BY created_at ASC LIMIT ?",
+        )
+        .all(runId, limit) as unknown as WorkflowStatusTransitionRow[];
+    }
+    return this.db
+      .prepare(
+        "SELECT * FROM workflow_status_transitions ORDER BY created_at DESC LIMIT ?",
+      )
+      .all(limit) as unknown as WorkflowStatusTransitionRow[];
+  }
+
   /**
-   * Atomic stage transition + outbox message enqueue in one SQLite transaction.
+   * Atomic stage transition + audit trace + outbox message enqueue in one SQLite transaction.
    */
   transitionStageWithOutbox(
     runId: string,
     patch: Partial<Omit<WorkflowRunRow, "run_id" | "created_at">>,
     outbox: Omit<OutboxMessageRow, "status" | "attempts" | "last_error" | "created_at" | "sent_at">,
+    audit?: Partial<TransitionAuditContext>,
   ): { run: WorkflowRunRow; outboxId: string } {
     return this.transaction(() => {
-      const run = this.updateWorkflowRun(runId, patch);
+      const run = this.updateWorkflowRun(runId, patch, audit);
       if (!run) throw new Error(`Workflow run not found: ${runId}`);
       const outboxId = this.enqueueOutbox(outbox);
       return { run, outboxId };

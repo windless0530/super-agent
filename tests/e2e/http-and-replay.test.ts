@@ -28,19 +28,21 @@ test("E2E HTTP Server: dashboard, SVG asset fallback, skills API, workflows, rep
     assert.equal(hz.ok, true);
     assert.ok(hz.memory.rssMb > 0 && hz.memory.rssMb < 512);
 
-    // 2. Dashboard HTML works both on / and /super-agent/
+    // 2. Dashboard HTML works both on / and /super-agent/ with Metro 5-column & 4-summary layout
     const html1 = await fetch(`${baseUrl}/`).then((r) => r.text());
-    assert.ok(html1.includes("项目名称与飞书直达"));
-    assert.ok(html1.includes("流程进度（调研 → 研发）"));
+    assert.ok(html1.includes("项目总数与全局分布"));
+    assert.ok(html1.includes("项目与关联产物"));
+    assert.ok(html1.includes("执行流水线"));
     const html2 = await fetch(`${baseUrl}/super-agent/dashboard`).then((r) => r.text());
-    assert.ok(html2.includes("验收通过"));
+    assert.ok(html2.includes("border-radius: 0 !important"));
 
-    // 3. Banner & favicon fallback to crisp SVG without error when PNG missing
+    // 3. Banner & favicon return 200 OK (real PNG from assets/web/ or SVG fallback)
     const bannerRes = await fetch(`${baseUrl}/assets/banner.png`);
     assert.equal(bannerRes.status, 200);
-    assert.ok((bannerRes.headers.get("content-type") || "").includes("svg"));
+    assert.ok(/image\/(png|svg\+xml)/.test(bannerRes.headers.get("content-type") || ""));
     const favRes = await fetch(`${baseUrl}/assets/favicon.png`);
     assert.equal(favRes.status, 200);
+    assert.ok(/image\/(png|svg\+xml)/.test(favRes.headers.get("content-type") || ""));
 
     // 4. Skills API exposes host skills with realPath & updatedAt
     const skillsRes = await fetch(`${baseUrl}/api/skills`).then((r) => r.json() as Promise<any>);

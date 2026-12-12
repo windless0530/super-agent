@@ -669,6 +669,108 @@ export class LarkCliClient {
 
     return { ok: true, feedGroupId };
   }
+
+  /**
+   * Uses `lark-cli` (`im +messages-mget` / `im +chat-messages-list`) to resolve the official
+   * Feishu AppLink (`message_app_link` / `chat_app_link`) that opens Feishu directly at the
+   * exact thread (`omt_xxx`) or topic group (`oc_xxx`).
+   */
+  async resolveFeishuAppLink(params: {
+    target: "thread" | "group";
+    chatId?: string | null;
+    rootMessageId?: string | null;
+    cwd: string;
+  }): Promise<{
+    ok: boolean;
+    url: string;
+    source: "lark_cli" | "fallback";
+    threadId?: string;
+    diagnostic?: string;
+  }> {
+    const fallbackChatUrl = params.chatId
+      ? `https://applink.feishu.cn/client/chat/open?openChatId=${encodeURIComponent(params.chatId)}`
+      : "";
+
+    if (params.target === "thread" && params.rootMessageId) {
+      const res = await this.runner(
+        [
+          "im",
+          "+messages-mget",
+          "--message-ids",
+          params.rootMessageId,
+          "--as",
+          "user",
+          "--format",
+          "json",
+        ],
+        params.cwd,
+      );
+      if (res.exitCode === 0) {
+        try {
+          const parsed = JSON.parse(res.stdout);
+          const msg = parsed?.data?.messages?.[0];
+          if (msg?.message_app_link) {
+            return {
+              ok: true,
+              url: String(msg.message_app_link),
+              source: "lark_cli",
+              threadId: msg.thread_id ? String(msg.thread_id) : undefined,
+            };
+          }
+        } catch {
+          // fall through
+        }
+      }
+      return {
+        ok: Boolean(fallbackChatUrl),
+        url: fallbackChatUrl,
+        source: "fallback",
+        diagnostic: `${res.stdout} ${res.stderr}`.trim().slice(0, 200) || undefined,
+      };
+    }
+
+    if (params.target === "group" && params.chatId) {
+      const res = await this.runner(
+        [
+          "im",
+          "+chat-messages-list",
+          "--chat-id",
+          params.chatId,
+          "--page-size",
+          "1",
+          "--as",
+          "user",
+          "--format",
+          "json",
+        ],
+        params.cwd,
+      );
+      if (res.exitCode === 0) {
+        try {
+          const parsed = JSON.parse(res.stdout);
+          const msg = parsed?.data?.messages?.[0];
+          if (msg?.message_app_link) {
+            return {
+              ok: true,
+              url: String(msg.message_app_link),
+              source: "lark_cli",
+              threadId: msg.thread_id ? String(msg.thread_id) : undefined,
+            };
+          }
+        } catch {
+          // fall through
+        }
+      }
+      return {
+        ok: Boolean(fallbackChatUrl),
+        url: fallbackChatUrl,
+        source: "fallback",
+        diagnostic: `${res.stdout} ${res.stderr}`.trim().slice(0, 200) || undefined,
+      };
+    }
+
+    return { ok: false, url: "", source: "fallback", diagnostic: "missing chatId/rootMessageId" };
+  }
 }
 
 function extractCommentText(item: any): string {

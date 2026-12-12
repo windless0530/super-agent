@@ -10,8 +10,13 @@ import type { RoleName, RuntimeConfig } from "../config/schema.js";
 import type { AgentLoop } from "../runtime/agent-loop.js";
 import type { Semaphore } from "../runtime/semaphore.js";
 import type { HostSkillCatalog } from "../skills/host-skill-catalog.js";
-import type { SqliteStore, WorkflowKind } from "../store/sqlite-store.js";
+import type {
+  SqliteStore,
+  StageDecisionKind,
+  WorkflowKind,
+} from "../store/sqlite-store.js";
 import {
+  computeDashboardSummary,
   FALLBACK_BANNER_SVG,
   FALLBACK_FAVICON_SVG,
   mapRunToDashboardDTO,
@@ -132,16 +137,50 @@ export class SuperAgentHttpServer {
 
       // GET /api/dashboard/projects
       if (method === "GET" && routePath === "/api/dashboard/projects") {
-        const runs = this.deps.store.listWorkflowRuns({
+        const daysRaw = urlObj.searchParams.get("days");
+        const days = daysRaw ? Number(daysRaw) : undefined;
+        const allRuns = this.deps.store.listWorkflowRuns();
+        const filteredRuns = this.deps.store.listWorkflowRuns({
           date: urlObj.searchParams.get("date") || undefined,
+          days: Number.isFinite(days) ? days : undefined,
           q: urlObj.searchParams.get("q") || undefined,
           status: urlObj.searchParams.get("status") || undefined,
         });
+        const botStatuses = Object.values(this.deps.feishuChannel.getBotStatuses());
+        const botsOnline = botStatuses.filter((b) => b.connected).length;
         const rssMb = Math.round((process.memoryUsage().rss / 1024 / 1024) * 10) / 10;
         this.sendJson(res, 200, {
           memoryRssMb: rssMb,
-          projects: runs.map(mapRunToDashboardDTO),
+          botsOnline,
+          botsTotal: botStatuses.length,
+          totalCount: allRuns.length,
+          filteredCount: filteredRuns.length,
+          summary: computeDashboardSummary(allRuns),
+          projects: filteredRuns.map(mapRunToDashboardDTO),
         });
+        return;
+      }
+
+      // POST /api/dashboard/projects/:runId/open-feishu (uses lark-cli to locate thread/group AppLink)
+      const openFeishuMatch = routePath.match(
+        /^\/api\/dashboard\/projects\/([^/]+)\/open-feishu$/,
+      );
+      if (method === "POST" && openFeishuMatch) {
+        const runId = decodeURIComponent(openFeishuMatch[1]);
+        const body = await readJsonBody(req);
+        const target = body.target === "group" ? "group" : "thread";
+        const resolved = await this.deps.feishuChannel.resolveFeishuDeepLink(
+          runId,
+          target,
+        );
+        if (!resolved.ok || !resolved.url) {
+          this.sendJson(res, 404, {
+            ok: false,
+            error: resolved.diagnostic || `无法定位 ${runId} 的飞书会话`,
+          });
+          return;
+        }
+        this.sendJson(res, 200, resolved);
         return;
       }
 
@@ -151,14 +190,25 @@ export class SuperAgentHttpServer {
         const runId = decodeURIComponent(decisionMatch[1]);
         const body = await readJsonBody(req);
         const decision = String(body.decision || "");
-        if (!["approve", "rework", "fail"].includes(decision)) {
-          this.sendJson(res, 400, { error: "decision must be approve|rework|fail" });
+        const allowedDecisions: StageDecisionKind[] = [
+          "approve",
+          "rework",
+          "fail",
+          "override_approve",
+          "reopen",
+          "start_dev",
+        ];
+        if (!allowedDecisions.includes(decision as StageDecisionKind)) {
+          this.sendJson(res, 400, {
+            error: `decision must be one of ${allowedDecisions.join("|")}`,
+          });
           return;
         }
         const updated = await this.deps.feishuChannel.applyStageDecision({
           runId,
-          decision: decision as "approve" | "rework" | "fail",
+          decision: decision as StageDecisionKind,
           feedback: body.feedback ? String(body.feedback) : undefined,
+          repoUrl: body.repoUrl ? String(body.repoUrl) : undefined,
           decidedBy: String(body.decidedBy || "dashboard_owner"),
         });
         if (!updated) {
@@ -217,6 +267,17 @@ export class SuperAgentHttpServer {
         return;
       }
 
+      // GET /api/workflows/:runId/transitions
+      const wfTransMatch = routePath.match(/^\/api\/workflows\/([^/]+)\/transitions$/);
+      if (method === "GET" && wfTransMatch) {
+        const runId = decodeURIComponent(wfTransMatch[1]);
+        this.sendJson(res, 200, {
+          runId,
+          transitions: this.deps.store.listStatusTransitions(runId, 200),
+        });
+        return;
+      }
+
       // GET /api/workflows/:runId
       const wfMatch = routePath.match(/^\/api\/workflows\/([^/]+)$/);
       if (method === "GET" && wfMatch) {
@@ -232,6 +293,7 @@ export class SuperAgentHttpServer {
             .listArbitrations()
             .filter((a) => a.run_id === runId),
           reviews: this.deps.store.listStageReviews(runId),
+          transitions: this.deps.store.listStatusTransitions(runId, 200),
         });
         return;
       }

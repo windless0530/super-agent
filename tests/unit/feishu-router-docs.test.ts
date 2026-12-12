@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  buildStageAcceptanceCard,
   formatWorkerGroupName,
 } from "../../src/channels/feishu/feishu-channel.js";
 import {
@@ -267,4 +268,47 @@ test("LarkCliClient resolves Feed Group tags by name and assigns research/dev ch
     store.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("buildStageAcceptanceCard includes manual confirm/reject buttons for research and dev, and replaces them when resolved", () => {
+  const resCard = buildStageAcceptanceCard({
+    stage: "research",
+    runId: "SA-20261212-001",
+    projectName: "测试调研卡片",
+    summaryLines: ["摘要内容"],
+    docUrl: "https://my.feishu.cn/docx/abc",
+    dashboardUrl: "https://elio.fans/super-agent/?q=SA-20261212-001",
+  });
+  const resStr = JSON.stringify(resCard);
+  assert.ok(resStr.includes("验收通过"));
+  assert.ok(resStr.includes("通过并启动研发"));
+  assert.ok(resStr.includes("打回返工"));
+  assert.ok(resStr.includes("驳回"));
+  assert.ok(resStr.includes('"action":"stage_decision"'));
+
+  const devCard = buildStageAcceptanceCard({
+    stage: "development",
+    runId: "SA-20261212-001",
+    projectName: "测试研发卡片",
+    summaryLines: ["四要素"],
+    previewUrl: "https://elio.fans/sa-preview/18100/",
+    dashboardUrl: "https://elio.fans/super-agent/?q=SA-20261212-001",
+  });
+  const devStr = JSON.stringify(devCard);
+  assert.ok(devStr.includes("验收通过"));
+  assert.ok(devStr.includes("打回返工"));
+  assert.ok(devStr.includes("驳回"));
+  assert.ok(devStr.includes("打开体验环境"));
+
+  const resolvedCard = buildStageAcceptanceCard({
+    stage: "research",
+    runId: "SA-20261212-001",
+    projectName: "测试调研卡片",
+    summaryLines: ["已确认"],
+    dashboardUrl: "https://elio.fans/super-agent/?q=SA-20261212-001",
+    resolvedBanner: "✅ 已手动确认：验收通过",
+  });
+  const resolvedStr = JSON.stringify(resolvedCard);
+  assert.ok(resolvedStr.includes("已手动确认：验收通过"));
+  assert.ok(!resolvedStr.includes('"action":"stage_decision"'));
 });

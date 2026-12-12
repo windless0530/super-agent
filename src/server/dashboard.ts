@@ -1,32 +1,52 @@
-import type { WorkflowRunRow } from "../store/sqlite-store.js";
+import type { StageDecisionKind, WorkflowRunRow } from "../store/sqlite-store.js";
 
-export const FALLBACK_BANNER_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 180" width="1200" height="180">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0f172a"/>
-      <stop offset="50%" stop-color="#1e293b"/>
-      <stop offset="100%" stop-color="#0c4a6e"/>
-    </linearGradient>
-    <radialGradient id="glow" cx="80%" cy="30%" r="50%">
-      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.35"/>
-      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
-    </radialGradient>
-  </defs>
-  <rect width="1200" height="180" fill="url(#bg)"/>
-  <rect width="1200" height="180" fill="url(#glow)"/>
-  <g fill="none" stroke="#38bdf8" stroke-opacity="0.16" stroke-width="1">
-    <path d="M0 140 Q 300 80 600 130 T 1200 110"/>
-    <path d="M0 160 Q 400 110 800 150 T 1200 135"/>
-  </g>
-  <text x="48" y="88" font-family="system-ui,-apple-system,sans-serif" font-size="38" font-weight="800" fill="#f8fafc" letter-spacing="1">SUPER AGENT WORKBENCH</text>
-  <text x="48" y="126" font-family="system-ui,-apple-system,sans-serif" font-size="16" fill="#94a3b8">Multi-Agent Research &amp; SARA Delivery Control Plane · 6-Bot Feishu Collaboration</text>
+export const FALLBACK_BANNER_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 580 120" width="580" height="120">
+  <rect width="580" height="120" fill="#ffffff"/>
+  <rect x="0" y="24" width="72" height="72" fill="#0078d4"/>
+  <rect x="18" y="42" width="36" height="36" fill="#ffffff"/>
+  <text x="92" y="66" font-family="Segoe UI,system-ui,sans-serif" font-size="38" font-weight="700" fill="#141937">Super <tspan fill="#0078d4">Agent</tspan></text>
+  <text x="94" y="92" font-family="Segoe UI,system-ui,sans-serif" font-size="13" letter-spacing="3" fill="#52607a">MULTI-AGENT WORKFLOW</text>
 </svg>`;
 
 export const FALLBACK_FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#0f172a"/>
-  <path d="M16 42 L32 16 L48 42 Z" fill="none" stroke="#38bdf8" stroke-width="5" stroke-linejoin="round"/>
-  <circle cx="32" cy="36" r="5" fill="#f8fafc"/>
+  <rect width="64" height="64" fill="#0078d4"/>
+  <rect x="16" y="16" width="32" height="32" fill="#ffffff"/>
+  <rect x="26" y="26" width="12" height="12" fill="#141937"/>
 </svg>`;
+
+export interface PipelineStepDTO {
+  index: number;
+  label: string;
+  state: "pending" | "active" | "waiting" | "done" | "failed";
+}
+
+export interface ProjectActionDTO {
+  decision: StageDecisionKind;
+  label: string;
+  tone: "primary" | "warn" | "danger" | "neutral";
+  needsInput?: "feedback" | "repo";
+  confirmText?: string;
+}
+
+export interface DashboardSummaryDTO {
+  total: number;
+  delivered: number;
+  pendingAcceptance: number;
+  active: number;
+  failed: number;
+  archived: number;
+  breakdown: {
+    waitingClarify: number;
+    researching: number;
+    researchPending: number;
+    researchDone: number;
+    researchFailed: number;
+    developing: number;
+    devPending: number;
+    devDone: number;
+    devFailed: number;
+  };
+}
 
 export interface DashboardProjectDTO {
   runId: string;
@@ -40,14 +60,208 @@ export interface DashboardProjectDTO {
   researchDocUrl: string | null;
   specDocUrl: string | null;
   acceptanceDocUrl: string | null;
-  threadALink: string | null;
-  workerGroupLink: string | null;
+  hasThreadA: boolean;
+  hasWorkerGroup: boolean;
   branchName: string | null;
-  progressNodes: Array<{
-    label: string;
-    state: "done" | "active" | "pending" | "failed";
-  }>;
+  progressNodes: PipelineStepDTO[];
+  actions: ProjectActionDTO[];
   canAccept: boolean;
+}
+
+export function computeDashboardSummary(allRuns: WorkflowRunRow[]): DashboardSummaryDTO {
+  const b = {
+    waitingClarify: 0,
+    researching: 0,
+    researchPending: 0,
+    researchDone: 0,
+    researchFailed: 0,
+    developing: 0,
+    devPending: 0,
+    devDone: 0,
+    devFailed: 0,
+  };
+
+  for (const r of allRuns) {
+    switch (r.status) {
+      case "等待澄清":
+        b.waitingClarify += 1;
+        break;
+      case "调研中":
+        b.researching += 1;
+        break;
+      case "调研待验收":
+        b.researchPending += 1;
+        break;
+      case "调研成功":
+        b.researchDone += 1;
+        break;
+      case "调研失败":
+        b.researchFailed += 1;
+        break;
+      case "研发中":
+        b.developing += 1;
+        break;
+      case "研发待验收":
+        b.devPending += 1;
+        break;
+      case "研发成功":
+        b.devDone += 1;
+        break;
+      case "研发失败":
+        b.devFailed += 1;
+        break;
+    }
+  }
+
+  const delivered = b.researchDone + b.devDone;
+  const pendingAcceptance = b.researchPending + b.devPending;
+  const active = b.waitingClarify + b.researching + b.developing;
+  const failed = b.researchFailed + b.devFailed;
+  const archived = delivered + failed;
+
+  return {
+    total: allRuns.length,
+    delivered,
+    pendingAcceptance,
+    active,
+    failed,
+    archived,
+    breakdown: b,
+  };
+}
+
+export function computePipelineNodes(status: string): PipelineStepDTO[] {
+  switch (status) {
+    case "等待澄清":
+      return [
+        { index: 1, label: "等待澄清", state: "waiting" },
+        { index: 2, label: "待调研验收", state: "pending" },
+        { index: 3, label: "待研发", state: "pending" },
+        { index: 4, label: "待研发验收", state: "pending" },
+      ];
+    case "调研中":
+      return [
+        { index: 1, label: "调研中", state: "active" },
+        { index: 2, label: "待调研验收", state: "pending" },
+        { index: 3, label: "待研发", state: "pending" },
+        { index: 4, label: "待研发验收", state: "pending" },
+      ];
+    case "调研待验收":
+      return [
+        { index: 1, label: "已完成调研", state: "done" },
+        { index: 2, label: "待验收", state: "waiting" },
+        { index: 3, label: "待研发", state: "pending" },
+        { index: 4, label: "待研发验收", state: "pending" },
+      ];
+    case "调研成功":
+      return [
+        { index: 1, label: "已完成调研", state: "done" },
+        { index: 2, label: "调研通过", state: "done" },
+        { index: 3, label: "待研发", state: "pending" },
+        { index: 4, label: "待研发验收", state: "pending" },
+      ];
+    case "调研失败":
+      return [
+        { index: 1, label: "调研异常", state: "failed" },
+        { index: 2, label: "调研未通过", state: "failed" },
+        { index: 3, label: "未研发", state: "pending" },
+        { index: 4, label: "未验收", state: "pending" },
+      ];
+    case "研发中":
+      return [
+        { index: 1, label: "已完成调研", state: "done" },
+        { index: 2, label: "调研通过", state: "done" },
+        { index: 3, label: "研发中", state: "active" },
+        { index: 4, label: "待研发验收", state: "pending" },
+      ];
+    case "研发待验收":
+      return [
+        { index: 1, label: "已完成调研", state: "done" },
+        { index: 2, label: "调研通过", state: "done" },
+        { index: 3, label: "已完成研发", state: "done" },
+        { index: 4, label: "待验收", state: "waiting" },
+      ];
+    case "研发成功":
+      return [
+        { index: 1, label: "已完成调研", state: "done" },
+        { index: 2, label: "调研通过", state: "done" },
+        { index: 3, label: "已完成研发", state: "done" },
+        { index: 4, label: "研发通过", state: "done" },
+      ];
+    case "研发失败":
+      return [
+        { index: 1, label: "已完成调研", state: "done" },
+        { index: 2, label: "调研通过", state: "done" },
+        { index: 3, label: "研发异常", state: "failed" },
+        { index: 4, label: "研发未通过", state: "failed" },
+      ];
+    default:
+      return [
+        { index: 1, label: "调研", state: "pending" },
+        { index: 2, label: "调研通过", state: "pending" },
+        { index: 3, label: "研发", state: "pending" },
+        { index: 4, label: "研发通过", state: "pending" },
+      ];
+  }
+}
+
+export function computeContextualActions(status: string): ProjectActionDTO[] {
+  switch (status) {
+    case "调研待验收":
+      return [
+        { decision: "approve", label: "验收通过", tone: "primary" },
+        { decision: "rework", label: "打回返工", tone: "warn", needsInput: "feedback" },
+        {
+          decision: "fail",
+          label: "驳回",
+          tone: "danger",
+          confirmText: "确认将当前调研方案标记为驳回/失败？",
+        },
+      ];
+    case "研发待验收":
+      return [
+        { decision: "approve", label: "验收通过", tone: "primary" },
+        { decision: "rework", label: "打回返工", tone: "warn", needsInput: "feedback" },
+        {
+          decision: "fail",
+          label: "驳回",
+          tone: "danger",
+          confirmText: "确认将当前研发交付标记为驳回/失败？",
+        },
+      ];
+    case "调研成功":
+      return [
+        { decision: "start_dev", label: "启动研发", tone: "primary", needsInput: "repo" },
+        { decision: "reopen", label: "重开调研", tone: "neutral", needsInput: "feedback" },
+      ];
+    case "调研失败":
+      return [
+        { decision: "override_approve", label: "改判通过", tone: "primary" },
+        { decision: "reopen", label: "重开", tone: "neutral", needsInput: "feedback" },
+      ];
+    case "研发成功":
+      return [
+        { decision: "reopen", label: "重开返工", tone: "neutral", needsInput: "feedback" },
+      ];
+    case "研发失败":
+      return [
+        { decision: "override_approve", label: "改判通过", tone: "primary" },
+        { decision: "reopen", label: "重开", tone: "neutral", needsInput: "feedback" },
+      ];
+    case "等待澄清":
+    case "调研中":
+    case "研发中":
+      return [
+        {
+          decision: "fail",
+          label: "终止驳回",
+          tone: "danger",
+          confirmText: "该任务仍在执行中，确认强制终止并标记为失败？",
+        },
+      ];
+    default:
+      return [];
+  }
 }
 
 export function mapRunToDashboardDTO(run: WorkflowRunRow): DashboardProjectDTO {
@@ -55,13 +269,6 @@ export function mapRunToDashboardDTO(run: WorkflowRunRow): DashboardProjectDTO {
   const pad = (n: number) => String(n).padStart(2, "0");
   const startDate = `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
   const startTime = `${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
-
-  const workerGroupLink = run.worker_chat_id
-    ? `https://applink.feishu.cn/client/chat/open?openChatId=${encodeURIComponent(run.worker_chat_id)}`
-    : null;
-  const threadALink = run.thread_a_chat_id
-    ? `https://applink.feishu.cn/client/chat/open?openChatId=${encodeURIComponent(run.thread_a_chat_id)}`
-    : null;
 
   return {
     runId: run.run_id,
@@ -75,64 +282,13 @@ export function mapRunToDashboardDTO(run: WorkflowRunRow): DashboardProjectDTO {
     researchDocUrl: run.research_doc_url,
     specDocUrl: run.spec_doc_url,
     acceptanceDocUrl: run.acceptance_doc_url,
-    threadALink,
-    workerGroupLink,
+    hasThreadA: Boolean(run.thread_a_chat_id || run.thread_a_root_msg_id),
+    hasWorkerGroup: Boolean(run.worker_chat_id),
     branchName: run.branch_name,
-    progressNodes: computeFourStageNodes(run.status),
+    progressNodes: computePipelineNodes(run.status),
+    actions: computeContextualActions(run.status),
     canAccept: run.status === "调研待验收" || run.status === "研发待验收",
   };
-}
-
-function computeFourStageNodes(
-  status: string,
-): Array<{ label: string; state: "done" | "active" | "pending" | "failed" }> {
-  const nodes: Array<{ label: string; state: "done" | "active" | "pending" | "failed" }> = [
-    { label: "方案调研", state: "pending" },
-    { label: "调研验收", state: "pending" },
-    { label: "研发实施", state: "pending" },
-    { label: "研发验收", state: "pending" },
-  ];
-
-  switch (status) {
-    case "等待澄清":
-    case "调研中":
-      nodes[0].state = "active";
-      break;
-    case "调研待验收":
-      nodes[0].state = "done";
-      nodes[1].state = "active";
-      break;
-    case "调研成功":
-      nodes[0].state = "done";
-      nodes[1].state = "done";
-      break;
-    case "调研失败":
-      nodes[0].state = "failed";
-      break;
-    case "研发中":
-      nodes[0].state = "done";
-      nodes[1].state = "done";
-      nodes[2].state = "active";
-      break;
-    case "研发待验收":
-      nodes[0].state = "done";
-      nodes[1].state = "done";
-      nodes[2].state = "done";
-      nodes[3].state = "active";
-      break;
-    case "研发成功":
-      nodes[0].state = "done";
-      nodes[1].state = "done";
-      nodes[2].state = "done";
-      nodes[3].state = "done";
-      break;
-    case "研发失败":
-      nodes[0].state = "done";
-      nodes[1].state = "done";
-      nodes[2].state = "failed";
-      break;
-  }
-  return nodes;
 }
 
 export function renderDashboardHtml(basePath: string): string {
@@ -142,214 +298,1772 @@ export function renderDashboardHtml(basePath: string): string {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Super Agent 项目看板与人工验收闸门</title>
-  <link rel="icon" href="${bp}/assets/favicon.png" />
+  <title>Super Agent 项目看板</title>
+  <link rel="icon" type="image/png" href="${bp}/assets/favicon.png" />
   <style>
+    /* =========================================================================
+       Microsoft Metro Design System — Strict Sharp Geometry (0px radius)
+       Harmonious Palette: Slate / Deep Navy + 4 Restrained Semantic Tones
+       ========================================================================= */
     :root {
-      --bg: #f1f5f9; --card: #ffffff; --ink: #0f172a; --muted: #64748b;
-      --border: #e2e8f0; --primary: #0284c7; --ok: #16a34a; --warn: #d97706; --err: #dc2626;
+      --bg-canvas: #f2f4f8;
+      --bg-surface: #ffffff;
+      --bg-subtle: #f7f9fc;
+      --ink-primary: #141937;
+      --ink-secondary: #4a5568;
+      --ink-muted: #7b879c;
+      --border: #dce2ec;
+      --border-strong: #c2cbd9;
+
+      /* 4 Restrained Metro Semantic Colors */
+      --accent-blue: #0078d4;
+      --accent-blue-bg: #eef6fc;
+      --accent-green: #107c10;
+      --accent-green-bg: #edf7ed;
+      --accent-amber: #c86a00;
+      --accent-amber-bg: #fdf4e8;
+      --accent-red: #c50f1f;
+      --accent-red-bg: #fdeeee;
+      --accent-neutral: #5c6b82;
+      --accent-neutral-bg: #eef1f6;
+
+      --container-max: 1440px;
+      --gutter-x: 28px;
     }
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--ink); }
-    .banner { width: 100%; max-height: 180px; overflow: hidden; background: #0f172a; display: block; }
-    .banner img { width: 100%; height: 160px; object-fit: cover; display: block; }
-    .container { max-width: 1440px; margin: 20px auto; padding: 0 20px 40px; }
-    .toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; background: var(--card); padding: 14px 18px; border-radius: 12px; border: 1px solid var(--border); margin-bottom: 16px; }
-    .toolbar input, .toolbar select, .toolbar button { padding: 8px 12px; border-radius: 8px; border: 1px solid #cbd5e1; font-size: 14px; }
-    .toolbar button { background: var(--primary); color: #fff; border: none; cursor: pointer; font-weight: 600; }
-    .toolbar button.secondary { background: #fff; color: var(--ink); border: 1px solid #cbd5e1; }
-    .stats { margin-left: auto; font-size: 13px; color: var(--muted); }
-    .table-wrap { background: var(--card); border-radius: 12px; border: 1px solid var(--border); overflow-x: auto; box-shadow: 0 1px 3px rgba(15,23,42,0.05); }
-    table { width: 100%; border-collapse: collapse; min-width: 1120px; }
-    th, td { padding: 14px 14px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: middle; font-size: 14px; }
-    th { background: #f8fafc; color: #334155; font-weight: 700; font-size: 13px; white-space: nowrap; }
-    .proj-title { font-weight: 700; font-size: 15px; color: var(--ink); margin-bottom: 6px; }
-    .run-chip { display: inline-flex; align-items: center; gap: 4px; font-family: ui-monospace, monospace; font-size: 12px; background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 6px; padding: 2px 7px; cursor: pointer; color: #334155; margin-right: 6px; }
-    .run-chip:hover { background: #e2e8f0; }
-    .links { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
-    .pill-link { display: inline-flex; align-items: center; gap: 3px; font-size: 12px; padding: 3px 8px; border-radius: 999px; background: #eff6ff; color: #1d4ed8; text-decoration: none; border: 1px solid #bfdbfe; }
-    .pill-link.preview { background: #ecfdf5; color: #047857; border-color: #a7f3d0; }
-    .pill-link:hover { filter: brightness(0.95); }
-    .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
-    .st-等待澄清 { background: #fef3c7; color: #92400e; }
-    .st-调研中, .st-研发中 { background: #dbeafe; color: #1e40af; }
-    .st-调研待验收, .st-研发待验收 { background: #ffedd5; color: #9a3412; }
-    .st-调研成功, .st-研发成功 { background: #dcfce7; color: #166534; }
-    .st-调研失败, .st-研发失败 { background: #fee2e2; color: #991b1b; }
-    .actions { display: flex; flex-wrap: wrap; gap: 6px; }
-    .btn { padding: 5px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; border: 1px solid transparent; }
-    .btn-approve { background: #16a34a; color: #fff; }
-    .btn-rework { background: #f59e0b; color: #fff; }
-    .btn-fail { background: #fff; color: #dc2626; border-color: #fca5a5; }
-    .btn:disabled { opacity: 0.4; cursor: not-allowed; }
-    .stepper { display: flex; align-items: center; gap: 4px; }
-    .step { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); white-space: nowrap; }
-    .dot { width: 10px; height: 10px; border-radius: 50%; background: #cbd5e1; display: inline-block; }
-    .step.done .dot { background: var(--ok); }
-    .step.done { color: #166534; font-weight: 600; }
-    .step.active .dot { background: var(--primary); box-shadow: 0 0 0 3px rgba(2,132,199,0.2); }
-    .step.active { color: #0369a1; font-weight: 700; }
-    .step.failed .dot { background: var(--err); }
-    .step.failed { color: var(--err); font-weight: 700; }
-    .arrow { color: #cbd5e1; font-size: 11px; }
-    .empty { padding: 48px; text-align: center; color: var(--muted); }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      border-radius: 0 !important;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg-canvas);
+      color: var(--ink-primary);
+      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Full-width Metro Banner (logo strictly left-aligned with workspace below) */
+    .hero-banner {
+      width: 100%;
+      background: #ffffff;
+      border-bottom: 1px solid var(--border);
+      position: relative;
+    }
+    .hero-banner::after {
+      content: "";
+      display: block;
+      width: 100%;
+      height: 3px;
+      background: linear-gradient(90deg, #00b7e6 0%, #0078d4 45%, #7b5cff 100%);
+    }
+    .hero-inner {
+      max-width: var(--container-max);
+      margin: 0 auto;
+      padding: 16px var(--gutter-x);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 24px;
+    }
+    .hero-left {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+    .brand-mark {
+      display: flex;
+      align-items: center;
+      text-decoration: none;
+      flex-shrink: 0;
+    }
+    .brand-mark img {
+      display: block;
+      height: 68px;
+      width: auto;
+      object-fit: contain;
+    }
+    .hero-sep {
+      width: 1px;
+      height: 36px;
+      background: #d3dbe8;
+      flex-shrink: 0;
+    }
+    .hero-meta {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 3px;
+    }
+    .hero-console-title {
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--ink-secondary);
+      letter-spacing: 0.04em;
+      line-height: 1.2;
+    }
+    .hero-clock {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink-muted);
+      font-variant-numeric: tabular-nums;
+      letter-spacing: 0.02em;
+      line-height: 1.2;
+    }
+    .hero-telemetry {
+      display: flex;
+      align-items: stretch;
+      gap: 1px;
+      background: var(--border);
+      border: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .telemetry-cell {
+      background: var(--bg-subtle);
+      padding: 8px 14px;
+      min-width: 112px;
+    }
+    .telemetry-label {
+      font-size: 11px;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--ink-muted);
+    }
+    .telemetry-val {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--ink-primary);
+      font-variant-numeric: tabular-nums;
+      margin-top: 2px;
+    }
+    .telemetry-val.online { color: var(--accent-green); }
+
+    /* Main Workspace Container — exact same left edge as .hero-inner */
+    .workspace {
+      max-width: var(--container-max);
+      margin: 0 auto;
+      padding: 22px var(--gutter-x) 48px;
+    }
+
+    /* Row 1: 4 Horizontal Metro Summary Tiles */
+    .summary-grid {
+      display: grid;
+      grid-template-columns: 1.55fr 1fr 1fr 1fr;
+      gap: 16px;
+      margin-bottom: 18px;
+    }
+    .metro-tile {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-top: 3px solid var(--ink-primary);
+      padding: 18px 20px 16px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      min-height: 132px;
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+    .metro-tile.clickable { cursor: pointer; }
+    .metro-tile.clickable:hover {
+      background: #fafcff;
+      border-color: var(--border-strong);
+    }
+    .tile-total { border-top-color: var(--ink-primary); }
+    .tile-pending { border-top-color: var(--accent-amber); }
+    .tile-active { border-top-color: var(--accent-blue); }
+    .tile-archived { border-top-color: var(--accent-green); }
+
+    .tile-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .tile-title {
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: var(--ink-secondary);
+      text-transform: uppercase;
+    }
+    .tile-hint {
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+    .tile-kpi {
+      font-size: 36px;
+      font-weight: 700;
+      line-height: 1.1;
+      letter-spacing: -0.02em;
+      font-variant-numeric: tabular-nums;
+      margin: 8px 0 10px;
+      color: var(--ink-primary);
+    }
+    .tile-pending .tile-kpi { color: var(--accent-amber); }
+    .tile-active .tile-kpi { color: var(--accent-blue); }
+    .tile-archived .tile-kpi { color: var(--ink-primary); }
+
+    .dist-bar {
+      display: flex;
+      width: 100%;
+      height: 5px;
+      background: #e6ebf2;
+      margin-bottom: 10px;
+      gap: 2px;
+    }
+    .dist-seg { height: 100%; transition: width 0.25s ease; }
+    .seg-delivered { background: var(--accent-green); }
+    .seg-pending { background: var(--accent-amber); }
+    .seg-active { background: var(--accent-blue); }
+    .seg-failed { background: var(--accent-red); }
+
+    .dist-legend {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .dist-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--ink-secondary);
+      cursor: pointer;
+    }
+    .dist-item:hover { color: var(--ink-primary); }
+    .swatch {
+      width: 8px;
+      height: 8px;
+      flex-shrink: 0;
+    }
+    .dist-num {
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-primary);
+      margin-left: auto;
+    }
+    .tile-foot {
+      font-size: 12px;
+      color: var(--ink-muted);
+      font-variant-numeric: tabular-nums;
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .tile-foot strong { color: var(--ink-secondary); font-weight: 600; }
+
+    /* Row 2: Metro Controls Bar */
+    .controls-bar {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      padding: 12px 16px;
+      margin-bottom: 16px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .ctrl-input {
+      height: 36px;
+      padding: 0 12px;
+      border: 1px solid var(--border-strong);
+      background: #ffffff;
+      color: var(--ink-primary);
+      font-family: inherit;
+      font-size: 13px;
+      outline: none;
+    }
+    .ctrl-input:focus {
+      border-color: var(--accent-blue);
+      box-shadow: inset 0 0 0 1px var(--accent-blue);
+    }
+
+    /* Custom Microsoft Metro Dropdown (zero OS-native popup, pixel-aligned edges & text) */
+    .metro-dd {
+      position: relative;
+      display: inline-block;
+      user-select: none;
+    }
+    .metro-dd-date { width: 196px; }
+    .metro-dd-status { width: 176px; }
+
+    /* Custom Microsoft Metro Calendar Picker (zero OS-native date input, 0px radius) */
+    .metro-cal {
+      position: relative;
+      display: inline-block;
+      width: 172px;
+      user-select: none;
+    }
+    .metro-cal-btn {
+      width: 100%;
+      height: 36px;
+      padding: 0 36px 0 12px;
+      border: 1px solid var(--border-strong);
+      background: #ffffff;
+      color: var(--ink-primary);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      position: relative;
+      outline: none;
+      transition: border-color 0.12s ease, background-color 0.12s ease;
+    }
+    .metro-cal-btn:hover { border-color: #9ba8bd; background: #fafcff; }
+    .metro-cal.open .metro-cal-btn,
+    .metro-cal-btn:focus-visible {
+      border-color: var(--accent-blue);
+      box-shadow: inset 0 0 0 1px var(--accent-blue);
+      background: #ffffff;
+    }
+    .metro-cal-icon {
+      position: absolute;
+      right: 11px;
+      top: 50%;
+      width: 14px;
+      height: 14px;
+      margin-top: -7px;
+      pointer-events: none;
+    }
+    .metro-cal-pop {
+      position: absolute;
+      top: calc(100% - 1px);
+      left: 0;
+      width: 280px;
+      background: #ffffff;
+      border: 1px solid var(--accent-blue);
+      box-shadow: 0 10px 28px rgba(20, 25, 55, 0.14);
+      z-index: 420;
+      display: none;
+    }
+    .metro-cal.open .metro-cal-pop { display: block; }
+    .metro-cal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 10px;
+      background: var(--bg-subtle);
+      border-bottom: 1px solid var(--border);
+    }
+    .metro-cal-nav {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+    }
+    .metro-cal-navbtn {
+      width: 28px;
+      height: 28px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink-secondary);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0;
+    }
+    .metro-cal-navbtn:hover {
+      background: #e9eff7;
+      border-color: var(--border-strong);
+      color: var(--ink-primary);
+    }
+    .metro-cal-ym {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink-primary);
+      font-variant-numeric: tabular-nums;
+      letter-spacing: 0.02em;
+    }
+    .metro-cal-grid {
+      padding: 8px 10px 10px;
+    }
+    .metro-cal-weekdays,
+    .metro-cal-days {
+      display: grid;
+      grid-template-columns: repeat(7, 1fr);
+      gap: 2px;
+    }
+    .metro-cal-weekdays span {
+      height: 26px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--ink-muted);
+    }
+    .metro-cal-day {
+      height: 32px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink-primary);
+      font-family: inherit;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0;
+    }
+    .metro-cal-day:hover {
+      background: #edf4fc;
+      border-color: #b7d3ee;
+      color: var(--accent-blue);
+    }
+    .metro-cal-day.other-month {
+      color: #b4bece;
+    }
+    .metro-cal-day.is-today {
+      border-color: var(--accent-blue);
+      color: var(--accent-blue);
+      font-weight: 700;
+    }
+    .metro-cal-day.selected {
+      background: var(--accent-blue);
+      border-color: var(--accent-blue);
+      color: #ffffff;
+      font-weight: 700;
+    }
+    .metro-cal-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 10px;
+      border-top: 1px solid var(--border);
+      background: var(--bg-subtle);
+    }
+    .metro-cal-footbtn {
+      height: 28px;
+      padding: 0 12px;
+      border: 1px solid var(--border-strong);
+      background: #ffffff;
+      color: var(--ink-primary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .metro-cal-footbtn:hover {
+      background: var(--accent-blue);
+      border-color: var(--accent-blue);
+      color: #ffffff;
+    }
+    .metro-dd-btn {
+      width: 100%;
+      height: 36px;
+      padding: 0 36px 0 12px;
+      border: 1px solid var(--border-strong);
+      background: #ffffff;
+      color: var(--ink-primary);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      position: relative;
+      outline: none;
+      transition: border-color 0.12s ease, background-color 0.12s ease;
+    }
+    .metro-dd-btn:hover {
+      border-color: #9ba8bd;
+      background: #fafcff;
+    }
+    .metro-dd.open .metro-dd-btn,
+    .metro-dd-btn:focus-visible {
+      border-color: var(--accent-blue);
+      box-shadow: inset 0 0 0 1px var(--accent-blue);
+      background: #ffffff;
+    }
+    .metro-dd-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      display: block;
+      width: 100%;
+    }
+    .metro-dd-caret {
+      position: absolute;
+      right: 12px;
+      top: 50%;
+      width: 10px;
+      height: 6px;
+      margin-top: -3px;
+      pointer-events: none;
+      transition: transform 0.14s ease;
+    }
+    .metro-dd.open .metro-dd-caret {
+      transform: rotate(180deg);
+    }
+    .metro-dd-menu {
+      position: absolute;
+      top: calc(100% - 1px);
+      left: 0;
+      width: 100%;
+      max-height: 340px;
+      overflow-y: auto;
+      background: #ffffff;
+      border: 1px solid var(--accent-blue);
+      box-shadow: 0 8px 24px rgba(20, 25, 55, 0.12);
+      z-index: 400;
+      display: none;
+      padding: 4px 0;
+    }
+    .metro-dd.open .metro-dd-menu {
+      display: block;
+    }
+    .metro-dd-group {
+      padding: 7px 12px 4px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: var(--ink-muted);
+      border-top: 1px solid var(--border);
+      margin-top: 4px;
+    }
+    .metro-dd-opt {
+      width: 100%;
+      border: none;
+      background: transparent;
+      color: var(--ink-primary);
+      font-family: inherit;
+      font-size: 13px;
+      text-align: left;
+      padding: 8px 12px;
+      cursor: pointer;
+      display: block;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      transition: background-color 0.1s ease, color 0.1s ease;
+    }
+    .metro-dd-opt:hover,
+    .metro-dd-opt:focus-visible {
+      background: #f0f4fa;
+      outline: none;
+    }
+    .metro-dd-opt.selected {
+      background: var(--accent-blue-bg);
+      color: #005a9e;
+      font-weight: 700;
+      box-shadow: inset 3px 0 0 var(--accent-blue);
+    }
+    .ctrl-search {
+      flex: 1 1 260px;
+      min-width: 220px;
+    }
+    .ctrl-date-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .date-pills {
+      display: inline-flex;
+      align-items: stretch;
+      border: 1px solid var(--border-strong);
+      background: #ffffff;
+    }
+    .date-pill-btn {
+      height: 34px;
+      padding: 0 11px;
+      border: none;
+      border-right: 1px solid var(--border);
+      background: #ffffff;
+      color: var(--ink-secondary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 0.1s ease, color 0.1s ease;
+    }
+    .date-pill-btn:last-child { border-right: none; }
+    .date-pill-btn:hover {
+      background: #edf4fc;
+      color: var(--accent-blue);
+    }
+    .date-pill-btn.active {
+      background: var(--accent-blue);
+      color: #ffffff;
+    }
+    .ctrl-count {
+      margin-left: auto;
+      font-size: 13px;
+      color: var(--ink-secondary);
+      font-variant-numeric: tabular-nums;
+      padding: 0 8px;
+      white-space: nowrap;
+    }
+    .ctrl-count strong {
+      color: var(--ink-primary);
+      font-weight: 700;
+    }
+    .btn-metro {
+      height: 36px;
+      padding: 0 16px;
+      border: 1px solid var(--border-strong);
+      background: #ffffff;
+      color: var(--ink-primary);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      text-decoration: none;
+      white-space: nowrap;
+      transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    }
+    .btn-metro:hover { background: #edf2f8; border-color: #9ba8bd; }
+    .btn-metro.primary {
+      background: var(--accent-blue);
+      border-color: var(--accent-blue);
+      color: #ffffff;
+    }
+    .btn-metro.primary:hover { background: #0064b4; border-color: #0064b4; }
+
+    /* Row 3: 5-Column Metro Task Table */
+    .table-panel {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      min-width: 1180px;
+    }
+    thead th {
+      background: var(--bg-subtle);
+      color: var(--ink-secondary);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      text-align: left;
+      padding: 13px 16px;
+      border-bottom: 2px solid var(--ink-primary);
+      white-space: nowrap;
+    }
+    tbody td {
+      padding: 15px 16px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr:hover td { background: #fafcff; }
+
+    /* Col 1: Project & Artifacts (2 rows) */
+    .proj-top {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 8px;
+      flex-wrap: wrap;
+    }
+    .run-id-group {
+      display: inline-flex;
+      align-items: stretch;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-subtle);
+    }
+    .run-id-text {
+      font-family: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-primary);
+      padding: 2px 8px;
+      line-height: 20px;
+    }
+    .btn-copy {
+      border: none;
+      border-left: 1px solid var(--border-strong);
+      background: #ffffff;
+      color: var(--ink-secondary);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      cursor: pointer;
+    }
+    .btn-copy:hover { background: var(--accent-blue); color: #ffffff; }
+    .btn-copy.copied { background: var(--accent-green); color: #ffffff; }
+    .proj-name {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--ink-primary);
+    }
+    .artifact-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .art-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 26px;
+      padding: 0 10px;
+      font-size: 12px;
+      font-weight: 600;
+      text-decoration: none;
+      border: 1px solid var(--border-strong);
+      background: #ffffff;
+      color: var(--ink-primary);
+      cursor: pointer;
+      font-family: inherit;
+      transition: background-color 0.12s ease, border-color 0.12s ease;
+    }
+    .art-btn:hover { background: var(--accent-blue-bg); border-color: var(--accent-blue); color: var(--accent-blue); }
+    .art-btn.preview {
+      border-color: var(--accent-green);
+      color: var(--accent-green);
+      background: var(--accent-green-bg);
+    }
+    .art-btn.preview:hover { background: var(--accent-green); color: #ffffff; }
+    .art-btn.feishu {
+      border-color: #b7d3ee;
+      background: var(--accent-blue-bg);
+      color: #005a9e;
+    }
+    .art-btn.feishu:hover { background: var(--accent-blue); border-color: var(--accent-blue); color: #ffffff; }
+    .art-btn:disabled { opacity: 0.55; cursor: wait; }
+
+    /* Col 2: Start Time */
+    .time-date {
+      font-weight: 600;
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-primary);
+      white-space: nowrap;
+    }
+    .time-clock {
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-muted);
+      margin-top: 2px;
+      white-space: nowrap;
+    }
+
+    /* Col 3: Current Status Badge (Metro Left-Stripe Tag) */
+    .status-tag {
+      display: inline-block;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 700;
+      white-space: nowrap;
+      border-left: 3px solid var(--accent-neutral);
+      background: var(--accent-neutral-bg);
+      color: var(--ink-primary);
+    }
+    .st-等待澄清, .st-调研待验收, .st-研发待验收 {
+      border-left-color: var(--accent-amber);
+      background: var(--accent-amber-bg);
+      color: #8a4700;
+    }
+    .st-调研中, .st-研发中 {
+      border-left-color: var(--accent-blue);
+      background: var(--accent-blue-bg);
+      color: #005a9e;
+    }
+    .st-调研成功, .st-研发成功 {
+      border-left-color: var(--accent-green);
+      background: var(--accent-green-bg);
+      color: #0b5c0b;
+    }
+    .st-调研失败, .st-研发失败 {
+      border-left-color: var(--accent-red);
+      background: var(--accent-red-bg);
+      color: #9e0b18;
+    }
+
+    /* Col 4: 4-Step Execution Pipeline */
+    .pipeline {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: nowrap;
+    }
+    .pipe-node {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 9px;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--ink-muted);
+    }
+    .pipe-sq {
+      width: 7px;
+      height: 7px;
+      background: #c5cedb;
+      flex-shrink: 0;
+    }
+    .pipe-node.done {
+      border-color: #b7dfb7;
+      background: var(--accent-green-bg);
+      color: #0b5c0b;
+    }
+    .pipe-node.done .pipe-sq { background: var(--accent-green); }
+    .pipe-node.active {
+      border-color: var(--accent-blue);
+      background: var(--accent-blue-bg);
+      color: #005a9e;
+    }
+    .pipe-node.active .pipe-sq { background: var(--accent-blue); }
+    .pipe-node.waiting {
+      border-color: #e6b87a;
+      background: var(--accent-amber-bg);
+      color: #8a4700;
+    }
+    .pipe-node.waiting .pipe-sq { background: var(--accent-amber); }
+    .pipe-node.failed {
+      border-color: #ebb0b5;
+      background: var(--accent-red-bg);
+      color: #9e0b18;
+    }
+    .pipe-node.failed .pipe-sq { background: var(--accent-red); }
+    .pipe-arrow {
+      color: #adb8c9;
+      font-size: 12px;
+      user-select: none;
+    }
+
+    /* Col 5: Contextual Acceptance Actions */
+    .action-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .act-btn {
+      height: 28px;
+      padding: 0 11px;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid var(--border-strong);
+      background: #ffffff;
+      color: var(--ink-primary);
+      white-space: nowrap;
+      transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+    }
+    .act-btn.primary {
+      background: var(--accent-green);
+      border-color: var(--accent-green);
+      color: #ffffff;
+    }
+    .act-btn.primary:hover { background: #0d660d; border-color: #0d660d; }
+    .act-btn.warn {
+      background: #ffffff;
+      border-color: var(--accent-amber);
+      color: var(--accent-amber);
+    }
+    .act-btn.warn:hover { background: var(--accent-amber); color: #ffffff; }
+    .act-btn.danger {
+      background: #ffffff;
+      border-color: #e3a3a8;
+      color: var(--accent-red);
+    }
+    .act-btn.danger:hover { background: var(--accent-red); border-color: var(--accent-red); color: #ffffff; }
+    .act-btn.neutral:hover { background: var(--ink-primary); border-color: var(--ink-primary); color: #ffffff; }
+
+    .empty-row {
+      padding: 56px 20px;
+      text-align: center;
+      color: var(--ink-muted);
+      font-size: 14px;
+    }
+
+    /* Metro Modal & Toast (zero rounded corners) */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(20, 25, 55, 0.42);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 1000;
+      padding: 20px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-box {
+      width: 100%;
+      max-width: 480px;
+      background: #ffffff;
+      border: 1px solid var(--ink-primary);
+      border-top: 4px solid var(--accent-blue);
+      padding: 22px 24px;
+    }
+    .modal-title {
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--ink-primary);
+      margin: 0 0 6px;
+    }
+    .modal-desc {
+      font-size: 13px;
+      color: var(--ink-secondary);
+      margin: 0 0 14px;
+    }
+    .modal-textarea {
+      width: 100%;
+      min-height: 92px;
+      padding: 10px 12px;
+      border: 1px solid var(--border-strong);
+      font-family: inherit;
+      font-size: 13px;
+      resize: vertical;
+      outline: none;
+    }
+    .modal-textarea:focus { border-color: var(--accent-blue); }
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 16px;
+    }
+
+    .toast {
+      position: fixed;
+      right: 24px;
+      bottom: 24px;
+      background: var(--ink-primary);
+      color: #ffffff;
+      padding: 11px 18px;
+      font-size: 13px;
+      font-weight: 600;
+      border-left: 4px solid var(--accent-blue);
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(8px);
+      transition: opacity 0.18s ease, transform 0.18s ease;
+      z-index: 1200;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+    .toast.err { border-left-color: var(--accent-red); }
+    .toast.ok { border-left-color: var(--accent-green); }
+
+    @media (max-width: 1120px) {
+      .summary-grid { grid-template-columns: repeat(2, 1fr); }
+      .hero-telemetry { display: none; }
+    }
+    @media (max-width: 680px) {
+      .summary-grid { grid-template-columns: 1fr; }
+      :root { --gutter-x: 14px; }
+    }
   </style>
 </head>
 <body>
-  <div class="banner">
-    <img src="${bp}/assets/banner.png" alt="Super Agent Banner" />
-  </div>
-  <div class="container">
-    <div class="toolbar">
-      <input id="f-date" type="date" title="按启动日期筛选" />
-      <input id="f-q" type="search" placeholder="搜索项目名称 / SA编号 / 需求关键词..." style="min-width:260px;" />
-      <select id="f-status">
-        <option value="">全部状态（9 态）</option>
-        <option value="等待澄清">等待澄清</option>
-        <option value="调研中">调研中</option>
-        <option value="调研待验收">调研待验收</option>
-        <option value="调研成功">调研成功</option>
-        <option value="调研失败">调研失败</option>
-        <option value="研发中">研发中</option>
-        <option value="研发待验收">研发待验收</option>
-        <option value="研发成功">研发成功</option>
-        <option value="研发失败">研发失败</option>
-      </select>
-      <button id="btn-refresh">刷新</button>
-      <button id="btn-reset" class="secondary">重置</button>
-      <div class="stats" id="stats">加载中...</div>
+  <header class="hero-banner">
+    <div class="hero-inner">
+      <div class="hero-left">
+        <a class="brand-mark" href="${bp}/" title="Super Agent 项目看板">
+          <img src="${bp}/assets/banner.png" alt="Super Agent — Multi-Agent Workflow" />
+        </a>
+        <span class="hero-sep" aria-hidden="true"></span>
+        <div class="hero-meta">
+          <div class="hero-console-title">项目运行控制台</div>
+          <div class="hero-clock" id="hero-clock">--</div>
+        </div>
+      </div>
+      <div class="hero-telemetry">
+        <div class="telemetry-cell">
+          <div class="telemetry-label">Feishu Bots</div>
+          <div class="telemetry-val online" id="tel-bots">-- / 6</div>
+        </div>
+        <div class="telemetry-cell">
+          <div class="telemetry-label">Process RSS</div>
+          <div class="telemetry-val" id="tel-rss">-- MB</div>
+        </div>
+      </div>
     </div>
+  </header>
 
-    <div class="table-wrap">
+  <main class="workspace">
+    <!-- Row 1: 4 Metro Summary Cards -->
+    <section class="summary-grid" aria-label="全局项目摘要">
+      <div class="metro-tile tile-total">
+        <div class="tile-head">
+          <span class="tile-title">项目总数与全局分布</span>
+          <span class="tile-hint">点击分类快速筛选</span>
+        </div>
+        <div class="tile-kpi" id="kpi-total">0</div>
+        <div class="dist-bar">
+          <div class="dist-seg seg-delivered" id="seg-delivered" style="width:0%"></div>
+          <div class="dist-seg seg-pending" id="seg-pending" style="width:0%"></div>
+          <div class="dist-seg seg-active" id="seg-active" style="width:0%"></div>
+          <div class="dist-seg seg-failed" id="seg-failed" style="width:0%"></div>
+        </div>
+        <div class="dist-legend">
+          <div class="dist-item" onclick="quickFilterStatus('已交付')" title="筛选已交付任务">
+            <span class="swatch seg-delivered"></span><span>已交付</span><span class="dist-num" id="dist-delivered">0</span>
+          </div>
+          <div class="dist-item" onclick="quickFilterStatus('待验收')" title="筛选待验收任务">
+            <span class="swatch seg-pending"></span><span>待验收</span><span class="dist-num" id="dist-pending">0</span>
+          </div>
+          <div class="dist-item" onclick="quickFilterStatus('进行中')" title="筛选进行中任务">
+            <span class="swatch seg-active"></span><span>进行中</span><span class="dist-num" id="dist-active">0</span>
+          </div>
+          <div class="dist-item" onclick="quickFilterStatus('异常')" title="筛选异常任务">
+            <span class="swatch seg-failed"></span><span>异常</span><span class="dist-num" id="dist-failed">0</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="metro-tile tile-pending clickable" onclick="quickFilterStatus('待验收')">
+        <div class="tile-head">
+          <span class="tile-title">待人工验收</span>
+          <span class="tile-hint">Gate</span>
+        </div>
+        <div class="tile-kpi" id="kpi-pending">0</div>
+        <div class="tile-foot">
+          <span>调研待验收 <strong id="bd-res-pending">0</strong></span>
+          <span>研发待验收 <strong id="bd-dev-pending">0</strong></span>
+        </div>
+      </div>
+
+      <div class="metro-tile tile-active clickable" onclick="quickFilterStatus('进行中')">
+        <div class="tile-head">
+          <span class="tile-title">活跃执行中</span>
+          <span class="tile-hint">Running</span>
+        </div>
+        <div class="tile-kpi" id="kpi-active">0</div>
+        <div class="tile-foot">
+          <span>澄清 <strong id="bd-clarify">0</strong></span>
+          <span>调研 <strong id="bd-researching">0</strong></span>
+          <span>研发 <strong id="bd-developing">0</strong></span>
+        </div>
+      </div>
+
+      <div class="metro-tile tile-archived clickable" onclick="quickFilterStatus('已归档')">
+        <div class="tile-head">
+          <span class="tile-title">已归档结论</span>
+          <span class="tile-hint">Closed</span>
+        </div>
+        <div class="tile-kpi" id="kpi-archived">0</div>
+        <div class="tile-foot">
+          <span>已交付 <strong id="bd-delivered">0</strong></span>
+          <span>异常终止 <strong id="bd-failed">0</strong></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Row 2: Metro Controls Bar (URL-synced) -->
+    <section class="controls-bar" aria-label="筛选控件">
+      <input id="f-q" class="ctrl-input ctrl-search" type="search" placeholder="搜索项目编号（SA-YYYYMMDD-NNN）或项目名称..." />
+      <div class="ctrl-date-group">
+        <div class="date-pills" id="date-pills" role="group" aria-label="快捷日期筛选"></div>
+
+        <div class="metro-cal" id="metro-cal">
+          <button type="button" class="metro-cal-btn" id="metro-cal-btn" aria-haspopup="dialog" aria-expanded="false">
+            <span class="metro-dd-label" id="metro-cal-label">日期：全部</span>
+            <svg class="metro-cal-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <rect x="1.5" y="2.5" width="13" height="12" fill="none" stroke="#4a5568" stroke-width="1.4"/>
+              <line x1="1.5" y1="6.2" x2="14.5" y2="6.2" stroke="#4a5568" stroke-width="1.3"/>
+              <line x1="5" y1="1" x2="5" y2="4" stroke="#4a5568" stroke-width="1.4"/>
+              <line x1="11" y1="1" x2="11" y2="4" stroke="#4a5568" stroke-width="1.4"/>
+            </svg>
+          </button>
+          <div class="metro-cal-pop" id="metro-cal-pop" role="dialog" aria-label="日期选择">
+            <div class="metro-cal-head">
+              <div class="metro-cal-nav">
+                <button type="button" class="metro-cal-navbtn" id="cal-prev-year" title="前一年" aria-label="前一年">
+                  <svg width="14" height="14" viewBox="0 0 14 14"><path d="M7.5 3L3.5 7l4 4M11 3L7 7l4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/></svg>
+                </button>
+                <button type="button" class="metro-cal-navbtn" id="cal-prev-month" title="前一月" aria-label="前一月">
+                  <svg width="14" height="14" viewBox="0 0 14 14"><path d="M9 3L5 7l4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/></svg>
+                </button>
+              </div>
+              <span class="metro-cal-ym" id="cal-ym"></span>
+              <div class="metro-cal-nav">
+                <button type="button" class="metro-cal-navbtn" id="cal-next-month" title="后一月" aria-label="后一月">
+                  <svg width="14" height="14" viewBox="0 0 14 14"><path d="M5 3l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/></svg>
+                </button>
+                <button type="button" class="metro-cal-navbtn" id="cal-next-year" title="后一年" aria-label="后一年">
+                  <svg width="14" height="14" viewBox="0 0 14 14"><path d="M3 3l4 4-4 4M6.5 3l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="metro-cal-grid">
+              <div class="metro-cal-weekdays">
+                <span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span>
+              </div>
+              <div class="metro-cal-days" id="cal-days"></div>
+            </div>
+            <div class="metro-cal-foot">
+              <button type="button" class="metro-cal-footbtn" id="cal-today">今天</button>
+              <button type="button" class="metro-cal-footbtn" id="cal-all">全部日期</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="metro-dd metro-dd-status" id="dd-status" data-value="">
+        <button type="button" class="metro-dd-btn" aria-haspopup="listbox" aria-expanded="false">
+          <span class="metro-dd-label">全部状态</span>
+          <svg class="metro-dd-caret" viewBox="0 0 10 6" aria-hidden="true">
+            <path d="M1 1l4 4 4-4" fill="none" stroke="#4a5568" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter"/>
+          </svg>
+        </button>
+        <div class="metro-dd-menu" role="listbox">
+          <button type="button" class="metro-dd-opt selected" role="option" data-val="">全部状态</button>
+          <div class="metro-dd-group">按状态分组</div>
+          <button type="button" class="metro-dd-opt" role="option" data-val="待验收">待验收（全部）</button>
+          <button type="button" class="metro-dd-opt" role="option" data-val="进行中">进行中（全部）</button>
+          <button type="button" class="metro-dd-opt" role="option" data-val="已交付">已交付（全部）</button>
+          <button type="button" class="metro-dd-opt" role="option" data-val="异常">异常（全部）</button>
+          <button type="button" class="metro-dd-opt" role="option" data-val="已归档">已归档（全部）</button>
+          <div class="metro-dd-group">精确状态（9 态）</div>
+          <button type="button" class="metro-dd-opt" role="option" data-val="等待澄清">等待澄清</button>
+          <button type="button" class="metro-dd-opt" role="option" data-val="调研中">调研中</button>
+          <button type="button" class="metro-dd-opt" role="option" data-val="调研待验收">调研待验收</button>
+          <button type="button" class="metro-dd-opt" role="option" data-val="调研成功">调研成功</button>
+          <button type="button" class="metro-dd-opt" role="option" data-val="调研失败">调研失败</button>
+          <button type="button" class="metro-dd-opt" role="option" data-val="研发中">研发中</button>
+          <button type="button" class="metro-dd-opt" role="option" data-val="研发待验收">研发待验收</button>
+          <button type="button" class="metro-dd-opt" role="option" data-val="研发成功">研发成功</button>
+          <button type="button" class="metro-dd-opt" role="option" data-val="研发失败">研发失败</button>
+        </div>
+      </div>
+
+      <div class="ctrl-count" id="filtered-count">显示 <strong>0</strong> / 0 项</div>
+      <button id="btn-reset" class="btn-metro" type="button">重置</button>
+    </section>
+
+    <!-- Row 3: 5-Column Metro Task Table -->
+    <section class="table-panel" aria-label="任务列表">
       <table>
         <thead>
           <tr>
-            <th>项目名称与飞书直达</th>
-            <th>启动日期</th>
-            <th>启动时间</th>
-            <th>当前状态</th>
-            <th>验收操作</th>
-            <th>流程进度（调研 → 研发）</th>
+            <th style="width:34%">项目与关联产物</th>
+            <th style="width:11%">启动时间</th>
+            <th style="width:10%">当前状态</th>
+            <th style="width:27%">执行流水线</th>
+            <th style="width:18%">验收操作</th>
           </tr>
         </thead>
         <tbody id="tbody">
-          <tr><td colspan="6" class="empty">正在加载项目列表...</td></tr>
+          <tr><td colspan="5" class="empty-row">正在加载项目数据...</td></tr>
         </tbody>
       </table>
+    </section>
+  </main>
+
+  <!-- Metro Action Modal -->
+  <div class="modal-backdrop" id="modal">
+    <div class="modal-box">
+      <h3 class="modal-title" id="modal-title">确认操作</h3>
+      <p class="modal-desc" id="modal-desc"></p>
+      <textarea id="modal-input" class="modal-textarea" placeholder=""></textarea>
+      <div class="modal-actions">
+        <button type="button" class="btn-metro" id="modal-cancel">取消</button>
+        <button type="button" class="btn-metro primary" id="modal-submit">确认执行</button>
+      </div>
     </div>
   </div>
 
+  <div class="toast" id="toast"></div>
+
   <script>
     const BASE = ${JSON.stringify(bp)};
-    const elDate = document.getElementById('f-date');
     const elQ = document.getElementById('f-q');
-    const elStatus = document.getElementById('f-status');
     const elBody = document.getElementById('tbody');
-    const elStats = document.getElementById('stats');
+    const elCount = document.getElementById('filtered-count');
+    const elToast = document.getElementById('toast');
 
-    function initFromUrl() {
-      const p = new URLSearchParams(location.search);
-      elDate.value = p.get('date') || '';
-      elQ.value = p.get('q') || '';
-      elStatus.value = p.get('status') || '';
+    function closeAllPopovers(exceptEl) {
+      document.querySelectorAll('.metro-dd.open').forEach(el => {
+        if (el !== exceptEl) {
+          el.classList.remove('open');
+          el.querySelector('.metro-dd-btn')?.setAttribute('aria-expanded', 'false');
+        }
+      });
+      const calRoot = document.getElementById('metro-cal');
+      if (calRoot && calRoot !== exceptEl) {
+        calRoot.classList.remove('open');
+        document.getElementById('metro-cal-btn')?.setAttribute('aria-expanded', 'false');
+      }
     }
 
-    function syncUrl() {
-      const p = new URLSearchParams();
-      if (elDate.value) p.set('date', elDate.value);
-      if (elQ.value.trim()) p.set('q', elQ.value.trim());
-      if (elStatus.value) p.set('status', elStatus.value);
-      const qs = p.toString();
-      history.replaceState(null, '', location.pathname + (qs ? '?' + qs : ''));
+    function formatLocalDateOffset(daysAgo) {
+      const d = new Date();
+      d.setHours(0, 0, 0, 0);
+      d.setDate(d.getDate() - daysAgo);
+      const pad = (n) => String(n).padStart(2, '0');
+      return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+    }
+
+    // Flat Metro quick-date buttons: 全部、今天、昨天（MM-DD）、MM-DD、MM-DD、MM-DD
+    const datePillItems = [
+      { val: 'all', label: '全部' },
+      { val: formatLocalDateOffset(0), label: '今天' },
+      { val: formatLocalDateOffset(1), label: '昨天（' + formatLocalDateOffset(1).slice(5) + '）' },
+      { val: formatLocalDateOffset(2), label: formatLocalDateOffset(2).slice(5) },
+      { val: formatLocalDateOffset(3), label: formatLocalDateOffset(3).slice(5) },
+      { val: formatLocalDateOffset(4), label: formatLocalDateOffset(4).slice(5) },
+    ];
+    const elDatePills = document.getElementById('date-pills');
+    elDatePills.innerHTML = datePillItems.map((it, i) =>
+      '<button type="button" class="date-pill-btn' + (i === 0 ? ' active' : '') +
+      '" data-val="' + it.val + '">' + it.label + '</button>'
+    ).join('');
+    const datePillBtns = Array.from(elDatePills.querySelectorAll('.date-pill-btn'));
+
+    function syncDatePills(dateVal) {
+      const targetVal = dateVal || 'all';
+      datePillBtns.forEach(b => b.classList.toggle('active', b.dataset.val === targetVal));
+    }
+
+    function createMetroDropdown(rootId, onChange) {
+      const root = document.getElementById(rootId);
+      const btn = root.querySelector('.metro-dd-btn');
+      const labelEl = root.querySelector('.metro-dd-label');
+      const opts = Array.from(root.querySelectorAll('.metro-dd-opt'));
+      let value = root.dataset.value || '';
+
+      function close() {
+        root.classList.remove('open');
+        btn.setAttribute('aria-expanded', 'false');
+      }
+      function open() {
+        closeAllPopovers(root);
+        root.classList.add('open');
+        btn.setAttribute('aria-expanded', 'true');
+      }
+      function setValue(nextVal, emit, customLabel) {
+        const match = opts.find(o => o.dataset.val === nextVal);
+        if (match) {
+          value = match.dataset.val;
+          root.dataset.value = value;
+          opts.forEach(o => o.classList.toggle('selected', o === match));
+          labelEl.textContent = match.textContent;
+        } else if (customLabel) {
+          value = nextVal;
+          root.dataset.value = value;
+          opts.forEach(o => o.classList.remove('selected'));
+          labelEl.textContent = customLabel;
+        } else {
+          value = opts[0] ? opts[0].dataset.val : '';
+          root.dataset.value = value;
+          opts.forEach((o, i) => o.classList.toggle('selected', i === 0));
+          if (opts[0]) labelEl.textContent = opts[0].textContent;
+        }
+        if (emit && onChange) onChange(value);
+      }
+
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (root.classList.contains('open')) close(); else open();
+      });
+      btn.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          open();
+          const sel = root.querySelector('.metro-dd-opt.selected') || opts[0];
+          sel?.focus();
+        } else if (e.key === 'Escape') {
+          close();
+        }
+      });
+      opts.forEach((opt, idx) => {
+        opt.addEventListener('click', (e) => {
+          e.stopPropagation();
+          setValue(opt.dataset.val, true);
+          close();
+          btn.focus();
+        });
+        opt.addEventListener('keydown', (e) => {
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            opts[(idx + 1) % opts.length]?.focus();
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            opts[(idx - 1 + opts.length) % opts.length]?.focus();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            close();
+            btn.focus();
+          } else if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            setValue(opt.dataset.val, true);
+            close();
+            btn.focus();
+          }
+        });
+      });
+
+      return {
+        get value() { return value; },
+        set value(v) { setValue(v, false); },
+        setCustom(v, label) { setValue(v, false, label); },
+        close,
+      };
+    }
+
+    document.addEventListener('click', () => closeAllPopovers(null));
+
+    function createMetroCalendar(onChange) {
+      const root = document.getElementById('metro-cal');
+      const btn = document.getElementById('metro-cal-btn');
+      const labelEl = document.getElementById('metro-cal-label');
+      const pop = document.getElementById('metro-cal-pop');
+      const ymEl = document.getElementById('cal-ym');
+      const daysEl = document.getElementById('cal-days');
+
+      const now = new Date();
+      let viewYear = now.getFullYear();
+      let viewMonth = now.getMonth(); // 0..11
+      let selectedDate = ''; // YYYY-MM-DD or ''
+
+      function pad(n) { return String(n).padStart(2, '0'); }
+      function fmtDate(y, m, d) { return y + '-' + pad(m + 1) + '-' + pad(d); }
+
+      function updateLabel() {
+        labelEl.textContent = selectedDate ? ('日期：' + selectedDate) : '日期：全部';
+      }
+
+      function renderMonth() {
+        ymEl.textContent = viewYear + '年 ' + pad(viewMonth + 1) + '月';
+        const todayStr = formatLocalDateOffset(0);
+        const firstDay = new Date(viewYear, viewMonth, 1).getDay(); // 0=Sun
+        const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
+        const prevMonthLast = new Date(viewYear, viewMonth, 0).getDate();
+
+        const cells = [];
+        for (let i = firstDay - 1; i >= 0; i--) {
+          const d = prevMonthLast - i;
+          const dt = new Date(viewYear, viewMonth - 1, d);
+          cells.push({ y: dt.getFullYear(), m: dt.getMonth(), d: dt.getDate(), other: true });
+        }
+        for (let d = 1; d <= daysInMonth; d++) {
+          cells.push({ y: viewYear, m: viewMonth, d, other: false });
+        }
+        while (cells.length < 42) {
+          const nextIdx = cells.length - (firstDay + daysInMonth) + 1;
+          const dt = new Date(viewYear, viewMonth + 1, nextIdx);
+          cells.push({ y: dt.getFullYear(), m: dt.getMonth(), d: dt.getDate(), other: true });
+        }
+
+        daysEl.innerHTML = cells.map(c => {
+          const val = fmtDate(c.y, c.m, c.d);
+          const cls = ['metro-cal-day'];
+          if (c.other) cls.push('other-month');
+          if (val === todayStr) cls.push('is-today');
+          if (val === selectedDate) cls.push('selected');
+          return '<button type="button" class="' + cls.join(' ') + '" data-date="' + val + '">' + c.d + '</button>';
+        }).join('');
+
+        daysEl.querySelectorAll('.metro-cal-day').forEach(el => {
+          el.addEventListener('click', (e) => {
+            e.stopPropagation();
+            setDate(el.dataset.date, true);
+            close();
+          });
+        });
+      }
+
+      function open() {
+        closeAllPopovers(root);
+        if (selectedDate) {
+          const parts = selectedDate.split('-').map(Number);
+          if (parts.length === 3 && !Number.isNaN(parts[0])) {
+            viewYear = parts[0];
+            viewMonth = parts[1] - 1;
+          }
+        } else {
+          const t = new Date();
+          viewYear = t.getFullYear();
+          viewMonth = t.getMonth();
+        }
+        renderMonth();
+        root.classList.add('open');
+        btn.setAttribute('aria-expanded', 'true');
+      }
+
+      function close() {
+        root.classList.remove('open');
+        btn.setAttribute('aria-expanded', 'false');
+      }
+
+      function setDate(val, emit) {
+        selectedDate = val || '';
+        updateLabel();
+        if (emit && onChange) onChange(selectedDate);
+      }
+
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (root.classList.contains('open')) close(); else open();
+      });
+      pop.addEventListener('click', (e) => e.stopPropagation());
+
+      document.getElementById('cal-prev-year').addEventListener('click', () => { viewYear -= 1; renderMonth(); });
+      document.getElementById('cal-next-year').addEventListener('click', () => { viewYear += 1; renderMonth(); });
+      document.getElementById('cal-prev-month').addEventListener('click', () => {
+        viewMonth -= 1;
+        if (viewMonth < 0) { viewMonth = 11; viewYear -= 1; }
+        renderMonth();
+      });
+      document.getElementById('cal-next-month').addEventListener('click', () => {
+        viewMonth += 1;
+        if (viewMonth > 11) { viewMonth = 0; viewYear += 1; }
+        renderMonth();
+      });
+      document.getElementById('cal-today').addEventListener('click', () => {
+        setDate(formatLocalDateOffset(0), true);
+        close();
+      });
+      document.getElementById('cal-all').addEventListener('click', () => {
+        setDate('', true);
+        close();
+      });
+
+      updateLabel();
+      return {
+        get value() { return selectedDate; },
+        set value(v) { setDate(v, false); },
+        close,
+      };
+    }
+
+    const elDate = createMetroCalendar((dateVal) => {
+      syncDatePills(dateVal);
+      loadProjects();
+    });
+    datePillBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const v = btn.dataset.val;
+        elDate.value = v === 'all' ? '' : v;
+        syncDatePills(elDate.value);
+        loadProjects();
+      });
+    });
+    const elStatus = createMetroDropdown('dd-status', () => {
+      loadProjects();
+    });
+
+    let toastTimer = null;
+    function showToast(msg, kind) {
+      elToast.textContent = msg;
+      elToast.className = 'toast show ' + (kind || '');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { elToast.className = 'toast'; }, 2800);
     }
 
     function esc(s) {
       return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
 
-    async function copyRunId(id) {
-      try { await navigator.clipboard.writeText(id); alert('已复制编号: ' + id); } catch {}
+    function initFromUrl() {
+      const p = new URLSearchParams(location.search);
+      elQ.value = p.get('q') || '';
+      elStatus.value = p.get('status') || '';
+      const dateParam = p.get('date') || '';
+      elDate.value = dateParam;
+      syncDatePills(dateParam);
     }
-    window.copyRunId = copyRunId;
 
-    async function decide(runId, decision) {
-      let feedback = '';
-      if (decision === 'rework') {
-        feedback = prompt('请输入继续修改 / 打回返工意见：') || '';
-        if (!feedback.trim()) return;
-      } else if (decision === 'fail') {
-        if (!confirm('确认将任务 ' + runId + ' 标记为失败？')) return;
-      }
-      const res = await fetch(BASE + '/api/dashboard/projects/' + encodeURIComponent(runId) + '/decision', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ decision, feedback })
-      });
-      if (!res.ok) {
-        alert('操作失败: HTTP ' + res.status);
-      }
-      await loadProjects();
+    function syncUrl() {
+      const p = new URLSearchParams();
+      if (elQ.value.trim()) p.set('q', elQ.value.trim());
+      if (elDate.value) p.set('date', elDate.value);
+      if (elStatus.value) p.set('status', elStatus.value);
+      const qs = p.toString();
+      history.replaceState(null, '', location.pathname + (qs ? '?' + qs : ''));
     }
-    window.decide = decide;
+
+    window.quickFilterStatus = function(statusVal) {
+      elStatus.value = elStatus.value === statusVal ? '' : statusVal;
+      loadProjects();
+    };
+
+    window.copyRunId = async function(runId, btn) {
+      try {
+        await navigator.clipboard.writeText(runId);
+        const orig = btn.textContent;
+        btn.textContent = '已复制';
+        btn.classList.add('copied');
+        showToast('已复制编号 ' + runId, 'ok');
+        setTimeout(() => { btn.textContent = orig; btn.classList.remove('copied'); }, 1500);
+      } catch {
+        showToast('复制失败，请手动选中复制', 'err');
+      }
+    };
+
+    window.openFeishu = async function(runId, target, btn) {
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '定位中...';
+      try {
+        const res = await fetch(BASE + '/api/dashboard/projects/' + encodeURIComponent(runId) + '/open-feishu', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ target })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.url) {
+          showToast(data.error || data.diagnostic || '无法定位飞书会话', 'err');
+          return;
+        }
+        window.open(data.url, '_blank', 'noopener');
+        showToast(data.source === 'lark_cli' ? '已通过 lark-cli 定位并打开飞书' : '已打开飞书会话', 'ok');
+      } catch (e) {
+        showToast('调用 lark-cli 定位失败', 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    };
+
+    // Metro modal workflow
+    const modal = document.getElementById('modal');
+    const modalTitle = document.getElementById('modal-title');
+    const modalDesc = document.getElementById('modal-desc');
+    const modalInput = document.getElementById('modal-input');
+    const modalSubmit = document.getElementById('modal-submit');
+    let pendingAction = null;
+
+    function openModal(opts) {
+      pendingAction = opts;
+      modalTitle.textContent = opts.title;
+      modalDesc.textContent = opts.desc;
+      modalInput.value = '';
+      modalInput.placeholder = opts.placeholder || '';
+      modalInput.style.display = opts.showInput ? 'block' : 'none';
+      modal.classList.add('open');
+      if (opts.showInput) modalInput.focus();
+    }
+
+    document.getElementById('modal-cancel').addEventListener('click', () => {
+      modal.classList.remove('open');
+      pendingAction = null;
+    });
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) { modal.classList.remove('open'); pendingAction = null; }
+    });
+    modalSubmit.addEventListener('click', async () => {
+      if (!pendingAction) return;
+      const act = pendingAction;
+      const val = modalInput.value.trim();
+      if (act.requireInput && !val) {
+        showToast('请先填写说明信息', 'err');
+        return;
+      }
+      modal.classList.remove('open');
+      pendingAction = null;
+      await submitDecision(act.runId, act.decision, act.inputMode === 'repo' ? { repoUrl: val, feedback: val } : { feedback: val });
+    });
+
+    window.triggerAction = function(runId, decision, label, needsInput, confirmText) {
+      if (needsInput === 'feedback') {
+        openModal({
+          runId,
+          decision,
+          title: label + ' · ' + runId,
+          desc: '请填写具体修改意见或重开原因，系统将立即驱动对应角色继续执行：',
+          placeholder: '例如：请补充高并发压测指标与回滚方案...',
+          showInput: true,
+          requireInput: decision === 'rework',
+          inputMode: 'feedback',
+        });
+        return;
+      }
+      if (needsInput === 'repo') {
+        openModal({
+          runId,
+          decision,
+          title: '启动研发 · ' + runId,
+          desc: '可选填目标代码仓库（如 owner/repo 或 Git URL；若任务已有仓库可留空直接启动）：',
+          placeholder: '例如：windless0530/super-agent',
+          showInput: true,
+          requireInput: false,
+          inputMode: 'repo',
+        });
+        return;
+      }
+      if (confirmText) {
+        openModal({
+          runId,
+          decision,
+          title: label + ' · ' + runId,
+          desc: confirmText,
+          showInput: false,
+          requireInput: false,
+        });
+        return;
+      }
+      void submitDecision(runId, decision, {});
+    };
+
+    async function submitDecision(runId, decision, extra) {
+      try {
+        const res = await fetch(BASE + '/api/dashboard/projects/' + encodeURIComponent(runId) + '/decision', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ decision, ...extra })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.error || ('操作失败 HTTP ' + res.status), 'err');
+          return;
+        }
+        showToast('操作已生效：' + runId + ' → ' + (data.project?.status || ''), 'ok');
+        await loadProjects();
+      } catch {
+        showToast('网络请求失败', 'err');
+      }
+    }
+
+    function renderSummary(s) {
+      const total = s.total || 0;
+      document.getElementById('kpi-total').textContent = total;
+      document.getElementById('dist-delivered').textContent = s.delivered;
+      document.getElementById('dist-pending').textContent = s.pendingAcceptance;
+      document.getElementById('dist-active').textContent = s.active;
+      document.getElementById('dist-failed').textContent = s.failed;
+
+      const pct = (v) => total > 0 ? ((v / total) * 100).toFixed(2) + '%' : '0%';
+      document.getElementById('seg-delivered').style.width = pct(s.delivered);
+      document.getElementById('seg-pending').style.width = pct(s.pendingAcceptance);
+      document.getElementById('seg-active').style.width = pct(s.active);
+      document.getElementById('seg-failed').style.width = pct(s.failed);
+
+      document.getElementById('kpi-pending').textContent = s.pendingAcceptance;
+      document.getElementById('bd-res-pending').textContent = s.breakdown.researchPending;
+      document.getElementById('bd-dev-pending').textContent = s.breakdown.devPending;
+
+      document.getElementById('kpi-active').textContent = s.active;
+      document.getElementById('bd-clarify').textContent = s.breakdown.waitingClarify;
+      document.getElementById('bd-researching').textContent = s.breakdown.researching;
+      document.getElementById('bd-developing').textContent = s.breakdown.developing;
+
+      document.getElementById('kpi-archived').textContent = s.archived;
+      document.getElementById('bd-delivered').textContent = s.delivered;
+      document.getElementById('bd-failed').textContent = s.failed;
+    }
 
     async function loadProjects() {
       syncUrl();
       const p = new URLSearchParams();
-      if (elDate.value) p.set('date', elDate.value);
       if (elQ.value.trim()) p.set('q', elQ.value.trim());
+      if (elDate.value) p.set('date', elDate.value);
       if (elStatus.value) p.set('status', elStatus.value);
 
       const res = await fetch(BASE + '/api/dashboard/projects' + (p.toString() ? '?' + p.toString() : ''));
       const data = await res.json();
+
+      if (data.summary) renderSummary(data.summary);
+      document.getElementById('tel-rss').textContent = (data.memoryRssMb ?? '--') + ' MB';
+      document.getElementById('tel-bots').textContent = (data.botsOnline ?? '--') + ' / ' + (data.botsTotal ?? 6);
+
       const items = data.projects || [];
-      elStats.textContent = '共 ' + items.length + ' 个项目 · RSS ' + (data.memoryRssMb || '-') + ' MB';
+      elCount.innerHTML = '显示 <strong>' + items.length + '</strong> / ' + (data.totalCount ?? items.length) + ' 项';
 
       if (items.length === 0) {
-        elBody.innerHTML = '<tr><td colspan="6" class="empty">暂无符合条件的项目</td></tr>';
+        elBody.innerHTML = '<tr><td colspan="5" class="empty-row">当前筛选条件下暂无匹配项目</td></tr>';
         return;
       }
 
       elBody.innerHTML = items.map(item => {
-        const links = [];
-        if (item.previewUrl) links.push('<a class="pill-link preview" target="_blank" href="' + esc(item.previewUrl) + '">🚀 体验环境</a>');
-        if (item.researchDocUrl) links.push('<a class="pill-link" target="_blank" href="' + esc(item.researchDocUrl) + '">📄 方案文档</a>');
-        if (item.specDocUrl) links.push('<a class="pill-link" target="_blank" href="' + esc(item.specDocUrl) + '">📄 Spec文档</a>');
-        if (item.acceptanceDocUrl) links.push('<a class="pill-link" target="_blank" href="' + esc(item.acceptanceDocUrl) + '">📄 验收文档</a>');
-        if (item.threadALink) links.push('<a class="pill-link" target="_blank" href="' + esc(item.threadALink) + '">💬 追问先知</a>');
-        if (item.workerGroupLink) links.push('<a class="pill-link" target="_blank" href="' + esc(item.workerGroupLink) + '">👥 进飞书群</a>');
+        const artifacts = [];
+        if (item.previewUrl) {
+          artifacts.push('<a class="art-btn preview" target="_blank" rel="noopener" href="' + esc(item.previewUrl) + '">体验环境</a>');
+        }
+        if (item.specDocUrl) {
+          artifacts.push('<a class="art-btn" target="_blank" rel="noopener" href="' + esc(item.specDocUrl) + '">Spec</a>');
+        }
+        if (item.researchDocUrl) {
+          artifacts.push('<a class="art-btn" target="_blank" rel="noopener" href="' + esc(item.researchDocUrl) + '">方案</a>');
+        }
+        if (item.acceptanceDocUrl) {
+          artifacts.push('<a class="art-btn" target="_blank" rel="noopener" href="' + esc(item.acceptanceDocUrl) + '">验收报告</a>');
+        }
+        if (item.hasThreadA) {
+          artifacts.push('<button type="button" class="art-btn feishu" onclick="openFeishu(\\'' + esc(item.runId) + '\\',\\'thread\\',this)">追问先知</button>');
+        }
+        if (item.hasWorkerGroup) {
+          artifacts.push('<button type="button" class="art-btn feishu" onclick="openFeishu(\\'' + esc(item.runId) + '\\',\\'group\\',this)">跟进群</button>');
+        }
 
-        const disabled = item.canAccept ? '' : 'disabled';
-        const steps = (item.progressNodes || []).map((n, idx) =>
-          (idx > 0 ? '<span class="arrow">→</span>' : '') +
-          '<span class="step ' + esc(n.state) + '"><span class="dot"></span>' + esc(n.label) + '</span>'
+        const pipeHtml = (item.progressNodes || []).map((n, idx) =>
+          (idx > 0 ? '<span class="pipe-arrow">→</span>' : '') +
+          '<span class="pipe-node ' + esc(n.state) + '"><span class="pipe-sq"></span>' + esc(n.label) + '</span>'
+        ).join('');
+
+        const actionsHtml = (item.actions || []).map(a =>
+          '<button type="button" class="act-btn ' + esc(a.tone) + '" onclick="triggerAction(\\'' +
+          esc(item.runId) + '\\',\\'' + esc(a.decision) + '\\',\\'' + esc(a.label) + '\\',\\'' +
+          esc(a.needsInput || '') + '\\',\\'' + esc(a.confirmText || '') + '\\')">' + esc(a.label) + '</button>'
         ).join('');
 
         return '<tr>' +
-          '<td><div class="proj-title">' + esc(item.projectName) + '</div>' +
-            '<div><span class="run-chip" onclick="copyRunId(\\'' + esc(item.runId) + '\\')" title="点击复制">' + esc(item.runId) + ' 📋</span></div>' +
-            '<div class="links">' + links.join('') + '</div></td>' +
-          '<td>' + esc(item.startDate) + '</td>' +
-          '<td>' + esc(item.startTime) + '</td>' +
-          '<td><span class="badge st-' + esc(item.status) + '">' + esc(item.status) + '</span></td>' +
-          '<td><div class="actions">' +
-            '<button class="btn btn-approve" ' + disabled + ' onclick="decide(\\'' + esc(item.runId) + '\\',\\'approve\\')">验收通过</button>' +
-            '<button class="btn btn-rework" ' + disabled + ' onclick="decide(\\'' + esc(item.runId) + '\\',\\'rework\\')">继续修改·打回返工</button>' +
-            '<button class="btn btn-fail" ' + disabled + ' onclick="decide(\\'' + esc(item.runId) + '\\',\\'fail\\')">标记失败</button>' +
-          '</div></td>' +
-          '<td><div class="stepper">' + steps + '</div></td>' +
+          '<td>' +
+            '<div class="proj-top">' +
+              '<span class="run-id-group"><span class="run-id-text">' + esc(item.runId) + '</span><button type="button" class="btn-copy" onclick="copyRunId(\\'' + esc(item.runId) + '\\',this)">复制</button></span>' +
+              '<span class="proj-name">' + esc(item.projectName) + '</span>' +
+            '</div>' +
+            (artifacts.length > 0 ? '<div class="artifact-row">' + artifacts.join('') + '</div>' : '') +
+          '</td>' +
+          '<td><div class="time-date">' + esc(item.startDate) + '</div><div class="time-clock">' + esc(item.startTime) + '</div></td>' +
+          '<td><span class="status-tag st-' + esc(item.status) + '">' + esc(item.status) + '</span></td>' +
+          '<td><div class="pipeline">' + pipeHtml + '</div></td>' +
+          '<td><div class="action-group">' + actionsHtml + '</div></td>' +
         '</tr>';
       }).join('');
     }
 
-    elDate.addEventListener('change', loadProjects);
-    elStatus.addEventListener('change', loadProjects);
-    elQ.addEventListener('keydown', e => { if (e.key === 'Enter') loadProjects(); });
-    document.getElementById('btn-refresh').addEventListener('click', loadProjects);
+    let searchDebounce = null;
+    elQ.addEventListener('input', () => {
+      clearTimeout(searchDebounce);
+      searchDebounce = setTimeout(loadProjects, 220);
+    });
+    elQ.addEventListener('keydown', (e) => { if (e.key === 'Enter') loadProjects(); });
     document.getElementById('btn-reset').addEventListener('click', () => {
-      elDate.value = ''; elQ.value = ''; elStatus.value = '';
+      elQ.value = '';
+      elDate.value = '';
+      syncDatePills('');
+      elStatus.value = '';
       loadProjects();
     });
 
+    function updateLiveClock() {
+      const el = document.getElementById('hero-clock');
+      if (!el) return;
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      const tzName = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local';
+      const offsetMin = -now.getTimezoneOffset();
+      const sign = offsetMin >= 0 ? '+' : '-';
+      const absMin = Math.abs(offsetMin);
+      const utcOffset = 'UTC' + sign + pad(Math.floor(absMin / 60)) + ':' + pad(absMin % 60);
+      const dateTime =
+        now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate()) + ' ' +
+        pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds());
+      el.textContent = tzName + ' (' + utcOffset + ') · ' + dateTime;
+    }
+
+    updateLiveClock();
+    setInterval(updateLiveClock, 1000);
     initFromUrl();
     loadProjects();
     setInterval(loadProjects, 15000);
