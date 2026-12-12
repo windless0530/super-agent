@@ -1126,60 +1126,89 @@ export function renderDashboardHtml(basePath: string): string {
       color: #9e0b18;
     }
 
-    /* Col 4: 4-Step Execution Pipeline */
+    /* Col 4: 4-Step Connected Checkbox Pipeline (Zero-Gap Metro Chain) */
     .pipeline {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(64px, 1fr));
+      gap: 0;
+      align-items: start;
+      width: 100%;
+      min-width: 264px;
+    }
+    .pipe-step {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      min-width: 0;
+    }
+    .pipe-track {
       display: flex;
       align-items: center;
-      gap: 4px;
-      flex-wrap: nowrap;
+      width: 100%;
+      height: 18px;
+      gap: 0;
     }
-    .pipe-node {
+    .pipe-seg {
+      flex: 1 1 0;
+      height: 2px;
+      margin: 0;
+      padding: 0;
+      background: #cfd7e3;
+    }
+    .pipe-seg.empty { background: transparent; }
+    .pipe-seg.done { background: var(--accent-green); }
+    .pipe-seg.failed { background: var(--accent-red); }
+    .pipe-box {
+      width: 18px;
+      height: 18px;
+      flex: 0 0 18px;
+      margin: 0;
+      border: 2px solid #c2cbd9;
+      background: #ffffff;
+      color: var(--ink-muted);
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      padding: 5px 9px;
-      font-size: 12px;
-      font-weight: 600;
-      white-space: nowrap;
-      border: 1px solid var(--border);
-      background: var(--bg-subtle);
-      color: var(--ink-muted);
+      justify-content: center;
     }
-    .pipe-sq {
-      width: 7px;
-      height: 7px;
-      background: #c5cedb;
-      flex-shrink: 0;
+    .pipe-box svg {
+      width: 10px;
+      height: 10px;
+      display: block;
     }
-    .pipe-node.done {
-      border-color: #b7dfb7;
-      background: var(--accent-green-bg);
-      color: #0b5c0b;
+    .pipe-step.done .pipe-box {
+      border-color: var(--accent-green);
+      background: var(--accent-green);
+      color: #ffffff;
     }
-    .pipe-node.done .pipe-sq { background: var(--accent-green); }
-    .pipe-node.active {
+    .pipe-step.active .pipe-box {
       border-color: var(--accent-blue);
       background: var(--accent-blue-bg);
-      color: #005a9e;
+      color: var(--accent-blue);
     }
-    .pipe-node.active .pipe-sq { background: var(--accent-blue); }
-    .pipe-node.waiting {
-      border-color: #e6b87a;
+    .pipe-step.waiting .pipe-box {
+      border-color: var(--accent-amber);
       background: var(--accent-amber-bg);
-      color: #8a4700;
+      color: var(--accent-amber);
     }
-    .pipe-node.waiting .pipe-sq { background: var(--accent-amber); }
-    .pipe-node.failed {
-      border-color: #ebb0b5;
-      background: var(--accent-red-bg);
-      color: #9e0b18;
+    .pipe-step.failed .pipe-box {
+      border-color: var(--accent-red);
+      background: var(--accent-red);
+      color: #ffffff;
     }
-    .pipe-node.failed .pipe-sq { background: var(--accent-red); }
-    .pipe-arrow {
-      color: #adb8c9;
-      font-size: 12px;
-      user-select: none;
+    .pipe-label {
+      margin-top: 5px;
+      padding: 0 2px;
+      font-size: 11.5px;
+      font-weight: 600;
+      line-height: 1.2;
+      text-align: center;
+      white-space: nowrap;
+      color: var(--ink-muted);
     }
+    .pipe-step.done .pipe-label { color: #0b5c0b; }
+    .pipe-step.active .pipe-label { color: #005a9e; font-weight: 700; }
+    .pipe-step.waiting .pipe-label { color: #8a4700; font-weight: 700; }
+    .pipe-step.failed .pipe-label { color: #9e0b18; font-weight: 700; }
 
     /* Col 5: Contextual Acceptance Actions */
     .action-group {
@@ -2040,10 +2069,37 @@ export function renderDashboardHtml(basePath: string): string {
           artifacts.push('<button type="button" class="art-btn feishu" onclick="openFeishu(\\'' + esc(item.runId) + '\\',\\'group\\',this)">跟进群</button>');
         }
 
-        const pipeHtml = (item.progressNodes || []).map((n, idx) =>
-          (idx > 0 ? '<span class="pipe-arrow">→</span>' : '') +
-          '<span class="pipe-node ' + esc(n.state) + '"><span class="pipe-sq"></span>' + esc(n.label) + '</span>'
-        ).join('');
+        const pipeNodes = item.progressNodes || [];
+        const pipeIcon = (state) => {
+          if (state === 'done') {
+            return '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6.2L4.8 9L10 3.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/></svg>';
+          }
+          if (state === 'failed') {
+            return '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.6 2.6L9.4 9.4M9.4 2.6L2.6 9.4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"/></svg>';
+          }
+          if (state === 'active' || state === 'waiting') {
+            return '<svg viewBox="0 0 12 12" aria-hidden="true"><rect x="3" y="3" width="6" height="6" fill="currentColor"/></svg>';
+          }
+          return '';
+        };
+        const segState = (leftNode, rightNode) => {
+          if (!leftNode || !rightNode) return 'empty';
+          if (leftNode.state === 'failed' && rightNode.state === 'failed') return 'failed';
+          if (leftNode.state === 'done' && rightNode.state !== 'pending') return 'done';
+          return '';
+        };
+        const pipeHtml = pipeNodes.map((n, idx) => {
+          const leftCls = idx === 0 ? 'empty' : segState(pipeNodes[idx - 1], n);
+          const rightCls = idx === pipeNodes.length - 1 ? 'empty' : segState(n, pipeNodes[idx + 1]);
+          return '<div class="pipe-step ' + esc(n.state) + '">' +
+            '<div class="pipe-track">' +
+              '<span class="pipe-seg ' + leftCls + '"></span>' +
+              '<span class="pipe-box">' + pipeIcon(n.state) + '</span>' +
+              '<span class="pipe-seg ' + rightCls + '"></span>' +
+            '</div>' +
+            '<span class="pipe-label">' + esc(n.label) + '</span>' +
+          '</div>';
+        }).join('');
 
         const actionsHtml = (item.actions || []).map(a =>
           '<button type="button" class="act-btn ' + esc(a.tone) + '" onclick="triggerAction(\\'' +
