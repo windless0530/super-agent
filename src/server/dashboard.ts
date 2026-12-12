@@ -901,15 +901,17 @@ export function renderDashboardHtml(basePath: string): string {
     .date-pills {
       display: inline-flex;
       align-items: stretch;
-      border: 1px solid var(--border-strong);
-      background: #ffffff;
+      gap: 2px;
+      border-bottom: 1px solid var(--border);
+      background: transparent;
     }
     .date-pill-btn {
-      height: 34px;
+      height: 36px;
       padding: 0 11px;
       border: none;
-      border-right: 1px solid var(--border);
-      background: #ffffff;
+      border-bottom: 2px solid transparent;
+      margin-bottom: -1px;
+      background: transparent;
       color: var(--ink-secondary);
       font-family: inherit;
       font-size: 12px;
@@ -917,16 +919,22 @@ export function renderDashboardHtml(basePath: string): string {
       font-variant-numeric: tabular-nums;
       cursor: pointer;
       white-space: nowrap;
-      transition: background-color 0.1s ease, color 0.1s ease;
+      transition: color 0.12s ease, border-color 0.12s ease;
     }
-    .date-pill-btn:last-child { border-right: none; }
     .date-pill-btn:hover {
-      background: #edf4fc;
-      color: var(--accent-blue);
+      background: transparent;
+      color: var(--ink-primary);
+      border-bottom-color: var(--border-strong);
+    }
+    .date-pill-btn:focus-visible {
+      outline: 1px solid var(--accent-blue);
+      outline-offset: -2px;
     }
     .date-pill-btn.active {
-      background: var(--accent-blue);
-      color: #ffffff;
+      background: transparent;
+      color: var(--accent-blue);
+      font-weight: 700;
+      border-bottom-color: var(--accent-blue);
     }
     .ctrl-count {
       margin-left: auto;
