@@ -136,6 +136,7 @@ test("E2E HTTP Server: dashboard, SVG asset fallback, skills API, workflows, rep
     assert.equal(plannerSnap.status, "idle");
     assert.equal(plannerSnap.harness, "agy_cli");
     assert.equal(devSnap.harness, "claude_code");
+    assert.equal(devSnap.model, "glm-5.4");
     assert.ok(plannerSnap.externalIdentity?.feishuBot?.appId);
 
     const singleRes = await fetch(`${baseUrl}/api/agents/planner`);

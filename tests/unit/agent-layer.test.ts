@@ -30,10 +30,11 @@ import { Semaphore } from "../../src/runtime/semaphore.js";
 test("Config harness resolution supports default_harness, per-role roles.<role>.harness override, and legacy backend fallback", () => {
   const cfg = loadRuntimeConfig();
 
-  // From runtime.yaml: default_harness="agy_cli", developer overrides to "claude_code"
+  // From runtime.yaml: default_harness="agy_cli", developer overrides to "claude_code" + glm-5.4
   assert.equal(resolveRoleHarnessKind(cfg, "commander"), "agy_cli");
   assert.equal(resolveRoleHarnessKind(cfg, "planner"), "agy_cli");
   assert.equal(resolveRoleHarnessKind(cfg, "developer"), "claude_code");
+  assert.equal(cfg.models.roles.developer.model, "glm-5.4");
 
   // Switching default_harness updates roles without explicit harness, while developer override persists
   cfg.models.default_harness = "codex_cli";

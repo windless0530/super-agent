@@ -1,33 +1,68 @@
-# Super Agent (v2.0 — Personal Multi-Agent Collaboration Workbench)
+# Super Agent v2 — 个人多智能体协作工作台
 
-Zero-heavy-framework TypeScript ESM multi-agent workbench built on `node:http` and Node.js 22+ built-in `node:sqlite` (WAL), engineered for a **2 Core / 8 GB RAM** Ubuntu host with strict **≤ 2 GB RAM** runtime budget.
+> **整体技术方案与架构设计**：[Super Agent v2 整体技术方案与架构设计（飞书文档）](https://my.feishu.cn/docx/Pa2ndnpjjojIk3xoeazcizHXnYb) · [本地镜像](docs/architecture.md) · [飞书云文档工作台与协作规范](https://my.feishu.cn/docx/Vb9wdFXA7ohdICxZ51CcXkoUnMJ)
 
-## Architecture
+基于 Node.js 22+ 与 TypeScript ESM 构建的零重框架多智能体协作工作台（`node:http` + 内置 `node:sqlite` WAL），面向 **2 Core / 8 GB RAM** Ubuntu 宿主机设计，严格控制运行期内存 **≤ 2 GB**。
 
-- **Three-Layer Decoupled Core**:
-  - `AgentBackend / AgentLoop` (`src/backends/`, `src/runtime/`): Unified multi-harness abstraction supporting `agy_cli` (Gemini 4 Hydrogen / Neon / Carbon), `claude_cli` (short-lived Claude Code subprocesses with `~/.config/ai/*.json`), and `direct_http` (Anthropic/OpenAI SSE streaming with idle-timeout reset, hard timeout cap, length-truncation continuation, and base64 multimodal input).
-  - `SqliteStore` (`src/store/sqlite-store.ts`): 11 WAL-mode tables (`workflow_runs`, `arbitrations`, `inbox_events`, `outbox_messages`, `channel_bindings`, `document_bindings`, `comment_handled`, `pending_dev_setups`, `comment_edit_tasks`, `project_stage_reviews`, `pending_clarifications`) with atomic stage+outbox transactions and crash recovery.
-  - `FeishuChannel` (`src/channels/feishu/`): Single-process 6-Bot `@larksuiteoapi/node-sdk` WSClient long connection (`im.message.receive_v1` + `commander` `card.action.trigger` with 30s silent probe) + short-lived `lark-cli` document/whiteboard publishing (XML/Markdown auto-detection, `@./` `cwd` passthrough, in-place `--as user` media fallback on `99991672`, and per-document FIFO serial comment editing).
-- **Dual Collaboration Workflows** (`src/collaboration/`):
-  - **Research Workflow**: `planner ⇄ plan_reviewer` (≤ 3 rounds) with mandatory tool-trace hard-evidence audit, disk checkpoints, `OPEN-XX` extraction, and explicit `## 未决分歧` preservation when unresolved.
-  - **SARA 2-Phase Development Workflow**: `spec_writer ⇄ dev_reviewer` (frozen `spec-lock.md` SHA-256) → `developer ⇄ SelfTestHandoff Gate ⇄ dev_reviewer` → deterministic Git branch guard (`feat/<runId>`), auto-commit & push, and 4-element acceptance delivery injection.
-- **Zero-Dependency Web Dashboard** (`src/server/`):
-  - 6-column, 9-state project board with URL-synced filters (`?date=&q=&status=`), stage acceptance gate buttons, and built-in SVG fallback for `assets/web/banner.png` & `assets/web/favicon.png`.
+## 核心能力
 
-## Commands
+- **一等公民 Agent 三层抽象**（`src/agents/`、`src/runtime/`）
+  - **可插拔执行底座 `AgentHarness`**：仅暴露 `kind` 与 `execute(ctx)`，内置 `BuiltinLoopHarness`（进程内 `AgentLoop + LLMClient`）、`ClaudeCodeHarness`（`claude -p --output-format json`）、`CodexCliHarness`（`codex exec --json`）、`AgyCliHarness`（`agy -p --output-format stream-json`），并预留 `CloudRunnerHarness` 云端扩展位；支持在 [config/runtime.yaml](config/runtime.yaml) 通过 `models.default_harness` 与 `models.roles.<role>.harness` 灵活切换。
+  - **固定角色常驻单例 `Agent`**：进程内为 6 个角色维护常驻单例，不共享可变执行上下文；每次 `agent.run()` 动态创建隔离的 `sessionId`、独立 `ToolRegistry`、独立 `workspaceRoot` 与独立 `AbortController` 并登记在 `activeSessions` 中。
+  - **可观测与可控 `AgentRegistry`**：动态聚合 `idle` / `busy` / `degraded`（连续失败 ≥ 3 次触发、成功即清零）状态、累计 `totalRuns` / `failedRuns` / `totalUsage` 与 `lastError`，提供 `getSnapshot()`、`abort(sessionId)` / `abortAll()` 及 HTTP 控制接口（`GET /api/agents`、`POST /api/agents/:id/abort`）。
+- **双协作工作流**（`src/collaboration/`）
+  - **深度调研工作流**：`planner ⇄ plan_reviewer`（≤ 3 轮），内置零检索硬证据门禁、磁盘检查点、`OPEN-XX` 阻塞项提取与未决分歧保留。
+  - **SARA 双阶段研发工作流**：Phase 1 `spec_writer ⇄ dev_reviewer` 冻结 `spec-lock.md`（SHA-256）→ Phase 2 `developer ⇄ SelfTestHandoff 门禁 ⇄ dev_reviewer` → 确定性分支守卫（`feat/<runId>`）、自动提交推送与验收四要素注入。
+- **飞书 6-Bot 协同与统一云盘归档**（`src/channels/feishu/`）
+  - 单进程 6-Bot `WSClient` 长连接、秒级 `Get` 反应、非侵入澄清、话题 Worker 群与 Feed 标签归类、交互式验收卡片、单文档 FIFO 评论串行改稿。
+  - 统一归档至飞书云空间 `Super Agent Workspace`（`00-工作台与规范/` + `10-任务/YYYY-MM/`），文档标题统一为 `SA-YYYYMMDD-NNN | 方案/spec/验收 | <项目标题>`，自动幂等复用目录并补授 Owner `full_access` 权限。
+- **SQLite WAL 持久化与崩溃恢复**（`src/store/sqlite-store.ts`）
+  - 12 张核心与审计表，支持状态流转 + Outbox 原子事务、有序发信与重启自动恢复。
+- **零依赖 Web 项目看板**（`src/server/`）
+  - Microsoft Metro 风格 9 状态项目看板，支持 URL 同步筛选、人工验收闸门、飞书会话直达与内置 SVG 资产回退。
 
-```bash
-npm run typecheck
-npm run lint
-npm run build
-npm test
-npm run test:e2e
-npm start
+## 目录结构
+
+```text
+├── config/runtime.yaml       # 运行时与角色 Harness/模型配置（不含任何密钥）
+├── deploy/super-agent.service # systemd 常驻服务配置
+├── docs/architecture.md      # 整体技术方案与架构设计文档
+├── src/
+│   ├── agents/               # AgentHarness / Agent / AgentRegistry 三层核心
+│   ├── runtime/              # AgentLoop / LLMClient / ToolRegistry / ContextBudget / Semaphore
+│   ├── collaboration/        # ResearchWorkflow & DevelopmentOrchestrator (SARA)
+│   ├── channels/feishu/      # 6-Bot WSClient / IntentRouter / Clarifier / LarkCliClient / 评论改稿
+│   ├── server/               # HTTP 控制面 & Metro Web Dashboard
+│   ├── skills/               # 宿主机 Skill 热重载目录 (HostSkillCatalog)
+│   └── store/                # SQLite WAL 持久化与崩溃恢复
+└── tests/                    # 单元测试 (tests/unit/) 与端到端测试 (tests/e2e/)
 ```
 
-## Security
+## 常用命令
 
-No API keys, App Secrets, or OAuth tokens are stored in this repository. Runtime reads:
-- Model provider credentials from `~/.config/ai/*.json`
-- Feishu 6-Bot credentials from `~/.config/super-agent/feishu-bots.json` (`0600`)
-- Authoritative host skills read-only from `~/.agents/skills`, `~/.claude/skills`, and `./skills` (15s hot reload).
+```bash
+npm run typecheck   # TypeScript 严格类型检查
+npm run lint        # ESLint 检查
+npm run build       # 构建至 dist/
+npm test            # 运行全部单元测试
+npm run test:e2e    # 运行 HTTP & 控制面 E2E 测试
+npm run test:all    # 运行全部测试
+npm start           # 启动生产服务（768MB V8 堆上限）
+npm run dev         # 开发模式运行
+```
+
+## 安全说明
+
+仓库不存储任何 API Key、App Secret 或 OAuth Token，运行时从本地受控路径只读加载：
+
+- 模型提供商凭据：`~/.config/ai/*.json`
+- 飞书 6-Bot 凭据：`~/.config/super-agent/feishu-bots.json`（`0600`）
+- 宿主机权威 Skill 目录：`~/.agents/skills`、`~/.claude/skills`、`./skills`（15s 热重载，只读）
+
+## 文档导航
+
+- [Super Agent v2 整体技术方案与架构设计（飞书云文档，权威主版本）](https://my.feishu.cn/docx/Pa2ndnpjjojIk3xoeazcizHXnYb)
+- [Super Agent 飞书云文档工作台与协作规范（飞书云文档）](https://my.feishu.cn/docx/Vb9wdFXA7ohdICxZ51CcXkoUnMJ)
+- [Super Agent Workspace（飞书云空间根目录）](https://my.feishu.cn/drive/folder/WlmhfoHxVlEP6pdbnpYcFZ6onee)
+- [本地同步镜像：docs/architecture.md](docs/architecture.md)
+- [历史参考：v1 个人落地方案（归档）](docs/2026-11-13-落地方案.md)
