@@ -46,10 +46,21 @@ export function formatTaskDocTitle(
   projectName: string,
 ): string {
   const tag =
-    docType === "research" ? "方案" : docType === "spec" ? "Spec" : "验收";
+    docType === "research" ? "方案" : docType === "spec" ? "spec" : "验收";
+  const normalized = projectName.replace(/\s+/g, " ").trim();
   const shortName =
-    projectName.length > 20 ? projectName.slice(0, 20) : projectName;
-  return `${runId}｜【${tag}】${shortName}`;
+    normalized.length > 48 ? normalized.slice(0, 48) : normalized;
+  return `${runId} | ${tag} | ${shortName}`;
+}
+
+export function deriveTaskYearMonth(runId?: string, now = new Date()): string {
+  if (runId) {
+    const match = runId.match(/(?:^|[-_])(20\d{2})(0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:$|[-_])/);
+    if (match) {
+      return `${match[1]}-${match[2]}`;
+    }
+  }
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
 }
 
 export function isPartialMediaPermissionError(output: string): boolean {
@@ -102,28 +113,36 @@ export class LarkCliClient {
   }
 
   /**
-   * Ensures `<drive_root_folder>/10-任务/YYYY-MM/` exists (best-effort; degrades gracefully on personal edition).
+   * Ensures `<drive_root_folder>/10-任务/YYYY-MM/` exists (reuses existing folders before creating;
+   * derives `YYYY-MM` from `runId` when available, else current date).
    */
   async ensureMonthlyTaskFolder(
     role: RoleName,
     cwd: string,
-    now = new Date(),
+    opts?: { runId?: string; now?: Date },
   ): Promise<string | undefined> {
     const rootFolder = this.config.feishu.drive_root_folder?.trim();
     if (!rootFolder) return undefined;
 
-    const ym = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+    const ym = deriveTaskYearMonth(opts?.runId, opts?.now ?? new Date());
     const cacheKey = `${rootFolder}/${ym}`;
     if (this.monthFolderCache.has(cacheKey)) {
       return this.monthFolderCache.get(cacheKey);
     }
 
-    const tasksFolder = await this.findOrCreateSubfolder(
-      role,
-      rootFolder,
-      "10-任务",
-      cwd,
-    );
+    const tasksCacheKey = `${rootFolder}/10-任务`;
+    let tasksFolder = this.monthFolderCache.get(tasksCacheKey);
+    if (!tasksFolder) {
+      tasksFolder = await this.findOrCreateSubfolder(
+        role,
+        rootFolder,
+        "10-任务",
+        cwd,
+      );
+      if (tasksFolder) {
+        this.monthFolderCache.set(tasksCacheKey, tasksFolder);
+      }
+    }
     if (!tasksFolder) return rootFolder;
 
     const monthFolder = await this.findOrCreateSubfolder(
@@ -137,32 +156,122 @@ export class LarkCliClient {
     return resolved;
   }
 
+  private async findExistingSubfolder(
+    role: RoleName,
+    parentToken: string,
+    name: string,
+    cwd: string,
+  ): Promise<string | undefined> {
+    const identities: Array<{ profile: string[]; as: "bot" | "user" }> = [
+      { profile: this.profileArgs(role), as: "bot" },
+    ];
+    if (this.config.feishu.enable_user_fallback_for_media) {
+      identities.push({ profile: [], as: "user" });
+    }
+
+    for (const id of identities) {
+      let pageToken = "";
+      for (let page = 0; page < 5; page += 1) {
+        const params: Record<string, unknown> = {
+          folder_token: parentToken,
+          page_size: 200,
+        };
+        if (pageToken) params.page_token = pageToken;
+
+        const listRes = await this.runner(
+          [
+            ...id.profile,
+            "drive",
+            "files",
+            "list",
+            "--params",
+            JSON.stringify(params),
+            "--as",
+            id.as,
+            "--format",
+            "json",
+          ],
+          cwd,
+        );
+        if (listRes.exitCode !== 0) break;
+        try {
+          const parsed = JSON.parse(listRes.stdout);
+          const files: any[] = parsed?.data?.files || parsed?.files || [];
+          const hit = files.find(
+            (f) => f && f.type === "folder" && String(f.name || "").trim() === name,
+          );
+          if (hit?.token) {
+            return String(hit.token);
+          }
+          if (!parsed?.data?.has_more || !parsed?.data?.next_page_token) {
+            return undefined;
+          }
+          pageToken = String(parsed.data.next_page_token);
+        } catch {
+          break;
+        }
+      }
+    }
+    return undefined;
+  }
+
   private async findOrCreateSubfolder(
     role: RoleName,
     parentToken: string,
     name: string,
     cwd: string,
   ): Promise<string | undefined> {
+    const existing = await this.findExistingSubfolder(role, parentToken, name, cwd);
+    if (existing) return existing;
+
     const createRes = await this.runner(
       [
         ...this.profileArgs(role),
         "drive",
         "+create-folder",
-        "--parent-token",
+        "--folder-token",
         parentToken,
         "--name",
         name,
         "--as",
         "bot",
+        "--format",
+        "json",
       ],
       cwd,
     );
-    const token = extractJsonField(createRes.stdout, [
-      "token",
+    const botToken = extractJsonField(createRes.stdout, [
       "folder_token",
+      "token",
       "node_token",
     ]);
-    return token || undefined;
+    if (botToken) return botToken;
+
+    if (this.config.feishu.enable_user_fallback_for_media) {
+      const userRes = await this.runner(
+        [
+          "drive",
+          "+create-folder",
+          "--folder-token",
+          parentToken,
+          "--name",
+          name,
+          "--as",
+          "user",
+          "--format",
+          "json",
+        ],
+        cwd,
+      );
+      const userToken = extractJsonField(userRes.stdout, [
+        "folder_token",
+        "token",
+        "node_token",
+      ]);
+      if (userToken) return userToken;
+    }
+
+    return undefined;
   }
 
   /**
@@ -236,6 +345,7 @@ export class LarkCliClient {
       const folderToken = await this.ensureMonthlyTaskFolder(
         params.authorRole,
         params.workspaceDir,
+        { runId: params.runId },
       );
       const createArgs = [
         ...this.profileArgs(params.authorRole),

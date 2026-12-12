@@ -17,6 +17,7 @@ import {
   routeNewIntent,
 } from "../../src/channels/feishu/intent-router.js";
 import {
+  deriveTaskYearMonth,
   detectDocFormat,
   formatTaskDocTitle,
   LarkCliClient,
@@ -116,9 +117,19 @@ test("LarkCliClient detects XML/Markdown, updates same doc in-place, and retries
   assert.equal(detectDocFormat("<docx><paragraph>hi</paragraph></docx>"), "xml");
   assert.equal(detectDocFormat("# Markdown title"), "markdown");
   assert.equal(
-    formatTaskDocTitle("SA-20261211-001", "research", "超长项目名称测试一二三四五六七八九十甲乙丙"),
-    "SA-20261211-001｜【方案】超长项目名称测试一二三四五六七八九十甲乙",
+    formatTaskDocTitle("SA-20261211-001", "research", "分布式调度架构调研"),
+    "SA-20261211-001 | 方案 | 分布式调度架构调研",
   );
+  assert.equal(
+    formatTaskDocTitle("SA-20261211-001", "spec", "分布式调度架构实现"),
+    "SA-20261211-001 | spec | 分布式调度架构实现",
+  );
+  assert.equal(
+    formatTaskDocTitle("SA-20261211-001", "acceptance", "分布式调度架构验收"),
+    "SA-20261211-001 | 验收 | 分布式调度架构验收",
+  );
+  assert.equal(deriveTaskYearMonth("SA-20261211-001"), "2026-12");
+  assert.equal(deriveTaskYearMonth("RD-20261117-001"), "2026-11");
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-lark-cli-"));
   const store = new SqliteStore(path.join(tmp, "sa.db"));
@@ -205,6 +216,77 @@ test("LarkCliClient detects XML/Markdown, updates same doc in-place, and retries
       workspaceDir: tmp,
     });
     assert.equal(calls.filter((c) => c.includes("+create")).length, 1);
+  } finally {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("LarkCliClient reuses existing 10-任务 and creates missing YYYY-MM folder with --folder-token", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-monthly-folder-"));
+  const store = new SqliteStore(path.join(tmp, "sa.db"));
+  const config = loadRuntimeConfig();
+  config.feishu.drive_root_folder = "WlmhfoHxVlEP6pdbnpYcFZ6onee";
+  const calls: string[][] = [];
+
+  const client = new LarkCliClient(config, store, async (args) => {
+    calls.push(args);
+    if (args.includes("files") && args.includes("list")) {
+      const paramsIdx = args.indexOf("--params");
+      const params = JSON.parse(args[paramsIdx + 1]);
+      if (params.folder_token === "WlmhfoHxVlEP6pdbnpYcFZ6onee") {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              files: [{ type: "folder", name: "10-任务", token: "fld_tasks_10" }],
+              has_more: false,
+            },
+          }),
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (params.folder_token === "fld_tasks_10") {
+        return {
+          stdout: JSON.stringify({ ok: true, data: { files: [], has_more: false } }),
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+    }
+    if (args.includes("+create-folder")) {
+      assert.ok(args.includes("--folder-token"));
+      assert.ok(!args.includes("--parent-token"));
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          data: { folder_token: "fld_2026_12", name: "2026-12" },
+        }),
+        stderr: "",
+        exitCode: 0,
+      };
+    }
+    return { stdout: "{}", stderr: "", exitCode: 0 };
+  });
+
+  try {
+    const resolved = await client.ensureMonthlyTaskFolder("planner", tmp, {
+      runId: "SA-20261215-003",
+    });
+    assert.equal(resolved, "fld_2026_12");
+    // Reused 10-任务 (did NOT call +create-folder for 10-任务), only created 2026-12
+    const createCalls = calls.filter((c) => c.includes("+create-folder"));
+    assert.equal(createCalls.length, 1);
+    assert.ok(createCalls[0].includes("fld_tasks_10"));
+    assert.ok(createCalls[0].includes("2026-12"));
+
+    // Second call hits cache with zero extra CLI calls
+    const cached = await client.ensureMonthlyTaskFolder("planner", tmp, {
+      runId: "SA-20261218-009",
+    });
+    assert.equal(cached, "fld_2026_12");
+    assert.equal(calls.filter((c) => c.includes("+create-folder")).length, 1);
   } finally {
     store.close();
     fs.rmSync(tmp, { recursive: true, force: true });

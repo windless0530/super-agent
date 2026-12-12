@@ -46,7 +46,7 @@ feishu:
   owner_open_id: "ou_f70e9c988c9daaeae25115fbfc8bbfd1"
   owner_union_id: "on_8bd1b808ef076f86642923601b6acf56"
   credentials_file: "/home/ubuntu/.config/super-agent/feishu-bots.json"
-  drive_root_folder: ""
+  drive_root_folder: "WlmhfoHxVlEP6pdbnpYcFZ6onee"
   enable_user_fallback_for_media: true
   chat_group_labels:
     research: "Super Agent | 方案"
