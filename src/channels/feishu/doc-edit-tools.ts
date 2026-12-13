@@ -8,6 +8,7 @@ import type {
   DocumentBindingRow,
   SqliteStore,
 } from "../../store/sqlite-store.js";
+import { buildFeishuDocStyleGuidance } from "./feishu-doc-style.js";
 import type { LarkCliClient } from "./lark-cli-client.js";
 
 const PURE_ACK_COMMENT_RE =
@@ -212,7 +213,9 @@ export class DocCommentEditService {
         systemPrompt: [
           `你是文档 ${binding.title}（token=${binding.file_token}）的责任作者（${role}）。`,
           "你当前处于【受控单文档评论改稿模式】：只能修改这一篇绑定文档与该任务工作区。",
-          "请根据用户评论意见输出修订后的完整文档正文，并在最后附一行 `SUMMARY: <一句话修改摘要>`。",
+          "请根据用户评论意见输出修订后的完整文档正文（保持飞书原生 XML 格式），并在最后附一行 `SUMMARY: <一句话修改摘要>`。",
+          "",
+          buildFeishuDocStyleGuidance("comment_edit"),
         ].join("\n"),
         messages: [
           {

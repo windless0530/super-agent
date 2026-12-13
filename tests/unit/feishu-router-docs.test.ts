@@ -4,12 +4,20 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  buildFeishuDocStyleGuidance,
+  enforceSharpRectanglesInSvgWhiteboards,
+  extractReadableDocExcerpt,
+  normalizePublishedDocContent,
+  stripRedundantHeadingNumbers,
+} from "../../src/channels/feishu/feishu-doc-style.js";
+import {
   buildFeishuPostPayload,
   buildStageAcceptanceCard,
   formatWorkerGroupName,
   normalizeMarkdownForFeishuPost,
   shouldRenderAsRichPost,
 } from "../../src/channels/feishu/feishu-channel.js";
+import { DevDeliveryGate } from "../../src/collaboration/dev-delivery.js";
 import {
   buildIntentContract,
   IntentClarifier,
@@ -26,6 +34,7 @@ import {
   LarkCliClient,
 } from "../../src/channels/feishu/lark-cli-client.js";
 import { loadRuntimeConfig } from "../../src/config/loader.js";
+import { createSuperAgentApp } from "../../src/index.js";
 import { SqliteStore } from "../../src/store/sqlite-store.js";
 
 test("IntentRouter guards write authorization, defaults substantive requests to research, and handles combo & greetings", () => {
@@ -425,4 +434,169 @@ test("buildFeishuPostPayload converts worker group markdown into Feishu post ric
   assert.ok(mdText.includes("**任务编号**"));
   assert.ok(mdText.includes("##### 方案核心摘要") || mdText.includes("#### 方案核心摘要"));
   assert.ok(mdText.includes("#### 架构总览"));
+});
+
+test("FeishuChannel.handleCardAction returns v2 card wrapper { type: 'raw', data } and handles duplicate clicks idempotently", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-card-action-"));
+  const cfg = loadRuntimeConfig();
+  cfg.server.host = "127.0.0.1";
+  cfg.server.port = 0;
+  cfg.server.db_path = path.join(tmp, "sa.db");
+  cfg.server.workspace_root = path.join(tmp, "ws");
+  fs.mkdirSync(cfg.server.workspace_root, { recursive: true });
+
+  const app = createSuperAgentApp(cfg, {
+    enableFeishu: false,
+    enableCommentPolling: false,
+  });
+
+  try {
+    app.store.createWorkflowRun({
+      run_id: "SA-20261213-099",
+      project_name: "卡片回调验收测试",
+      kind: "research",
+      status: "调研待验收",
+      phase: "research_awaiting_acceptance",
+      prompt: "测试",
+      intent_contract: null,
+      workspace_dir: cfg.server.workspace_root,
+      repo_url: null,
+      repo_dir: null,
+      branch_name: null,
+      preview_url: null,
+      preview_port: null,
+      research_doc_url: "https://my.feishu.cn/docx/testdoc",
+      spec_doc_url: null,
+      acceptance_doc_url: null,
+      thread_a_chat_id: "oc_thread_a",
+      thread_a_root_msg_id: "om_root_1",
+      worker_chat_id: "oc_worker_1",
+      current_round: 1,
+      spec_sha256: null,
+      open_questions_json: null,
+      metadata_json: null,
+    });
+
+    const firstRes = await app.feishuChannel.handleCardAction({
+      actionValue: {
+        action: "stage_decision",
+        runId: "SA-20261213-099",
+        stage: "research",
+        decision: "approve",
+      },
+      operatorOpenId: cfg.feishu.owner_open_id,
+    });
+
+    const firstToast = firstRes.toast as { type?: string; content?: string } | undefined;
+    const firstCard = firstRes.card as
+      | { type?: string; data?: { config?: { update_multi?: boolean }; header?: { template?: string } } }
+      | undefined;
+    assert.equal(firstToast?.type, "success");
+    assert.equal(firstCard?.type, "raw");
+    assert.equal(firstCard?.data?.config?.update_multi, true);
+    assert.equal(firstCard?.data?.header?.template, "green");
+    assert.equal(app.store.getWorkflowRun("SA-20261213-099")?.status, "调研成功");
+
+    // Duplicate click on stale card in the other chat -> idempotent card refresh without error or extra transition
+    const transitionsBefore = app.store.listStatusTransitions("SA-20261213-099").length;
+    const secondRes = await app.feishuChannel.handleCardAction({
+      actionValue: {
+        action: "stage_decision",
+        runId: "SA-20261213-099",
+        stage: "research",
+        decision: "approve",
+      },
+      operatorOpenId: cfg.feishu.owner_open_id,
+    });
+    const secondToast = secondRes.toast as { type?: string; content?: string } | undefined;
+    const secondCard = secondRes.card as { type?: string; data?: Record<string, unknown> } | undefined;
+    assert.ok(secondToast?.type === "success" || secondToast?.type === "info");
+    assert.equal(secondCard?.type, "raw");
+    assert.ok(secondCard?.data);
+    assert.equal(app.store.listStatusTransitions("SA-20261213-099").length, transitionsBefore);
+  } finally {
+    await app.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Feishu doc style normalizer enforces sharp SVG rects, clean N1 auto-numbering, preamble stripping, and T4 XML acceptance table", () => {
+  const rawLlmOutput = [
+    "已完成第 2 轮修订，以下为完整文档：",
+    "",
+    "<title>旧标题</title>",
+    '<callout emoji="💡" background-color="light-blue" border-color="blue"><p><b>核心结论</b>：测试摘要</p></callout>',
+    '<h1 seq="auto">1. 系统架构与流程</h1>',
+    '<h2 seq="auto">1.1 核心管线</h2>',
+    '<whiteboard type="svg">',
+    '  <svg viewBox="0 0 640 200" xmlns="http://www.w3.org/2000/svg">',
+    '    <rect x="8" y="8" width="180" height="100" rx="10" ry="10" fill="#f0f6ff"/>',
+    '    <rect x="20" y="30" width="150" height="50" rx="8" fill="#ffffff"/>',
+    '    <text x="30" y="60">数据层</text>',
+    "  </svg>",
+    "</whiteboard>",
+  ].join("\n");
+
+  assert.equal(detectDocFormat(rawLlmOutput), "xml");
+  assert.equal(detectDocFormat("# Plain Markdown\n\nBody"), "markdown");
+
+  const normalized = normalizePublishedDocContent(
+    rawLlmOutput,
+    "SA-20261213-001 | 方案 | 架构重构",
+  );
+  assert.equal(normalized.format, "xml");
+  assert.ok(normalized.content.startsWith("<title>SA-20261213-001 | 方案 | 架构重构</title>"));
+  assert.ok(!normalized.content.includes("已完成第 2 轮修订"));
+  // F1 sharp corners: no rx/ry left on <rect>
+  assert.ok(!/rx=|ry=/i.test(normalized.content));
+  // N1 auto-numbering: no duplicate leading numbers inside seq="auto" headings
+  assert.ok(normalized.content.includes('<h1 seq="auto">系统架构与流程</h1>'));
+  assert.ok(normalized.content.includes('<h2 seq="auto">核心管线</h2>'));
+
+  // Direct helper checks
+  assert.equal(
+    stripRedundantHeadingNumbers('<h1 seq="auto">一、背景介绍</h1>'),
+    '<h1 seq="auto">背景介绍</h1>',
+  );
+  assert.equal(
+    enforceSharpRectanglesInSvgWhiteboards('<whiteboard type="svg"><svg><rect x="0" rx="6" ry="6"/></svg></whiteboard>'),
+    '<whiteboard type="svg"><svg><rect x="0"/></svg></whiteboard>',
+  );
+
+  // Readable excerpt must strip raw SVG text noise
+  const excerpt = extractReadableDocExcerpt(normalized.content, 10, 400);
+  assert.ok(excerpt.includes("#### 系统架构与流程"));
+  assert.ok(excerpt.includes("[矢量架构/流程图画板]"));
+  assert.ok(!excerpt.includes("<svg"));
+
+  // Style guidance contains all 5 contracted dimensions
+  const guide = buildFeishuDocStyleGuidance("research");
+  assert.ok(guide.includes("F1"));
+  assert.ok(guide.includes("G2"));
+  assert.ok(guide.includes("T4"));
+  assert.ok(guide.includes("T3"));
+  assert.ok(guide.includes('seq="auto"'));
+
+  // XML acceptance report gets T4 control-rich delivery checklist table idempotently
+  const cfg = loadRuntimeConfig();
+  const gate = new DevDeliveryGate(cfg);
+  const xmlDoc = "<title>SA-20261213-001 | 验收 | 测试</title>\n<p>已完成实现</p>";
+  const ev = {
+    runId: "SA-20261213-001",
+    repoUrl: "git@github.com:windless0530/super-agent.git",
+    repoDir: "/tmp/repo",
+    branchName: "feat/SA-20261213-001",
+    pushedToOrigin: true,
+    commitSha: "abcdef1234567890",
+    branchCommitsUrl: "https://github.com/windless0530/super-agent/commits/feat/SA-20261213-001",
+    latestCommitUrl: "https://github.com/windless0530/super-agent/commit/abcdef1234567890",
+    previewUrl: "https://elio.fans/sa-preview/18101/",
+    previewRequired: true,
+  };
+  const injected1 = gate.injectAcceptanceElements(xmlDoc, ev);
+  const injected2 = gate.injectAcceptanceElements(injected1, ev);
+  assert.equal(injected1, injected2);
+  assert.ok(injected1.includes('<h1 seq="auto">验收交付四要素（系统确定性核验）</h1>'));
+  assert.ok(injected1.includes('<checkbox done="true">远程分支与推送状态</checkbox>'));
+  assert.ok(injected1.includes('<button action="OpenLink" src="https://elio.fans/sa-preview/18101/">打开体验环境</button>'));
 });

@@ -2,6 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AgentRegistry } from "../agents/registry.js";
 import type { ToolTraceEntry } from "../agents/types.js";
+import {
+  buildFeishuDocStyleGuidance,
+  escapeXmlText,
+  extractReadableDocExcerpt,
+  isFeishuXmlDocument,
+} from "../channels/feishu/feishu-doc-style.js";
 import type { RuntimeConfig } from "../config/schema.js";
 import type { HostSkillCatalog } from "../skills/host-skill-catalog.js";
 import type { SqliteStore } from "../store/sqlite-store.js";
@@ -46,9 +52,14 @@ export interface ResearchWorkflowResult {
 export function extractOpenQuestions(markdown: string): OpenQuestion[] {
   const results: OpenQuestion[] = [];
   const seen = new Set<string>();
+  const plain = markdown
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
   const regex = /\b(OPEN-\d{2,3})\b\s*[:：-]?\s*(\[BLOCKING\])?\s*(.+)/gi;
   let match: RegExpExecArray | null;
-  while ((match = regex.exec(markdown)) !== null) {
+  while ((match = regex.exec(plain)) !== null) {
     const rawId = match[1];
     const rawText = match[3];
     if (!rawId || !rawText) continue;
@@ -204,7 +215,9 @@ export class ResearchWorkflow {
         "严格约束：",
         "1. 严禁零检索纯脑补：必须通过真实工具/文件/搜索检索收集硬证据并在方案中标注依据。",
         "2. 如有待决或阻塞问题，使用 `OPEN-01: [BLOCKING] ...` 或 `OPEN-02: ...` 格式列出，便于下游 Spec 消费。",
-        "3. 输出完整 Markdown（或 DocxXML）方案文档。",
+        "3. 输出直接可发布的飞书原生 Docx XML 文档，严格遵循以下视觉与排版规范（禁止文档前输出过程寒暄）。",
+        "",
+        buildFeishuDocStyleGuidance("research"),
         docSkillsBlock ? `\n已预加载宿主机文档规范 Skill：\n${docSkillsBlock}` : "",
       ]
         .filter(Boolean)
@@ -254,11 +267,12 @@ export class ResearchWorkflow {
       await params.onProgress?.(submitMsg);
 
       const reviewerSystem = [
-        "你是 SA-方案-圣裁（plan_reviewer），独立于作者模型进行硬证据审计。",
+        "你是 SA-方案-圣裁（plan_reviewer），独立于作者模型进行硬证据与文档规范审计。",
         "审计铁律：",
         "1. 检查作者真实工具检索轨迹（toolTrace）。如果作者零检索纯脑补，必须驳回（approved=false, evidenceAuditPassed=false）。",
         "2. 核查方案架构可行性、边界条件、风险控制与 OPEN-XX 阻塞项标注。",
-        "3. 请务必输出一个 JSON 代码块：",
+        "3. 核查飞书文档视觉规范：是否输出干净的飞书原生 XML（无前导寒暄）、流程图是否采用 F1 全直角 `<whiteboard type=\"svg\">`（禁止 Mermaid 流程图与圆角 `<rect>`）、排期是否采用 G2 原生色块甘特表、表格是否按需采用 T3 热力色块/T4 控件表、标题是否使用 N1 `seq=\"auto\"` 且无手写重复编号。若明显退化为纯黑白 Markdown 或用 Mermaid 画流程图，须在 issues 中要求整改。",
+        "4. 请务必输出一个 JSON 代码块：",
         '```json\n{"approved": true|false, "evidenceAuditPassed": true|false, "summary": "简明结论", "issues": ["问题1"]}\n```',
       ].join("\n");
 
@@ -347,18 +361,40 @@ export class ResearchWorkflow {
     if (unresolvedDisagreement) {
       const lastVerdict =
         checkpoint.reviewVerdicts[checkpoint.reviewVerdicts.length - 1]?.verdict;
-      const disagreementSection = [
-        "",
-        "---",
-        "## 未决分歧（满 3 轮未达成一致，待人工拍板）",
-        "",
-        `- **SA-方案-圣裁最终意见**：${lastVerdict?.summary || "仍有未解决分歧"}`,
-        ...(lastVerdict?.issues ?? []).map((iss) => `  - ${iss}`),
-        "- **决策建议**：请在飞书主串、看板或文档评论中指示采纳当前方案或给出修订方向。",
-        "",
-      ].join("\n");
-      if (!finalMarkdown.includes("## 未决分歧")) {
-        finalMarkdown += disagreementSection;
+      if (isFeishuXmlDocument(finalMarkdown)) {
+        const xmlDisagreement = [
+          "",
+          "<hr/>",
+          '<h1 seq="auto">未决分歧（满 3 轮未达成一致，待人工拍板）</h1>',
+          '<callout emoji="⚖️" background-color="light-orange" border-color="orange">',
+          `  <p><b>SA-方案-圣裁最终意见</b>：${escapeXmlText(lastVerdict?.summary || "仍有未解决分歧")}</p>`,
+          ...(lastVerdict?.issues && lastVerdict.issues.length > 0
+            ? [
+                "  <ul>",
+                ...lastVerdict.issues.map((iss) => `    <li>${escapeXmlText(iss)}</li>`),
+                "  </ul>",
+              ]
+            : []),
+          "  <p><b>决策建议</b>：请在飞书主串、看板或文档评论中指示采纳当前方案或给出修订方向。</p>",
+          "</callout>",
+        ].join("\n");
+        if (!finalMarkdown.includes("未决分歧（满 3 轮未达成一致")) {
+          finalMarkdown += xmlDisagreement;
+        }
+      } else {
+        const disagreementSection = [
+          "",
+          "---",
+          "## 未决分歧（满 3 轮未达成一致，待人工拍板）",
+          "",
+          `- **SA-方案-圣裁最终意见**：${lastVerdict?.summary || "仍有未解决分歧"}`,
+          ...(lastVerdict?.issues ?? []).map((iss) => `  - ${iss}`),
+          "- **决策建议**：请在飞书主串、看板或文档评论中指示采纳当前方案或给出修订方向。",
+          "",
+        ].join("\n");
+        if (!finalMarkdown.includes("## 未决分歧")) {
+          finalMarkdown += disagreementSection;
+        }
       }
     }
 
@@ -401,23 +437,5 @@ export class ResearchWorkflow {
 }
 
 function buildReadableExcerpt(raw: string, maxLines: number, maxChars: number): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return "";
-  // If author emitted DocxXML, strip XML tags into clean Markdown lines so Worker Group chat stays readable
-  const cleaned = /^<(?:docx|document|doc|title|h[1-6]|p|callout)\b/i.test(trimmed)
-    ? trimmed
-        .replace(/<(?:h1|title)[^>]*>([\s\S]*?)<\/(?:h1|title)>/gi, "\n#### $1\n")
-        .replace(/<h[2-6][^>]*>([\s\S]*?)<\/h[2-6]>/gi, "\n##### $1\n")
-        .replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, "\n- $1")
-        .replace(/<\/(?:p|div|tr|callout)>/gi, "\n")
-        .replace(/<[^>]+>/g, "")
-    : trimmed;
-
-  return cleaned
-    .split("\n")
-    .filter((l) => l.trim().length > 0)
-    .slice(0, maxLines)
-    .join("\n")
-    .slice(0, maxChars)
-    .trim();
+  return extractReadableDocExcerpt(raw, maxLines, maxChars);
 }

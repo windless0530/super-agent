@@ -405,19 +405,29 @@ export class FeishuChannel {
     if (rt.role === "commander") {
       handlers["card.action.trigger"] = async (dataRaw: unknown) => {
         rt.cardCallbackReady = true;
-        const data = asRecord(dataRaw);
-        const actionObj = asRecord(data?.action);
-        const opObj = asRecord(data?.operator);
-        const ctxObj = asRecord(data?.context);
-        return this.handleCardAction({
-          actionValue: asRecord(actionObj?.value) ?? {},
-          operatorOpenId: String(opObj?.open_id || ""),
-          operatorUnionId: opObj?.union_id ? String(opObj.union_id) : undefined,
-          openMessageId:
-            typeof ctxObj?.open_message_id === "string" ? ctxObj.open_message_id : undefined,
-          openChatId:
-            typeof ctxObj?.open_chat_id === "string" ? ctxObj.open_chat_id : undefined,
-        });
+        try {
+          const data = asRecord(dataRaw);
+          const actionObj = asRecord(data?.action);
+          const opObj = asRecord(data?.operator);
+          const ctxObj = asRecord(data?.context);
+          return await this.handleCardAction({
+            actionValue: asRecord(actionObj?.value) ?? {},
+            operatorOpenId: String(opObj?.open_id || ""),
+            operatorUnionId: opObj?.union_id ? String(opObj.union_id) : undefined,
+            openMessageId:
+              typeof ctxObj?.open_message_id === "string"
+                ? ctxObj.open_message_id
+                : undefined,
+            openChatId:
+              typeof ctxObj?.open_chat_id === "string" ? ctxObj.open_chat_id : undefined,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.error(`[FeishuChannel] card.action.trigger error: ${msg}`);
+          return {
+            toast: { type: "error", content: `操作处理失败：${msg.slice(0, 120)}` },
+          };
+        }
       };
     }
 
@@ -1617,12 +1627,17 @@ export class FeishuChannel {
     const kind = String(action.actionValue.action || "");
 
     if (kind === "resolve_arbitration") {
-      await this.resolveArbitration(
-        String(action.actionValue.arbitrationId || ""),
-        String(action.actionValue.decision || ""),
-        actor,
-      );
-      return { toast: { type: "success", content: "仲裁决定已生效，任务正在续跑" } };
+      try {
+        await this.resolveArbitration(
+          String(action.actionValue.arbitrationId || ""),
+          String(action.actionValue.decision || ""),
+          actor,
+        );
+        return { toast: { type: "success", content: "仲裁决定已生效，任务正在续跑" } };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { toast: { type: "error", content: `仲裁处理失败：${msg.slice(0, 120)}` } };
+      }
     }
 
     if (kind === "stage_decision") {
@@ -1634,73 +1649,103 @@ export class FeishuChannel {
         return { toast: { type: "error", content: `未找到任务 ${runId}` } };
       }
 
+      const buildUpdatedCard = (targetRun: WorkflowRunRow, banner: string) => {
+        const dashboardUrl = `${this.config.server.public_url}/?q=${encodeURIComponent(runId)}`;
+        return buildStageAcceptanceCard({
+          stage,
+          runId,
+          projectName: targetRun.project_name,
+          summaryLines: [
+            `**当前状态**：${targetRun.status}`,
+            targetRun.research_doc_url && stage === "research"
+              ? `📄 **方案文档**：[打开方案文档](${targetRun.research_doc_url})`
+              : "",
+            targetRun.acceptance_doc_url && stage === "development"
+              ? `📄 **验收报告**：[打开验收报告](${targetRun.acceptance_doc_url})`
+              : "",
+          ].filter(Boolean),
+          docUrl:
+            (stage === "research"
+              ? targetRun.research_doc_url
+              : targetRun.acceptance_doc_url) || undefined,
+          previewUrl: targetRun.preview_url || undefined,
+          dashboardUrl,
+          resolvedBanner: banner,
+        });
+      };
+
       let resolvedLabel = "";
-      if (rawDecision === "approve_and_start_dev") {
-        await this.applyStageDecision({
-          runId,
-          decision: "approve",
-          feedback: "飞书卡片点击验收通过并启动研发",
-          decidedBy: actor,
-          triggerSource: "feishu_card",
-        });
-        await this.applyStageDecision({
-          runId,
-          decision: "start_dev",
-          feedback: "飞书卡片一键启动研发",
-          decidedBy: actor,
-          triggerSource: "feishu_card",
-        });
-        resolvedLabel = "✅ 已确认验收通过，并已自动启动研发阶段";
-      } else if (["approve", "rework", "fail"].includes(rawDecision)) {
-        await this.applyStageDecision({
-          runId,
-          decision: rawDecision as StageDecisionKind,
-          feedback:
+      try {
+        if (rawDecision === "approve_and_start_dev") {
+          await this.applyStageDecision({
+            runId,
+            decision: "approve",
+            feedback: "飞书卡片点击验收通过并启动研发",
+            decidedBy: actor,
+            triggerSource: "feishu_card",
+          });
+          await this.applyStageDecision({
+            runId,
+            decision: "start_dev",
+            feedback: "飞书卡片一键启动研发",
+            decidedBy: actor,
+            triggerSource: "feishu_card",
+          });
+          resolvedLabel = "✅ 已确认验收通过，并已自动启动研发阶段";
+        } else if (["approve", "rework", "fail"].includes(rawDecision)) {
+          await this.applyStageDecision({
+            runId,
+            decision: rawDecision as StageDecisionKind,
+            feedback:
+              rawDecision === "approve"
+                ? "飞书卡片手动确认验收通过"
+                : rawDecision === "rework"
+                  ? "飞书卡片点击打回返工，请按意见继续完善"
+                  : "飞书卡片点击驳回",
+            decidedBy: actor,
+            triggerSource: "feishu_card",
+          });
+          resolvedLabel =
             rawDecision === "approve"
-              ? "飞书卡片手动确认验收通过"
+              ? "✅ 已手动确认：验收通过"
               : rawDecision === "rework"
-                ? "飞书卡片点击打回返工，请按意见继续完善"
-                : "飞书卡片点击驳回",
-          decidedBy: actor,
-          triggerSource: "feishu_card",
-        });
-        resolvedLabel =
-          rawDecision === "approve"
-            ? "✅ 已手动确认：验收通过"
-            : rawDecision === "rework"
-              ? "🔄 已打回返工，团队正在继续修订"
-              : "❌ 已驳回该阶段产物";
-      } else {
-        return { toast: { type: "warning", content: `不支持的操作: ${rawDecision}` } };
+                ? "🔄 已打回返工，团队正在继续修订"
+                : "❌ 已驳回该阶段产物";
+        } else {
+          return { toast: { type: "warning", content: `不支持的操作: ${rawDecision}` } };
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const latest = this.store.getWorkflowRun(runId) ?? run;
+        const alreadyResolved =
+          (stage === "research" &&
+            ["调研成功", "调研失败", "研发中", "研发待验收", "研发成功", "研发失败"].includes(
+              latest.status,
+            )) ||
+          (stage === "development" &&
+            ["研发成功", "研发失败"].includes(latest.status));
+        if (alreadyResolved) {
+          const infoBanner = `ℹ️ 当前状态已是「${latest.status}」（已处理）`;
+          return {
+            toast: { type: "info", content: `任务当前已是「${latest.status}」，无需重复操作` },
+            card: {
+              type: "raw",
+              data: buildUpdatedCard(latest, infoBanner),
+            },
+          };
+        }
+        return {
+          toast: { type: "error", content: msg.slice(0, 120) },
+        };
       }
 
       const updated = this.store.getWorkflowRun(runId) ?? run;
-      const dashboardUrl = `${this.config.server.public_url}/?q=${encodeURIComponent(runId)}`;
-      const updatedCard = buildStageAcceptanceCard({
-        stage,
-        runId,
-        projectName: updated.project_name,
-        summaryLines: [
-          `**当前状态**：${updated.status}`,
-          updated.research_doc_url && stage === "research"
-            ? `📄 **方案文档**：[打开方案文档](${updated.research_doc_url})`
-            : "",
-          updated.acceptance_doc_url && stage === "development"
-            ? `📄 **验收报告**：[打开验收报告](${updated.acceptance_doc_url})`
-            : "",
-        ].filter(Boolean),
-        docUrl:
-          (stage === "research"
-            ? updated.research_doc_url
-            : updated.acceptance_doc_url) || undefined,
-        previewUrl: updated.preview_url || undefined,
-        dashboardUrl,
-        resolvedBanner: resolvedLabel,
-      });
-
       return {
         toast: { type: "success", content: resolvedLabel },
-        card: updatedCard,
+        card: {
+          type: "raw",
+          data: buildUpdatedCard(updated, resolvedLabel),
+        },
       };
     }
 
@@ -2311,7 +2356,7 @@ export function buildStageAcceptanceCard(params: {
   elements.push({ tag: "action", actions: linkButtons });
 
   return {
-    config: { wide_screen_mode: true },
+    config: { wide_screen_mode: true, update_multi: true },
     header: {
       template: params.resolvedBanner
         ? "green"
@@ -2334,7 +2379,7 @@ export function buildArbitrationCard(
   summary: string,
 ): Record<string, unknown> {
   return {
-    config: { wide_screen_mode: true },
+    config: { wide_screen_mode: true, update_multi: true },
     header: {
       template: "orange",
       title: { tag: "plain_text", content: `⚖️ 需要人工仲裁｜${runId} (${phase})` },

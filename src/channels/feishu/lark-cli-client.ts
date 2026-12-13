@@ -5,6 +5,10 @@ import { promisify } from "node:util";
 import type { RoleName, RuntimeConfig } from "../../config/schema.js";
 import type { Semaphore } from "../../runtime/semaphore.js";
 import type { SqliteStore } from "../../store/sqlite-store.js";
+import {
+  isFeishuXmlDocument,
+  normalizePublishedDocContent,
+} from "./feishu-doc-style.js";
 
 const execFileAsync = promisify(execFile);
 const CACHE_TTL_MS = 30 * 60 * 1000;
@@ -43,14 +47,7 @@ export interface FeishuDocComment {
 }
 
 export function detectDocFormat(content: string): DocFormat {
-  const trimmed = content.trim();
-  if (
-    /^<(?:docx|document|doc|section|page|heading|paragraph)\b/i.test(trimmed) ||
-    /<\/(?:docx|document|doc)>$/i.test(trimmed)
-  ) {
-    return "xml";
-  }
-  return "markdown";
+  return isFeishuXmlDocument(content) ? "xml" : "markdown";
 }
 
 export function formatTaskDocTitle(
@@ -328,12 +325,13 @@ export class LarkCliClient {
     content: string;
     workspaceDir: string;
   }): Promise<PublishedDocument> {
-    const docFormat = detectDocFormat(params.content);
     const title = formatTaskDocTitle(
       params.runId,
       params.docType,
       params.projectName,
     );
+    const normalized = normalizePublishedDocContent(params.content, title);
+    const docFormat = normalized.format;
     const existing = this.store.findDocumentBindingByRunAndType(
       params.runId,
       params.docType,
@@ -343,7 +341,7 @@ export class LarkCliClient {
       params.workspaceDir,
       `.publish-${params.docType}.${docFormat === "xml" ? "xml" : "md"}`,
     );
-    fs.writeFileSync(contentFile, params.content, "utf8");
+    fs.writeFileSync(contentFile, normalized.content, "utf8");
 
     let documentId = existing?.file_token || "";
     let url = existing?.url || "";

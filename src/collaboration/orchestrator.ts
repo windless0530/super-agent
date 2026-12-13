@@ -4,6 +4,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { AgentRegistry } from "../agents/registry.js";
+import {
+  buildFeishuDocStyleGuidance,
+  escapeXmlText,
+  extractReadableDocExcerpt,
+  isFeishuXmlDocument,
+} from "../channels/feishu/feishu-doc-style.js";
 import type { RoleName, RuntimeConfig } from "../config/schema.js";
 import type { HostSkillCatalog } from "../skills/host-skill-catalog.js";
 import type { SqliteStore } from "../store/sqlite-store.js";
@@ -178,6 +184,8 @@ export class DevelopmentOrchestrator {
           "1. 功能范围、模块拆分与核心接口契约；",
           "2. 「验收标准与可体验环境产物」章节（明确必测用例、如果是 Web/HTTP/UI 项目则明确外部可访问体验环境端口与健康检查契约）；",
           `3. 任务分支与远端推送契约（必须在 \`${repo.branchName}\` 分支开发，禁止提交至 main/master/develop，交付前推送至 origin）。`,
+          "",
+          buildFeishuDocStyleGuidance("spec"),
           docSkillsBlock ? `\n参考文档 Skill：\n${docSkillsBlock}` : "",
         ]
           .filter(Boolean)
@@ -209,12 +217,7 @@ export class DevelopmentOrchestrator {
           "utf8",
         );
 
-        const specExcerpt = specMarkdown
-          .split("\n")
-          .filter((l) => l.trim().length > 0)
-          .slice(0, 10)
-          .join("\n")
-          .slice(0, 600);
+        const specExcerpt = extractReadableDocExcerpt(specMarkdown, 10, 600);
         const specSubmitMsg = [
           `📐 Phase 1 第 ${round}/${maxRounds} 轮 Spec 已提交，请圣裁评审`,
           `- **任务编号**：\`${params.runId}\``,
@@ -230,7 +233,7 @@ export class DevelopmentOrchestrator {
           label: `dev-phase1-review:${params.runId}:round-${round}`,
           systemPrompt: [
             "你是 SA-研发-圣裁（dev_reviewer），独立于 Spec 作者评审工程规范。",
-            "重点核查：是否包含「验收标准与可体验环境产物」、任务分支/推远端契约、可执行边界与风险。",
+            "重点核查：是否包含「验收标准与可体验环境产物」、任务分支/推远端契约、可执行边界与风险；以及是否符合飞书原生 XML 排版规范（F1 全直角 SVG 架构图、T4 验收清单表/T3 对比表、N1 自动编号 `seq=\"auto\"`）。",
             '必须输出 JSON 代码块：```json\n{"approved": true|false, "summary": "...", "issues": ["..."]}\n```',
           ].join("\n"),
           messages: [
@@ -540,12 +543,21 @@ export class DevelopmentOrchestrator {
       previewRequired: lastHandoff?.previewRequired,
     });
 
+    const devReportXmlBody = isFeishuXmlDocument(lastDevReport)
+      ? lastDevReport.replace(/^<title\b[^>]*>[\s\S]*?<\/title>\s*/i, "")
+      : [
+          '<h1 seq="auto">实现摘要与自测结果</h1>',
+          ...lastDevReport
+            .split(/\r?\n\r?\n+/)
+            .map((p) => p.trim())
+            .filter(Boolean)
+            .map((p) => `<p>${escapeXmlText(p).replace(/\r?\n/g, "<br/>")}</p>`),
+        ].join("\n");
+
     const acceptanceMarkdown = this.deliveryGate.injectAcceptanceElements(
       [
-        `# ${params.runId} 研发验收报告`,
-        "",
-        "## 实现摘要与自测结果",
-        lastDevReport,
+        `<title>${escapeXmlText(`${params.runId} | 验收 | ${params.projectName || params.runId}`)}</title>`,
+        devReportXmlBody,
       ].join("\n"),
       delivery,
     );
