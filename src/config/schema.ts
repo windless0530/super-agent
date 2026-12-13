@@ -95,6 +95,9 @@ export interface RuntimeConfig {
     max_file_bytes: number;
     default_doc_skills: string[];
   };
+  intents?: {
+    config_file?: string;
+  };
   git: {
     platform: "github" | "gitlab" | "gitee" | "custom";
     default_namespace: string;

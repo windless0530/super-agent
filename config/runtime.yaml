@@ -30,6 +30,9 @@ skills:
     - "lark-doc"
     - "lark-whiteboard"
 
+intents:
+  config_file: "config/intents.yaml"
+
 git:
   platform: "github"
   default_namespace: "windless0530"

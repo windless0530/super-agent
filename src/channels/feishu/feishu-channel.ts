@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import * as lark from "@larksuiteoapi/node-sdk";
 import type { DevDeliveryGate } from "../../collaboration/dev-delivery.js";
 import type { DevelopmentOrchestrator } from "../../collaboration/orchestrator.js";
@@ -7,6 +9,7 @@ import {
   type RepoProvisioner,
 } from "../../collaboration/repo-provisioner.js";
 import type { ResearchWorkflow } from "../../collaboration/research-workflow.js";
+import type { IntentCatalog } from "../../config/intents.js";
 import { loadFeishuBotCredentials } from "../../config/loader.js";
 import {
   ALL_ROLES,
@@ -21,6 +24,7 @@ import type { Semaphore } from "../../runtime/semaphore.js";
 import type {
   ArbitrationRow,
   DashboardStatus,
+  InboxEventRow,
   OutboxMessageRow,
   SqliteStore,
   StageDecisionKind,
@@ -37,9 +41,40 @@ import {
   deriveProjectName,
   routeBoundThreadMessage,
   routeNewIntent,
+  sanitizeSummarizedTitle,
   stripUrlsAndMentions,
 } from "./intent-router.js";
-import type { LarkCliClient } from "./lark-cli-client.js";
+import { formatTaskDocTitle, type LarkCliClient } from "./lark-cli-client.js";
+import {
+  archiveAttachmentsIntoRunWorkspace,
+  buildAttachmentDestPath,
+  deduplicateAttachmentRefs,
+  extractAttachmentRefsFromInboxHistory,
+  extractAttachmentRefsFromRawEvent,
+  extractFeishuAttachmentRefs,
+  normalizeLegacyImageRefs,
+  parseFeishuMessageText,
+  understandInboundAttachments,
+  type FeishuResourceDownloader,
+  type InboundAttachmentRef,
+  type InboundImageRef,
+  type MultimodalIntakeResult,
+} from "./multimodal-intake.js";
+
+export {
+  extractFeishuAttachmentRefs,
+  parseFeishuMessageText,
+  type FeishuResourceDownloader,
+  type InboundAttachmentRef,
+  type InboundImageRef,
+  type MultimodalIntakeResult,
+};
+
+export type FeishuImageDownloader = (
+  messageId: string,
+  imageKey: string,
+  destPath: string,
+) => Promise<void>;
 
 export interface FeishuInboundEvent {
   eventId: string;
@@ -53,6 +88,8 @@ export interface FeishuInboundEvent {
   senderUnionId?: string;
   text: string;
   mentions?: Array<{ openId: string; name?: string }>;
+  images?: InboundImageRef[];
+  attachments?: InboundAttachmentRef[];
   raw?: unknown;
 }
 
@@ -204,6 +241,119 @@ export function buildFeishuPostPayload(
   return { zh_cn: zhCn };
 }
 
+export interface TrackedInteractiveCard {
+  messageId: string;
+  role: RoleName;
+  kind: "stage_acceptance" | "arbitration";
+  stage?: "research" | "development";
+  arbitrationId?: string;
+  resolved?: boolean;
+  createdAt: string;
+}
+
+export type FeishuCardPatcher = (
+  role: RoleName,
+  messageId: string,
+  card: Record<string, unknown>,
+) => Promise<void>;
+
+function extractFeishuMessageId(res: unknown): string | null {
+  const rec = asRecord(res);
+  const data = asRecord(rec?.data);
+  const id = data?.message_id ?? rec?.message_id;
+  return typeof id === "string" && id.trim().length > 0 ? id.trim() : null;
+}
+
+function readTrackedCards(metadataJson: string | null | undefined): TrackedInteractiveCard[] {
+  if (!metadataJson) return [];
+  try {
+    const parsed = asRecord(JSON.parse(metadataJson));
+    const list = parsed?.interactive_cards;
+    if (!Array.isArray(list)) return [];
+    const out: TrackedInteractiveCard[] = [];
+    for (const item of list) {
+      const rec = asRecord(item);
+      if (rec && typeof rec.messageId === "string" && typeof rec.kind === "string") {
+        out.push({
+          messageId: rec.messageId,
+          role: (typeof rec.role === "string" ? rec.role : "commander") as RoleName,
+          kind:
+            rec.kind === "arbitration" ? "arbitration" : "stage_acceptance",
+          stage:
+            rec.stage === "development"
+              ? "development"
+              : rec.stage === "research"
+                ? "research"
+                : undefined,
+          arbitrationId:
+            typeof rec.arbitrationId === "string" ? rec.arbitrationId : undefined,
+          resolved: Boolean(rec.resolved),
+          createdAt:
+            typeof rec.createdAt === "string"
+              ? rec.createdAt
+              : new Date().toISOString(),
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function inferCardTrackingMeta(
+  row: OutboxMessageRow,
+  payload: Record<string, unknown>,
+): { kind: "stage_acceptance" | "arbitration"; stage?: "research" | "development"; arbitrationId?: string } {
+  const payloadStr = JSON.stringify(payload);
+  const arbKeyMatch = row.idempotency_key.match(/^arb_card:(.+)$/);
+  if (arbKeyMatch?.[1] || payloadStr.includes('"resolve_arbitration"')) {
+    const arbMatch = payloadStr.match(/"arbitrationId"\s*:\s*"([^"]+)"/);
+    return {
+      kind: "arbitration",
+      arbitrationId: arbKeyMatch?.[1] || arbMatch?.[1],
+    };
+  }
+  if (
+    row.idempotency_key.startsWith("dev_ready_") ||
+    payloadStr.includes('"stage":"development"')
+  ) {
+    return { kind: "stage_acceptance", stage: "development" };
+  }
+  return { kind: "stage_acceptance", stage: "research" };
+}
+
+function formatDecisionBanner(
+  decision: StageDecisionKind,
+  triggerSource?: string,
+  opts?: { awaitingReworkInput?: boolean },
+): string {
+  const sourceSuffix =
+    triggerSource === "dashboard"
+      ? "（来自项目看板）"
+      : triggerSource === "feishu_text"
+        ? "（来自飞书消息指令）"
+        : "";
+  switch (decision) {
+    case "approve":
+      return `✅ 已手动确认：验收通过${sourceSuffix}`;
+    case "override_approve":
+      return `✅ 已强行确认通过${sourceSuffix}`;
+    case "start_dev":
+      return `🚀 已确认并启动研发阶段${sourceSuffix}`;
+    case "rework":
+      return opts?.awaitingReworkInput
+        ? `🔄 已打回返工，等待您在话题中回复修改原因或建议（支持图片/PDF）${sourceSuffix}`
+        : `🔄 已打回返工，团队正在继续修订${sourceSuffix}`;
+    case "reopen":
+      return opts?.awaitingReworkInput
+        ? `🔄 已重启本阶段，等待您在话题中回复新的调整指令（支持图片/PDF）${sourceSuffix}`
+        : `🔄 已重新开启任务，正在续跑${sourceSuffix}`;
+    case "fail":
+      return `❌ 已驳回该阶段产物${sourceSuffix}`;
+  }
+}
+
 function mergeMetadataJson(
   existingJson: string | null | undefined,
   patch: Record<string, unknown>,
@@ -227,6 +377,8 @@ export class FeishuChannel {
   private outboxTimer: ReturnType<typeof setInterval> | null = null;
   private drainingOutbox = false;
   private stopped = false;
+  private cardPatcher: FeishuCardPatcher | null = null;
+  private resourceDownloader: FeishuResourceDownloader | null = null;
 
   constructor(
     private readonly config: RuntimeConfig,
@@ -239,7 +391,193 @@ export class FeishuChannel {
     private readonly repoProvisioner: RepoProvisioner,
     private readonly deliveryGate: DevDeliveryGate,
     private readonly larkCli: LarkCliClient,
+    private readonly intentCatalog?: IntentCatalog,
   ) {}
+
+  setCardPatcher(patcher: FeishuCardPatcher | null): void {
+    this.cardPatcher = patcher;
+  }
+
+  setResourceDownloader(downloader: FeishuResourceDownloader | null): void {
+    this.resourceDownloader = downloader;
+  }
+
+  setImageDownloader(downloader: FeishuImageDownloader | null): void {
+    this.resourceDownloader = downloader
+      ? async (ref, destPath) => {
+          await downloader(ref.messageId, ref.fileKey ?? "", destPath);
+        }
+      : null;
+  }
+
+  trackInteractiveCard(runId: string, card: TrackedInteractiveCard): void {
+    const run = this.store.getWorkflowRun(runId);
+    if (!run) return;
+    const existing = readTrackedCards(run.metadata_json).filter(
+      (c) => c.messageId !== card.messageId,
+    );
+    const updatedList = [...existing, card].slice(-20);
+    this.store.updateWorkflowRun(runId, {
+      metadata_json: mergeMetadataJson(run.metadata_json, {
+        interactive_cards: updatedList,
+      }),
+    });
+  }
+
+  private markTrackedCardsResolved(runId: string, messageIds: Set<string>): void {
+    if (messageIds.size === 0) return;
+    const run = this.store.getWorkflowRun(runId);
+    if (!run) return;
+    const cards = readTrackedCards(run.metadata_json);
+    if (cards.length === 0) return;
+    const nextCards = cards.map((c) =>
+      messageIds.has(c.messageId) ? { ...c, resolved: true } : c,
+    );
+    this.store.updateWorkflowRun(runId, {
+      metadata_json: mergeMetadataJson(run.metadata_json, {
+        interactive_cards: nextCards,
+      }),
+    });
+  }
+
+  private async patchFeishuCard(
+    role: RoleName,
+    messageId: string,
+    card: Record<string, unknown>,
+  ): Promise<boolean> {
+    if (this.cardPatcher) {
+      await this.cardPatcher(role, messageId, card);
+      return true;
+    }
+    const bot = this.bots.get(role) || this.bots.get("commander");
+    if (!bot) return false;
+    const res = await bot.client.im.message.patch({
+      path: { message_id: messageId },
+      data: { content: JSON.stringify(card) },
+    });
+    assertFeishuOk(res, "Feishu card patch");
+    return true;
+  }
+
+  private async syncInteractiveCardsForStageDecision(
+    run: WorkflowRunRow,
+    opts: {
+      stage: "research" | "development";
+      decision: StageDecisionKind;
+      triggerSource?: string;
+      excludeMessageId?: string;
+      awaitingReworkInput?: boolean;
+    },
+  ): Promise<void> {
+    const cards = readTrackedCards(run.metadata_json);
+    const matching = cards.filter((c) => {
+      if (c.kind !== "stage_acceptance" || c.resolved) return false;
+      if (opts.decision === "start_dev") {
+        // Starting dev resolves any lingering research acceptance card too
+        return !c.stage || c.stage === "research" || c.stage === opts.stage;
+      }
+      return !c.stage || c.stage === opts.stage;
+    });
+    if (matching.length === 0) return;
+
+    const resolvedIds = new Set<string>();
+    const banner = formatDecisionBanner(opts.decision, opts.triggerSource, {
+      awaitingReworkInput: opts.awaitingReworkInput,
+    });
+    const dashboardUrl = `${this.config.server.public_url}/?q=${encodeURIComponent(run.run_id)}`;
+
+    await Promise.allSettled(
+      matching.map(async (card) => {
+        if (opts.excludeMessageId && card.messageId === opts.excludeMessageId) {
+          resolvedIds.add(card.messageId);
+          return;
+        }
+        const cardStage = card.stage ?? opts.stage;
+        const updatedCard = buildStageAcceptanceCard({
+          stage: cardStage,
+          runId: run.run_id,
+          projectName: run.project_name,
+          summaryLines: [
+            `**当前状态**：${run.status}`,
+            run.research_doc_url && cardStage === "research"
+              ? `📄 **方案文档**：[打开方案文档](${run.research_doc_url})`
+              : "",
+            run.acceptance_doc_url && cardStage === "development"
+              ? `📄 **验收报告**：[打开验收报告](${run.acceptance_doc_url})`
+              : "",
+          ].filter(Boolean),
+          docUrl:
+            (cardStage === "research"
+              ? run.research_doc_url
+              : run.acceptance_doc_url) || undefined,
+          previewUrl: run.preview_url || undefined,
+          dashboardUrl,
+          resolvedBanner: banner,
+        });
+        try {
+          const patched = await this.patchFeishuCard(card.role, card.messageId, updatedCard);
+          if (patched) resolvedIds.add(card.messageId);
+        } catch (err) {
+          console.warn(
+            `[FeishuChannel] Failed to sync stage card ${card.messageId} for ${run.run_id}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }),
+    );
+
+    this.markTrackedCardsResolved(run.run_id, resolvedIds);
+  }
+
+  private async syncInteractiveCardsForArbitration(
+    run: WorkflowRunRow,
+    arbitration: ArbitrationRow,
+    decision: string,
+    opts?: { triggerSource?: string; excludeMessageId?: string },
+  ): Promise<void> {
+    const cards = readTrackedCards(run.metadata_json);
+    const matching = cards.filter(
+      (c) =>
+        c.kind === "arbitration" &&
+        !c.resolved &&
+        (!c.arbitrationId || c.arbitrationId === arbitration.id),
+    );
+    if (matching.length === 0) return;
+
+    const sourceSuffix =
+      opts?.triggerSource === "dashboard"
+        ? "（来自项目看板）"
+        : opts?.triggerSource === "feishu_text"
+          ? "（来自飞书消息指令）"
+          : "";
+    const banner = `✅ 已完成仲裁：${decision}${sourceSuffix}`;
+    const resolvedCard = buildArbitrationCard(
+      run.run_id,
+      arbitration.id,
+      arbitration.phase,
+      arbitration.summary,
+      banner,
+    );
+    const resolvedIds = new Set<string>();
+
+    await Promise.allSettled(
+      matching.map(async (card) => {
+        if (opts?.excludeMessageId && card.messageId === opts.excludeMessageId) {
+          resolvedIds.add(card.messageId);
+          return;
+        }
+        try {
+          const patched = await this.patchFeishuCard(card.role, card.messageId, resolvedCard);
+          if (patched) resolvedIds.add(card.messageId);
+        } catch (err) {
+          console.warn(
+            `[FeishuChannel] Failed to sync arbitration card ${card.messageId} for ${run.run_id}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }),
+    );
+
+    this.markTrackedCardsResolved(run.run_id, resolvedIds);
+  }
 
   getBotStatuses(): Record<
     string,
@@ -370,10 +708,21 @@ export class FeishuChannel {
         if (!msg?.message_id) return;
         if (sender?.sender_type === "app") return; // ignore bot messages
 
-        const text = parseFeishuMessageText(
-          String(msg.message_type || ""),
-          String(msg.content || ""),
+        const msgType = String(msg.message_type || "");
+        const rawContent = String(msg.content || "");
+        const text = parseFeishuMessageText(msgType, rawContent);
+        const attachments = extractFeishuAttachmentRefs(
+          msgType,
+          rawContent,
+          String(msg.message_id),
         );
+        const images: InboundImageRef[] = attachments
+          .filter((a) => a.kind === "image")
+          .map((a) => ({
+            messageId: a.messageId,
+            imageKey: a.fileKey,
+            localPath: a.localPath,
+          }));
         const mentions = Array.isArray(msg.mentions)
           ? msg.mentions.map((mRaw) => {
               const m = asRecord(mRaw);
@@ -397,6 +746,8 @@ export class FeishuChannel {
           senderUnionId: senderId?.union_id ? String(senderId.union_id) : undefined,
           text,
           mentions,
+          images,
+          attachments,
           raw: dataRaw,
         });
       },
@@ -559,20 +910,41 @@ export class FeishuChannel {
       // Owned by this bot -> instant native `Get` reaction ACK before any LLM call
       await this.addReactionGet(evt.botRole, evt.messageId);
 
+      // Shared Stage 1 — Pluggable Multimodal Intake (images, PDFs, text/doc files)
+      // Identical intake pipeline for bound-thread rework/clarification AND new tasks.
+      const boundIntake = await this.ingestInboundMultimodal(evt, []);
+      const boundText = boundIntake.enrichedText || evt.text;
+      const boundMeta = this.readRunMetadataRecord(boundRun);
+      const awaitingReworkInput = Boolean(boundMeta.awaiting_rework_input);
+      const reworkStage =
+        boundMeta.rework_stage === "development"
+          ? "development"
+          : boundMeta.rework_stage === "research"
+            ? "research"
+            : undefined;
+
       const pendingArb = this.store.findPendingArbitrationForRun(boundRun.run_id);
       const pendingClar = this.store.getWaitingClarificationForRun(boundRun.run_id);
       const pendingSetup = this.store.getPendingDevSetup(boundRun.run_id);
 
       const boundRoute = routeBoundThreadMessage({
-        rawText: evt.text,
+        rawText: boundText,
         run: boundRun,
         pendingArbitrationId: pendingArb?.id,
         pendingClarificationId: pendingClar?.id,
         hasPendingDevSetup: Boolean(pendingSetup),
+        awaitingReworkInput,
+        reworkStage,
+        hasAttachments: boundIntake.localPaths.length > 0,
       });
 
       this.store.updateInboxStatus(evt.eventId, "processing");
-      await this.dispatchBoundRoute(boundRun, boundRoute, evt);
+      await this.dispatchBoundRoute(
+        boundRun,
+        boundRoute,
+        { ...evt, text: boundText },
+        boundIntake,
+      );
       this.store.updateInboxStatus(evt.eventId, "done");
       return { accepted: true, runId: boundRun.run_id };
     }
@@ -590,36 +962,67 @@ export class FeishuChannel {
     const history = evt.rootId
       ? this.store.getThreadInboxHistory(evt.chatId, evt.rootId)
       : [];
-    const route = routeNewIntent(evt.text, history);
 
-    if (route.action === "greeting") {
+    // 5.5 Shared Stage 1 — Multimodal Intake (images, PDFs, files) BEFORE intent routing/title/clarification
+    const intake = await this.ingestInboundMultimodal(evt, history);
+    const hasAttachments = intake.localPaths.length > 0;
+    const textForRouting = hasAttachments ? intake.enrichedText : evt.text;
+
+    const route = routeNewIntent(textForRouting, history);
+
+    if (route.action === "greeting" && !hasAttachments) {
       this.enqueueReply("commander", evt.messageId, route.replyHint, null, 10);
       this.store.updateInboxStatus(evt.eventId, "done");
       return { accepted: true };
     }
 
-    // 6. Summarize a concise ≤20-char task title via commander (with fast fallback)
-    const summarizedTitle = await this.summarizeProjectTitle(route.effectivePrompt);
+    const effectiveKind: WorkflowKind =
+      route.action === "start_workflow" ? route.kind : "research";
+    const basePrompt =
+      route.action === "start_workflow" ? route.effectivePrompt : textForRouting;
+    const enrichedPrompt =
+      intake.summaryMarkdown && !basePrompt.includes("[附件理解与 OCR 提取内容]")
+        ? `${basePrompt}\n\n[附件理解与 OCR 提取内容]\n${intake.summaryMarkdown}`
+        : basePrompt;
+
+    // 6. Stage 2 (New Task Only) — Unified commander understanding:
+    //    Intent whitelist routing (N intents + default) + <=20-char semantic title + clarity assessment
+    const assessment = await this.clarifier.assess({
+      prompt: enrichedPrompt,
+      kind: effectiveKind,
+      workspaceDir: this.config.server.workspace_root,
+      currentRound: 0,
+      intentCatalog: this.intentCatalog,
+    });
+    const summarizedTitle =
+      assessment.title && assessment.title.length >= 2
+        ? assessment.title
+        : await this.summarizeProjectTitle(enrichedPrompt);
 
     // 7. Create workflow run and bind Thread A
     const run = this.createRunAndBindThread({
-      prompt: route.effectivePrompt,
+      prompt: enrichedPrompt,
       projectName: summarizedTitle,
-      kind: route.kind,
+      kind: effectiveKind,
       chatId: evt.chatId,
       rootMessageId: rootKey,
     });
 
+    // Persist matched intent profile + archive downloaded inbound attachments into task workspace
+    this.store.updateWorkflowRun(run.run_id, {
+      metadata_json: mergeMetadataJson(run.metadata_json, {
+        intent_id: assessment.intentId,
+        intent_name: assessment.intentName,
+        ...(assessment.intentReason ? { intent_reason: assessment.intentReason } : {}),
+      }),
+    });
+    if (intake.localPaths.length > 0 || intake.summaryMarkdown) {
+      this.persistRunInboundAttachments(run.run_id, intake.localPaths, intake.summaryMarkdown);
+    }
+
     this.store.updateInboxStatus(evt.eventId, "done");
 
-    // 7. Non-intrusive pre-dispatch intent clarification
-    const assessment = await this.clarifier.assess({
-      prompt: route.effectivePrompt,
-      kind: route.kind,
-      workspaceDir: run.workspace_dir,
-      currentRound: 0,
-    });
-
+    // 8. Non-intrusive pre-dispatch intent clarification handling
     if (assessment.needsClarification && assessment.questions.length > 0) {
       const clarId = `clar_${run.run_id}_r1`;
       this.store.upsertPendingClarification({
@@ -646,13 +1049,21 @@ export class FeishuChannel {
       return { accepted: true, runId: run.run_id };
     }
 
-    // Clear intent -> freeze contract & dispatch immediately
+    // Clear intent -> freeze contract & dispatch via Shared Stage 3
     const contract = buildIntentContract({
-      prompt: route.effectivePrompt,
-      kind: route.kind,
+      prompt: enrichedPrompt,
+      kind: effectiveKind,
+      intentId: assessment.intentId,
+      intentName: assessment.intentName,
+      intentReason: assessment.intentReason,
+      imageOcrContext: intake.summaryMarkdown || undefined,
     });
     this.store.updateWorkflowRun(run.run_id, { intent_contract: contract });
-    await this.launchDispatchedRun(run.run_id, evt.messageId);
+    await this.dispatchTaskToStageWorker(run.run_id, {
+      mode: "new_task",
+      stage: effectiveKind === "development" ? "development" : "research",
+      replyToMessageId: evt.messageId,
+    });
     return { accepted: true, runId: run.run_id };
   }
 
@@ -710,32 +1121,34 @@ export class FeishuChannel {
     return run;
   }
 
-  async summarizeProjectTitle(prompt: string): Promise<string> {
+  async summarizeProjectTitle(prompt: string, timeoutMs = 60_000): Promise<string> {
     const fallback = deriveProjectName(prompt);
-    if (fallback.length <= 16 && prompt.trim().length <= 24) {
-      return fallback;
-    }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12_000);
+    const timer = setTimeout(() => controller.abort("title summary timeout"), timeoutMs);
     timer.unref?.();
     try {
       const res = await this.agents.getByRole("commander").run({
         label: "summarize-project-title",
-        systemPrompt:
-          "将用户任务需求概括为一个精炼的中文任务标题，严格不超过 20 个字，不要带引号、标点或前缀解释，只输出标题本身。",
-        messages: [{ role: "user", content: prompt.slice(0, 1200) }],
+        systemPrompt: [
+          "你是 SA-先知。请深入理解用户的完整任务意图，提炼出一个语义完整、精炼准确的中文任务标题。",
+          "硬性约束：",
+          "1. 严格不超过 20 个汉字/字符；",
+          "2. 禁止直接截取用户原话开头，禁止保留“分析一下”“帮我”“我现在要给”“研究下”等口语前缀；",
+          "3. 禁止输出引号、书名号、序号、句末标点或任何解释前缀；",
+          "4. 必须是语义完整的标题短语，严禁截断半句话。只输出标题本身。",
+        ].join("\n"),
+        messages: [{ role: "user", content: prompt.slice(0, 2000) }],
         workspaceDir: this.config.server.workspace_root,
         signal: controller.signal,
       });
-      const candidate = res.text
-        .replace(/[\r\n"“”'‘’《》【】[\]]+/g, "")
-        .replace(/^标题[:：]\s*/, "")
-        .trim();
+      const candidate = sanitizeSummarizedTitle(res.text, 20);
       if (candidate.length >= 2) {
-        return candidate.length > 20 ? candidate.slice(0, 20) : candidate;
+        return candidate;
       }
-    } catch {
-      // fallback cleanly
+    } catch (err) {
+      console.warn(
+        `[FeishuChannel] summarizeProjectTitle fallback (${fallback}): ${err instanceof Error ? err.message : String(err)}`,
+      );
     } finally {
       clearTimeout(timer);
     }
@@ -774,7 +1187,16 @@ export class FeishuChannel {
     const run = this.store.getWorkflowRun(runId);
     if (!run) return null;
 
-    const existing = this.getStageChatId(run, stage);
+    let existing = this.getStageChatId(run, stage);
+    if (!existing && run.worker_chat_id) {
+      // Defensive reuse: if an older/seeded run already has a worker_chat_id for this stage,
+      // never create a duplicate group.
+      const otherStage = stage === "research" ? "development" : "research";
+      const otherChatId = this.getStageChatId(run, otherStage);
+      if (otherChatId !== run.worker_chat_id) {
+        existing = run.worker_chat_id;
+      }
+    }
     if (existing) return existing;
 
     const groupName = formatWorkerGroupName(stage, run.run_id, run.project_name);
@@ -840,21 +1262,319 @@ export class FeishuChannel {
   ): Promise<void> {
     const run = this.store.getWorkflowRun(runId);
     if (!run) return;
+    await this.dispatchTaskToStageWorker(runId, {
+      mode: "new_task",
+      stage: run.kind === "development" ? "development" : "research",
+      replyToMessageId,
+    });
+  }
 
-    const initialStage: "research" | "development" =
-      run.kind === "development" ? "development" : "research";
-    await this.ensureStageWorkerGroup(runId, initialStage, replyToMessageId);
+  /**
+   * Shared Stage 3 — Unified Task & Rework Dispatcher to Stage Worker Group.
+   * Used identically by BOTH new tasks and rework prompts (for Research and Development):
+   * - Archives any newly attached multimodal files into `<run.workspace_dir>/inbound/`
+   * - Reuses existing stage Worker Group (never creates a duplicate group on rework)
+   * - Preserves existing intent profile, task title, and Feishu doc bindings on rework
+   * - Clears `awaiting_rework_input` and syncs open interactive cards
+   * - Schedules execution under the global workflow semaphore
+   */
+  async dispatchTaskToStageWorker(
+    runId: string,
+    opts: {
+      mode: "new_task" | "rework";
+      stage: "research" | "development";
+      instruction?: string;
+      replyToMessageId?: string | null;
+      localAttachments?: string[];
+      ocrSummary?: string;
+      triggerSource?: string;
+      decisionKind?: StageDecisionKind;
+    },
+  ): Promise<WorkflowRunRow | undefined> {
+    const run = this.store.getWorkflowRun(runId);
+    if (!run) return undefined;
 
-    // Run workflow asynchronously under global workflow semaphore
-    runDetached(`workflow:${runId}`, () =>
+    if ((opts.localAttachments && opts.localAttachments.length > 0) || opts.ocrSummary) {
+      this.persistRunInboundAttachments(
+        runId,
+        opts.localAttachments ?? [],
+        opts.ocrSummary ?? "",
+      );
+    }
+
+    if (opts.mode === "rework") {
+      const latest = this.store.getWorkflowRun(runId) ?? run;
+      const nextStatus: DashboardStatus =
+        opts.stage === "development" ? "研发中" : "调研中";
+      const nextPhase =
+        opts.decisionKind === "reopen"
+          ? opts.stage === "development"
+            ? "dev_reopened"
+            : "research_reopened"
+          : opts.stage === "development"
+            ? "dev_rework"
+            : "research_rework";
+
+      const updatedRun =
+        this.store.updateWorkflowRun(
+          runId,
+          {
+            status: nextStatus,
+            phase: nextPhase,
+            metadata_json: mergeMetadataJson(latest.metadata_json, {
+              awaiting_rework_input: false,
+              rework_stage: null,
+            }),
+          },
+          {
+            triggerSource: opts.triggerSource || "feishu_text",
+            actor: "owner",
+            reason: opts.instruction?.slice(0, 200) || "返工修订指令",
+            metadata: { stage: opts.stage, mode: "rework" },
+          },
+        ) ?? latest;
+
+      await this.syncInteractiveCardsForStageDecision(updatedRun, {
+        stage: opts.stage,
+        decision: opts.decisionKind ?? "rework",
+        triggerSource: opts.triggerSource || "feishu_text",
+      });
+
+      if (opts.replyToMessageId) {
+        const stageLabel = opts.stage === "development" ? "研发" : "调研";
+        const attachNote =
+          opts.localAttachments && opts.localAttachments.length > 0
+            ? `（已解析并归档 ${opts.localAttachments.length} 份新附件）`
+            : "";
+        this.enqueueReply(
+          "commander",
+          opts.replyToMessageId,
+          `🔄 收到${stageLabel}返工指令${attachNote}，已沿用原意图与原协作群转发团队续跑 ${runId} 并原地更新原文档...`,
+          runId,
+          8,
+        );
+      }
+    }
+
+    await this.launchStageWorker(runId, {
+      mode: opts.mode,
+      stage: opts.stage,
+      instruction: opts.instruction,
+      replyToMessageId: opts.replyToMessageId,
+    });
+    return this.store.getWorkflowRun(runId) ?? run;
+  }
+
+  private async launchStageWorker(
+    runId: string,
+    opts: {
+      mode: "new_task" | "rework";
+      stage: "research" | "development";
+      instruction?: string;
+      replyToMessageId?: string | null;
+    },
+  ): Promise<void> {
+    // Reuses existing stage worker group if present; only creates on first dispatch of that stage.
+    await this.ensureStageWorkerGroup(runId, opts.stage, opts.replyToMessageId);
+
+    const tag = `${opts.mode}-${opts.stage}:${runId}`;
+    runDetached(tag, () =>
       this.workflowSemaphore.run(async () => {
-        if (run.kind === "development") {
-          await this.executeDevPhase(runId);
+        if (opts.stage === "development") {
+          await this.executeDevPhase(
+            runId,
+            null,
+            opts.mode === "rework"
+              ? {
+                  startFromPhase: "phase2",
+                  humanDecisionNote: opts.instruction,
+                }
+              : undefined,
+          );
         } else {
-          await this.executeResearchPhase(runId);
+          await this.executeResearchPhase(
+            runId,
+            opts.mode === "rework" ? opts.instruction : undefined,
+          );
         }
       }),
     );
+  }
+
+  private readRunMetadataRecord(run: WorkflowRunRow): Record<string, unknown> {
+    if (!run.metadata_json) return {};
+    try {
+      return asRecord(JSON.parse(run.metadata_json)) ?? {};
+    } catch {
+      return {};
+    }
+  }
+
+  private readRunAttachmentPaths(run: WorkflowRunRow): string[] {
+    const meta = this.readRunMetadataRecord(run);
+    const fromAttachments = Array.isArray(meta.inbound_attachments)
+      ? meta.inbound_attachments.map(String)
+      : [];
+    const fromLegacyImages = Array.isArray(meta.inbound_images)
+      ? meta.inbound_images.map(String)
+      : [];
+    return Array.from(new Set([...fromAttachments, ...fromLegacyImages])).filter(Boolean);
+  }
+
+  private persistRunInboundAttachments(
+    runId: string,
+    newPaths: string[],
+    summaryMarkdown: string,
+  ): string[] {
+    const run = this.store.getWorkflowRun(runId);
+    if (!run) return [];
+    const meta = this.readRunMetadataRecord(run);
+    const prevAttachments = this.readRunAttachmentPaths(run);
+    const archived = archiveAttachmentsIntoRunWorkspace(
+      run.workspace_dir,
+      newPaths,
+      prevAttachments.length,
+    );
+    const mergedAttachments = Array.from(new Set([...prevAttachments, ...archived]));
+    const prevOcr = typeof meta.image_ocr_context === "string" ? meta.image_ocr_context : "";
+    const mergedOcr =
+      summaryMarkdown && !prevOcr.includes(summaryMarkdown)
+        ? [prevOcr, summaryMarkdown].filter(Boolean).join("\n\n---\n\n")
+        : prevOcr;
+
+    this.store.updateWorkflowRun(runId, {
+      metadata_json: mergeMetadataJson(run.metadata_json, {
+        ...(mergedAttachments.length > 0
+          ? {
+              inbound_attachments: mergedAttachments,
+              inbound_images: mergedAttachments,
+            }
+          : {}),
+        ...(mergedOcr ? { image_ocr_context: mergedOcr } : {}),
+      }),
+    });
+    return archived;
+  }
+
+  private async fetchMessageAttachmentRefsById(
+    messageId: string,
+  ): Promise<InboundAttachmentRef[]> {
+    const bot = this.bots.get("commander");
+    if (!bot || !messageId) return [];
+    try {
+      const res = await bot.client.im.message.get({
+        path: { message_id: messageId },
+      });
+      const rec = asRecord(res);
+      const data = asRecord(rec?.data);
+      const items = Array.isArray(data?.items) ? data.items : [];
+      const out: InboundAttachmentRef[] = [];
+      for (const itemRaw of items) {
+        const item = asRecord(itemRaw);
+        const body = asRecord(item?.body);
+        const msgType = String(item?.msg_type || item?.message_type || "");
+        const content = String(body?.content || "");
+        out.push(...extractFeishuAttachmentRefs(msgType, content, messageId));
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  private async downloadInboundAttachment(
+    ref: InboundAttachmentRef,
+    mediaDir: string,
+    index: number,
+  ): Promise<string | null> {
+    if (ref.localPath && fs.existsSync(ref.localPath)) {
+      return ref.localPath;
+    }
+    if (!ref.fileKey) return null;
+
+    fs.mkdirSync(mediaDir, { recursive: true });
+    const destPath = buildAttachmentDestPath(ref, mediaDir, index);
+    if (fs.existsSync(destPath) && fs.statSync(destPath).size > 0) {
+      return destPath;
+    }
+
+    try {
+      if (this.resourceDownloader) {
+        await this.resourceDownloader(ref, destPath);
+        return fs.existsSync(destPath) ? destPath : null;
+      }
+      const bot = this.bots.get("commander");
+      if (!bot) return null;
+      const resource = await bot.client.im.messageResource.get({
+        path: { message_id: ref.messageId, file_key: ref.fileKey },
+        params: { type: ref.kind },
+      });
+      await resource.writeFile(destPath);
+      return fs.existsSync(destPath) ? destPath : null;
+    } catch (err) {
+      console.warn(
+        `[FeishuChannel] Failed to download ${ref.kind} ${ref.fileKey} from ${ref.messageId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Shared Stage 1 — Pluggable Multimodal Intake (images, PDFs, text/doc files).
+   * Used identically for BOTH new tasks and rework prompts before routing/dispatch.
+   */
+  async ingestInboundMultimodal(
+    evt: FeishuInboundEvent,
+    history: InboxEventRow[],
+  ): Promise<MultimodalIntakeResult> {
+    const rawRefs: InboundAttachmentRef[] = [];
+    if (Array.isArray(evt.attachments)) {
+      rawRefs.push(...evt.attachments);
+    }
+    if (Array.isArray(evt.images)) {
+      rawRefs.push(...normalizeLegacyImageRefs(evt.images));
+    }
+    rawRefs.push(...extractAttachmentRefsFromRawEvent(evt.raw, evt.messageId));
+    rawRefs.push(...extractAttachmentRefsFromInboxHistory(history));
+
+    // If replying to an older parent/root message that isn't in inbox_events, backfill its attachments once
+    const knownMsgIds = new Set<string>([
+      evt.messageId,
+      ...history.map((h) => h.message_id),
+    ]);
+    for (const candidateId of [evt.rootId, evt.parentId]) {
+      if (candidateId && !knownMsgIds.has(candidateId)) {
+        knownMsgIds.add(candidateId);
+        const fetched = await this.fetchMessageAttachmentRefsById(candidateId);
+        rawRefs.push(...fetched);
+      }
+    }
+
+    const deduped = deduplicateAttachmentRefs(rawRefs);
+    if (deduped.length === 0) {
+      return {
+        localPaths: [],
+        summaryMarkdown: "",
+        enrichedText: evt.text.trim(),
+      };
+    }
+
+    const mediaDir = path.join(this.config.server.workspace_root, ".inbound-media");
+    const localPaths: string[] = [];
+    for (let i = 0; i < deduped.length; i += 1) {
+      const ref = deduped[i];
+      if (!ref) continue;
+      const downloaded = await this.downloadInboundAttachment(ref, mediaDir, i);
+      if (downloaded) localPaths.push(downloaded);
+    }
+
+    return understandInboundAttachments({
+      text: evt.text,
+      localPaths,
+      agents: this.agents,
+      workspaceRoot: this.config.server.workspace_root,
+      label: `multimodal-intake:${evt.messageId}`,
+    });
   }
 
   async executeResearchPhase(
@@ -865,6 +1585,9 @@ export class FeishuChannel {
     if (!run) return;
 
     const researchChatId = await this.ensureStageWorkerGroup(runId, "research");
+    const meta = this.readRunMetadataRecord(run);
+    const intentId = typeof meta.intent_id === "string" ? meta.intent_id : undefined;
+    const inboundAttachmentPaths = this.readRunAttachmentPaths(run);
 
     try {
       const result = await this.researchWorkflow.run({
@@ -872,6 +1595,9 @@ export class FeishuChannel {
         projectName: run.project_name,
         prompt: run.prompt,
         intentContract: run.intent_contract,
+        intentId,
+        inboundAttachmentPaths,
+        inboundImagePaths: inboundAttachmentPaths,
         workspaceDir: run.workspace_dir,
         humanRevisionInstruction,
         onRoleMessage: async (role, msg) => {
@@ -1056,6 +1782,7 @@ export class FeishuChannel {
     if (!run) return;
 
     const devChatId = await this.ensureStageWorkerGroup(runId, "development");
+    const inboundAttachmentPaths = this.readRunAttachmentPaths(run);
 
     try {
       const res = await this.devOrchestrator.run({
@@ -1065,6 +1792,7 @@ export class FeishuChannel {
         intentContract: run.intent_contract,
         researchMarkdown,
         repoHint: run.repo_url,
+        inboundAttachmentPaths,
         workspaceDir: run.workspace_dir,
         startFromPhase: opts?.startFromPhase,
         humanDecisionNote: opts?.humanDecisionNote,
@@ -1242,7 +1970,22 @@ export class FeishuChannel {
     run: WorkflowRunRow,
     route: ReturnType<typeof routeBoundThreadMessage>,
     evt: FeishuInboundEvent,
+    intake?: MultimodalIntakeResult,
   ): Promise<void> {
+    // For non-rework bound actions that carried attachments (e.g. clarification reply or Q&A photo/PDF),
+    // archive them into the run workspace before executing the action.
+    if (
+      route.action !== "rework_task" &&
+      intake &&
+      (intake.localPaths.length > 0 || intake.summaryMarkdown)
+    ) {
+      this.persistRunInboundAttachments(
+        run.run_id,
+        intake.localPaths,
+        intake.summaryMarkdown,
+      );
+    }
+
     switch (route.action) {
       case "explicit_command": {
         if (route.command === "status") {
@@ -1261,12 +2004,17 @@ export class FeishuChannel {
           return;
         }
         if (route.command === "cancel") {
-          const nextStatus: DashboardStatus = run.status.startsWith("研发")
-            ? "研发失败"
-            : "调研失败";
-          this.store.updateWorkflowRun(run.run_id, {
-            status: nextStatus,
-            phase: "cancelled_by_owner",
+          const isDev = run.status.startsWith("研发");
+          const nextStatus: DashboardStatus = isDev ? "研发失败" : "调研失败";
+          const cancelledRun =
+            this.store.updateWorkflowRun(run.run_id, {
+              status: nextStatus,
+              phase: "cancelled_by_owner",
+            }) ?? run;
+          await this.syncInteractiveCardsForStageDecision(cancelledRun, {
+            stage: isDev ? "development" : "research",
+            decision: "fail",
+            triggerSource: "feishu_text",
           });
           this.enqueueReply(
             "commander",
@@ -1279,12 +2027,6 @@ export class FeishuChannel {
         }
         if (route.command === "start_dev") {
           const repoHint = extractRepoHintFromText(route.text) || run.repo_url;
-          this.store.updateWorkflowRun(run.run_id, {
-            kind: "development",
-            status: "研发中",
-            phase: "dev_starting",
-            repo_url: repoHint,
-          });
           this.enqueueReply(
             "commander",
             evt.messageId,
@@ -1292,9 +2034,14 @@ export class FeishuChannel {
             run.run_id,
             5,
           );
-          runDetached(`start-dev:${run.run_id}`, () =>
-            this.workflowSemaphore.run(() => this.executeDevPhase(run.run_id)),
-          );
+          await this.applyStageDecision({
+            runId: run.run_id,
+            decision: "start_dev",
+            feedback: route.text,
+            repoUrl: repoHint || undefined,
+            decidedBy: evt.senderOpenId,
+            triggerSource: "feishu_text",
+          });
           return;
         }
         return;
@@ -1305,6 +2052,7 @@ export class FeishuChannel {
           route.arbitrationId,
           route.decisionText,
           evt.senderOpenId,
+          { triggerSource: "feishu_text" },
         );
         return;
       }
@@ -1319,12 +2067,20 @@ export class FeishuChannel {
           useDefaults ? "skipped" : "resolved",
           JSON.stringify({ text: route.answerText }),
         );
+        const clarMeta = this.readRunMetadataRecord(run);
         const contract = buildIntentContract({
           prompt: run.prompt,
           kind: run.kind,
           questions,
           userAnswers: route.answerText,
           usedDefaults: useDefaults,
+          intentId: typeof clarMeta.intent_id === "string" ? clarMeta.intent_id : undefined,
+          intentName: typeof clarMeta.intent_name === "string" ? clarMeta.intent_name : undefined,
+          intentReason: typeof clarMeta.intent_reason === "string" ? clarMeta.intent_reason : undefined,
+          imageOcrContext:
+            typeof clarMeta.image_ocr_context === "string"
+              ? clarMeta.image_ocr_context
+              : undefined,
         });
         this.store.updateWorkflowRun(run.run_id, {
           intent_contract: contract,
@@ -1356,19 +2112,20 @@ export class FeishuChannel {
         return;
       }
 
-      case "revise_research": {
-        this.enqueueReply(
-          "commander",
-          evt.messageId,
-          `🔄 收到方案修订指令，正在续跑 ${run.run_id} 调研工作流并原地更新原文档...`,
-          run.run_id,
-          8,
-        );
-        runDetached(`revise-research:${run.run_id}`, () =>
-          this.workflowSemaphore.run(() =>
-            this.executeResearchPhase(run.run_id, route.instruction),
-          ),
-        );
+      case "rework_task": {
+        // Unified rework pipeline:
+        // - Multimodal attachments already understood via Shared Stage 1 (`ingestInboundMultimodal`)
+        // - Skips intent re-classification & re-titling (reuses existing intent_id & project_name)
+        // - Archives new attachments, clears awaiting_rework_input, reuses existing stage Worker Group & doc!
+        await this.dispatchTaskToStageWorker(run.run_id, {
+          mode: "rework",
+          stage: route.stage,
+          instruction: route.instruction,
+          replyToMessageId: evt.messageId,
+          localAttachments: intake?.localPaths,
+          ocrSummary: intake?.summaryMarkdown,
+          triggerSource: "feishu_text",
+        });
         return;
       }
 
@@ -1383,6 +2140,7 @@ export class FeishuChannel {
     arbitrationId: string,
     decision: string,
     decidedBy: string,
+    opts?: { triggerSource?: string; excludeMessageId?: string },
   ): Promise<{ ok: boolean; arbitration?: ArbitrationRow }> {
     const resolved = this.store.resolveArbitration(arbitrationId, decision, decidedBy);
     if (!resolved) return { ok: false };
@@ -1415,6 +2173,12 @@ export class FeishuChannel {
       );
     }
 
+    const latestRun = this.store.getWorkflowRun(run.run_id) ?? run;
+    await this.syncInteractiveCardsForArbitration(latestRun, resolved, decision, {
+      triggerSource: opts?.triggerSource ?? (decidedBy === "dashboard_owner" ? "dashboard" : undefined),
+      excludeMessageId: opts?.excludeMessageId,
+    });
+
     if (run.thread_a_root_msg_id) {
       this.enqueueReply(
         "commander",
@@ -1434,6 +2198,7 @@ export class FeishuChannel {
     repoUrl?: string;
     decidedBy: string;
     triggerSource?: string;
+    excludeMessageId?: string;
   }): Promise<WorkflowRunRow | undefined> {
     if (this.decisionLocks.has(params.runId)) {
       return this.store.getWorkflowRun(params.runId);
@@ -1441,12 +2206,23 @@ export class FeishuChannel {
     this.decisionLocks.add(params.runId);
 
     try {
-      let scheduleFn: (() => void) | null = null;
+      const txState: {
+        scheduleFn: (() => void) | null;
+        resolvedStage: "research" | "development";
+        enteredAwaitingReworkInput: boolean;
+        shouldPromptReworkInput: boolean;
+      } = {
+        scheduleFn: null,
+        resolvedStage: "research",
+        enteredAwaitingReworkInput: false,
+        shouldPromptReworkInput: false,
+      };
 
       const updated = this.store.transaction(() => {
         const run = this.store.getWorkflowRun(params.runId);
         if (!run) return undefined;
 
+        const meta = this.readRunMetadataRecord(run);
         const isDevStage =
           run.status.startsWith("研发") || run.phase.startsWith("dev_");
         const stage: "research" | "development" =
@@ -1455,6 +2231,7 @@ export class FeishuChannel {
             : isDevStage
               ? "development"
               : "research";
+        txState.resolvedStage = stage;
 
         // CAS idempotency guards: prevent duplicate concurrent workflows from double-clicks
         if (params.decision === "start_dev" && run.status === "研发中") {
@@ -1475,10 +2252,31 @@ export class FeishuChannel {
           return run;
         }
 
+        const rawFeedback = params.feedback?.trim() ?? "";
+        const isPromptlessReworkOrReopen =
+          (params.decision === "rework" || params.decision === "reopen") &&
+          (!rawFeedback || rawFeedback === "飞书卡片点击打回返工，请按意见继续完善");
+
+        // Idempotency guard for double-clicking "打回返工" / "重开调研" / "重启研发"
+        if (
+          isPromptlessReworkOrReopen &&
+          Boolean(meta.awaiting_rework_input) &&
+          meta.rework_stage === stage
+        ) {
+          txState.enteredAwaitingReworkInput = true;
+          return run;
+        }
+
         const audit = {
           triggerSource: params.triggerSource || "dashboard",
           actor: params.decidedBy,
-          reason: params.feedback || `阶段决策: ${params.decision}`,
+          reason:
+            rawFeedback ||
+            (isPromptlessReworkOrReopen
+              ? params.decision === "reopen"
+                ? `已${stage === "development" ? "重启研发" : "重开调研"}，等待主串回复新的调整指令`
+                : "已打回返工，等待主串回复打回原因与修改建议"
+              : `阶段决策: ${params.decision}`),
           metadata: { stage, decision: params.decision },
         };
 
@@ -1487,9 +2285,18 @@ export class FeishuChannel {
           run_id: run.run_id,
           stage,
           decision: params.decision,
-          feedback: params.feedback ?? null,
+          feedback: rawFeedback || null,
           decided_by: params.decidedBy,
         });
+
+        const clearReworkWaitPatch = meta.awaiting_rework_input
+          ? {
+              metadata_json: mergeMetadataJson(run.metadata_json, {
+                awaiting_rework_input: false,
+                rework_stage: null,
+              }),
+            }
+          : {};
 
         if (params.decision === "approve" || params.decision === "override_approve") {
           const nextStatus: DashboardStatus =
@@ -1502,6 +2309,7 @@ export class FeishuChannel {
                 params.decision === "override_approve"
                   ? `${stage}_override_approved`
                   : `${stage}_approved`,
+              ...clearReworkWaitPatch,
             },
             audit,
           );
@@ -1515,6 +2323,7 @@ export class FeishuChannel {
             {
               status: nextStatus,
               phase: `${stage}_rejected`,
+              ...clearReworkWaitPatch,
             },
             audit,
           );
@@ -1523,7 +2332,7 @@ export class FeishuChannel {
         if (params.decision === "start_dev") {
           const repoHint =
             params.repoUrl?.trim() ||
-            extractRepoHintFromText(params.feedback || "") ||
+            extractRepoHintFromText(rawFeedback) ||
             run.repo_url;
           const next = this.store.updateWorkflowRun(
             run.run_id,
@@ -1532,19 +2341,50 @@ export class FeishuChannel {
               status: "研发中",
               phase: "dev_starting",
               repo_url: repoHint,
+              ...clearReworkWaitPatch,
             },
             audit,
           );
-          scheduleFn = () =>
+          txState.scheduleFn = () => {
             runDetached(`decision-start-dev:${run.run_id}`, () =>
-              this.workflowSemaphore.run(() => this.executeDevPhase(run.run_id)),
+              this.launchStageWorker(run.run_id, {
+                mode: "new_task",
+                stage: "development",
+              }),
             );
+          };
           return next;
         }
 
-        // rework or reopen
+        // "打回返工" (rework) or "重开调研 / 重启研发" (reopen) without explicit feedback:
+        // Do NOT launch a blind workflow! Put run into awaiting_rework_input state and have SA-先知
+        // reply in Thread A asking for the reason / revision instructions (text/image/PDF).
+        if (isPromptlessReworkOrReopen) {
+          txState.enteredAwaitingReworkInput = true;
+          txState.shouldPromptReworkInput = true;
+          const waitingStatus: DashboardStatus =
+            stage === "development" ? "研发待验收" : "调研待验收";
+          return this.store.updateWorkflowRun(
+            run.run_id,
+            {
+              status: waitingStatus,
+              phase:
+                stage === "development"
+                  ? "dev_awaiting_rework_input"
+                  : "research_awaiting_rework_input",
+              metadata_json: mergeMetadataJson(run.metadata_json, {
+                awaiting_rework_input: true,
+                rework_stage: stage,
+                rework_action: params.decision,
+              }),
+            },
+            audit,
+          );
+        }
+
+        // Rework (with real feedback from Dashboard/API) or Reopen
         const feedback =
-          params.feedback?.trim() ||
+          rawFeedback ||
           (params.decision === "reopen"
             ? "人工重开任务，请复核并继续完善"
             : "请根据验收反馈继续完善修改");
@@ -1556,15 +2396,19 @@ export class FeishuChannel {
               status: "调研中",
               phase:
                 params.decision === "reopen" ? "research_reopened" : "research_rework",
+              ...clearReworkWaitPatch,
             },
             audit,
           );
-          scheduleFn = () =>
+          txState.scheduleFn = () => {
             runDetached(`decision-research:${run.run_id}`, () =>
-              this.workflowSemaphore.run(() =>
-                this.executeResearchPhase(run.run_id, feedback),
-              ),
+              this.launchStageWorker(run.run_id, {
+                mode: "rework",
+                stage: "research",
+                instruction: feedback,
+              }),
             );
+          };
           return next;
         } else {
           const next = this.store.updateWorkflowRun(
@@ -1572,26 +2416,72 @@ export class FeishuChannel {
             {
               status: "研发中",
               phase: params.decision === "reopen" ? "dev_reopened" : "dev_rework",
+              ...clearReworkWaitPatch,
             },
             audit,
           );
-          scheduleFn = () =>
+          txState.scheduleFn = () => {
             runDetached(`decision-dev:${run.run_id}`, () =>
-              this.workflowSemaphore.run(() =>
-                this.executeDevPhase(run.run_id, null, {
-                  startFromPhase: "phase2",
-                  humanDecisionNote: `验收操作（${params.decision}）：${feedback}`,
-                }),
-              ),
+              this.launchStageWorker(run.run_id, {
+                mode: "rework",
+                stage: "development",
+                instruction: `验收操作（${params.decision}）：${feedback}`,
+              }),
             );
+          };
           return next;
         }
       });
 
-      if (scheduleFn) {
-        (scheduleFn as () => void)();
+      if (updated) {
+        await this.syncInteractiveCardsForStageDecision(updated, {
+          stage: txState.resolvedStage,
+          decision: params.decision,
+          triggerSource:
+            params.triggerSource ??
+            (params.decidedBy === "dashboard_owner" ? "dashboard" : undefined),
+          excludeMessageId: params.excludeMessageId,
+          awaitingReworkInput: txState.enteredAwaitingReworkInput,
+        });
+
+        if (txState.shouldPromptReworkInput) {
+          const isDev = txState.resolvedStage === "development";
+          const stageLabel = isDev ? "研发" : "调研";
+          const promptText =
+            params.decision === "reopen"
+              ? [
+                  `收到，已为您${isDev ? "重启研发" : "重开调研"}（\`${updated.run_id}\`），当前先暂停推进、等待您的新指令。`,
+                  "",
+                  "请直接在本话题告诉我本次重启的调整方向、待修复问题或补充要求（支持文字、图片、PDF 等附件）。收到您的回复后，我会立即解析并分流至原协作群，开启新一轮导师处理与圣裁审核流程。",
+                ].join("\n")
+              : [
+                  `收到，已为您打回${stageLabel}返工（\`${updated.run_id}\`），当前先暂停推进、等待您的修改建议。`,
+                  "",
+                  "请直接在本话题告诉我这次打回的原因、具体修复建议或补充材料（支持文字、图片、PDF 等附件）。收到您的回复后，我会立即解析并沿用原意图与原协作群，通知导师修改、圣裁复审并原地更新原文档。",
+                ].join("\n");
+          if (updated.thread_a_root_msg_id) {
+            this.enqueueReply("commander", updated.thread_a_root_msg_id, promptText, updated.run_id, 6);
+          } else if (this.config.feishu.owner_open_id) {
+            this.store.enqueueOutbox({
+              id: `ob_rework_wait_${updated.run_id}_${Date.now()}`,
+              idempotency_key: `rework_wait:${updated.run_id}:${Date.now()}`,
+              run_id: updated.run_id,
+              bot_role: "commander",
+              target_type: "dm_text",
+              target_id: this.config.feishu.owner_open_id,
+              payload_json: JSON.stringify({ text: promptText }),
+              priority: 6,
+              depends_on_id: null,
+            });
+          }
+          await this.drainOutbox();
+        }
       }
-      return updated;
+
+      if (txState.scheduleFn) {
+        txState.scheduleFn();
+      }
+      return updated ? (this.store.getWorkflowRun(updated.run_id) ?? updated) : undefined;
     } finally {
       this.decisionLocks.delete(params.runId);
     }
@@ -1628,11 +2518,26 @@ export class FeishuChannel {
 
     if (kind === "resolve_arbitration") {
       try {
-        await this.resolveArbitration(
-          String(action.actionValue.arbitrationId || ""),
-          String(action.actionValue.decision || ""),
-          actor,
-        );
+        const arbId = String(action.actionValue.arbitrationId || "");
+        const arbDecision = String(action.actionValue.decision || "");
+        const res = await this.resolveArbitration(arbId, arbDecision, actor, {
+          triggerSource: "feishu_card",
+          excludeMessageId: action.openMessageId,
+        });
+        const arb = res.arbitration ?? this.store.getArbitration(arbId);
+        if (arb) {
+          const resolvedCard = buildArbitrationCard(
+            arb.run_id,
+            arb.id,
+            arb.phase,
+            arb.summary,
+            `✅ 已完成仲裁：${arb.decision || arbDecision}`,
+          );
+          return {
+            toast: { type: "success", content: "仲裁决定已生效，任务正在续跑" },
+            card: { type: "raw", data: resolvedCard },
+          };
+        }
         return { toast: { type: "success", content: "仲裁决定已生效，任务正在续跑" } };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1683,6 +2588,7 @@ export class FeishuChannel {
             feedback: "飞书卡片点击验收通过并启动研发",
             decidedBy: actor,
             triggerSource: "feishu_card",
+            excludeMessageId: action.openMessageId,
           });
           await this.applyStageDecision({
             runId,
@@ -1690,6 +2596,7 @@ export class FeishuChannel {
             feedback: "飞书卡片一键启动研发",
             decidedBy: actor,
             triggerSource: "feishu_card",
+            excludeMessageId: action.openMessageId,
           });
           resolvedLabel = "✅ 已确认验收通过，并已自动启动研发阶段";
         } else if (["approve", "rework", "fail"].includes(rawDecision)) {
@@ -1700,16 +2607,17 @@ export class FeishuChannel {
               rawDecision === "approve"
                 ? "飞书卡片手动确认验收通过"
                 : rawDecision === "rework"
-                  ? "飞书卡片点击打回返工，请按意见继续完善"
+                  ? ""
                   : "飞书卡片点击驳回",
             decidedBy: actor,
             triggerSource: "feishu_card",
+            excludeMessageId: action.openMessageId,
           });
           resolvedLabel =
             rawDecision === "approve"
               ? "✅ 已手动确认：验收通过"
               : rawDecision === "rework"
-                ? "🔄 已打回返工，团队正在继续修订"
+                ? "🔄 已打回返工，请在话题中回复修改原因或建议（支持图片/PDF）"
                 : "❌ 已驳回该阶段产物";
         } else {
           return { toast: { type: "warning", content: `不支持的操作: ${rawDecision}` } };
@@ -1759,13 +2667,26 @@ export class FeishuChannel {
     replyToMessageId: string,
   ): Promise<void> {
     try {
+      const canonicalResearchTitle = formatTaskDocTitle(
+        run.run_id,
+        "research",
+        run.project_name,
+      );
       const res = await this.agents.getByRole(role).run({
         label: `contextual-qa:${run.run_id}`,
         systemPrompt: [
           `你是 ${this.config.feishu.bots[role].display_name}（${role}）。`,
           `当前上下文任务：${run.run_id}「${run.project_name}」，状态=${run.status}，分支=${run.branch_name || "无"}。`,
-          "请基于当前任务事实简明回答用户问题。",
-        ].join("\n"),
+          run.research_doc_url ? `已绑定方案文档：${run.research_doc_url}` : "",
+          run.spec_doc_url ? `已绑定 Spec 文档：${run.spec_doc_url}` : "",
+          run.acceptance_doc_url ? `已绑定验收文档：${run.acceptance_doc_url}` : "",
+          `规范飞书文档标题格式：\`${canonicalResearchTitle}\`（严格遵循 \`<项目编号> | <方案/spec/验收> | <任务标题>\`，严禁省略前缀）。`,
+          "严格约束：",
+          "1. 请基于当前任务事实简明回答用户问题。",
+          "2. **严禁自行调用 `lark-cli docs +create` 另建独立飞书文档**！文档由工作流统一归档在 `10-任务/YYYY-MM/` 并原地更新，避免在云空间根目录产生标题不规范的重复副本。",
+        ]
+          .filter(Boolean)
+          .join("\n"),
         messages: [
           {
             role: "user",
@@ -2074,8 +2995,19 @@ export class FeishuChannel {
           },
         });
         assertFeishuOk(res, "Feishu chat_card");
+        const sentMsgId = extractFeishuMessageId(res);
+        if (row.run_id && sentMsgId) {
+          const meta = inferCardTrackingMeta(row, payload);
+          this.trackInteractiveCard(row.run_id, {
+            messageId: sentMsgId,
+            role: row.bot_role as RoleName,
+            ...meta,
+            createdAt: new Date().toISOString(),
+          });
+        }
       } else if (row.target_type === "card") {
         const content = JSON.stringify(payload);
+        let sentMsgId: string | null = null;
         try {
           const res = await bot.client.im.message.reply({
             path: { message_id: row.target_id },
@@ -2086,12 +3018,23 @@ export class FeishuChannel {
             },
           });
           assertFeishuOk(res, "Feishu card reply");
+          sentMsgId = extractFeishuMessageId(res);
         } catch {
           const fbRes = await bot.client.im.message.reply({
             path: { message_id: row.target_id },
             data: { msg_type: "interactive", content },
           });
           assertFeishuOk(fbRes, "Feishu card reply fallback");
+          sentMsgId = extractFeishuMessageId(fbRes);
+        }
+        if (row.run_id && sentMsgId) {
+          const meta = inferCardTrackingMeta(row, payload);
+          this.trackInteractiveCard(row.run_id, {
+            messageId: sentMsgId,
+            role: row.bot_role as RoleName,
+            ...meta,
+            createdAt: new Date().toISOString(),
+          });
         }
       } else if (row.target_type === "dm_card") {
         const res = await bot.client.im.message.create({
@@ -2103,6 +3046,16 @@ export class FeishuChannel {
           },
         });
         assertFeishuOk(res, "Feishu dm_card");
+        const sentMsgId = extractFeishuMessageId(res);
+        if (row.run_id && sentMsgId) {
+          const meta = inferCardTrackingMeta(row, payload);
+          this.trackInteractiveCard(row.run_id, {
+            messageId: sentMsgId,
+            role: row.bot_role as RoleName,
+            ...meta,
+            createdAt: new Date().toISOString(),
+          });
+        }
       } else if (row.target_type === "dm_text") {
         const text = String(payload.text || "");
         const title = typeof payload.title === "string" ? payload.title : undefined;
@@ -2143,31 +3096,22 @@ export class FeishuChannel {
   }
 }
 
-function parseFeishuMessageText(msgType: string, rawContent: string): string {
-  try {
-    const obj = asRecord(JSON.parse(rawContent || "{}"));
-    if (!obj) return String(rawContent || "");
-    if (msgType === "text" && typeof obj.text === "string") {
-      return obj.text;
-    }
-    if (msgType === "post" && Array.isArray(obj.content)) {
-      return obj.content
-        .map((line: unknown) =>
-          Array.isArray(line)
-            ? line
-                .map((elRaw: unknown) => {
-                  const el = asRecord(elRaw);
-                  return String(el?.text || el?.href || "");
-                })
-                .join("")
-            : "",
-        )
-        .join("\n");
-    }
-    return JSON.stringify(obj);
-  } catch {
-    return String(rawContent || "");
-  }
+/**
+ * Legacy compatibility wrapper returning image-only attachment refs.
+ * New callers should prefer `extractFeishuAttachmentRefs` (which supports images, post images, and files/PDFs).
+ */
+export function extractFeishuImageRefs(
+  msgType: string,
+  rawContent: string,
+  messageId: string,
+): InboundImageRef[] {
+  return extractFeishuAttachmentRefs(msgType, rawContent, messageId)
+    .filter((ref) => ref.kind === "image")
+    .map((ref) => ({
+      messageId: ref.messageId,
+      ...(ref.fileKey ? { imageKey: ref.fileKey } : {}),
+      ...(ref.localPath ? { localPath: ref.localPath } : {}),
+    }));
 }
 
 export function formatWorkerGroupName(
@@ -2377,15 +3321,18 @@ export function buildArbitrationCard(
   arbitrationId: string,
   phase: string,
   summary: string,
+  resolvedBanner?: string,
 ): Record<string, unknown> {
-  return {
-    config: { wide_screen_mode: true, update_multi: true },
-    header: {
-      template: "orange",
-      title: { tag: "plain_text", content: `⚖️ 需要人工仲裁｜${runId} (${phase})` },
-    },
-    elements: [
-      { tag: "markdown", content: summary },
+  const elements: Array<Record<string, unknown>> = [
+    { tag: "markdown", content: summary },
+  ];
+  if (resolvedBanner) {
+    elements.push({
+      tag: "markdown",
+      content: `---\n**${resolvedBanner}**`,
+    });
+  } else {
+    elements.push(
       {
         tag: "action",
         actions: [
@@ -2430,6 +3377,19 @@ export function buildArbitrationCard(
           },
         ],
       },
-    ],
+    );
+  }
+  return {
+    config: { wide_screen_mode: true, update_multi: true },
+    header: {
+      template: resolvedBanner ? "green" : "orange",
+      title: {
+        tag: "plain_text",
+        content: resolvedBanner
+          ? `⚖️ 人工仲裁已处理｜${runId} (${phase})`
+          : `⚖️ 需要人工仲裁｜${runId} (${phase})`,
+      },
+    },
+    elements,
   };
 }

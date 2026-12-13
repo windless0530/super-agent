@@ -26,7 +26,9 @@
 
 ```text
 ├── assets/                   # Web Dashboard 静态资源（含内置 SVG 兜底）
-├── config/runtime.yaml       # 运行时与角色 Harness/模型配置（不含任何密钥）
+├── config/
+│   ├── runtime.yaml          # 运行时与角色 Harness/模型配置（不含任何密钥）
+│   └── intents.yaml          # 意图白名单与各意图专属文档文风 System Prompt（支持热重载）
 ├── deploy/
 │   ├── super-agent-web.service    # 独立 Web Dashboard / HTTP API 服务（~40MB，秒级无感重启）
 │   ├── super-agent-worker.service # 后台执行 Worker 服务（6-Bot WS + 双工作流 + Outbox）

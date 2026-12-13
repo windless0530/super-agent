@@ -10,6 +10,7 @@ import type {
   FeishuInboundEvent,
 } from "../channels/feishu/feishu-channel.js";
 import type { LarkCliClient } from "../channels/feishu/lark-cli-client.js";
+import type { IntentCatalog } from "../config/intents.js";
 import { ALL_ROLES, type RoleName, type RuntimeConfig } from "../config/schema.js";
 import type { Semaphore } from "../runtime/semaphore.js";
 import { resolveInsideWorkspace } from "../runtime/tool-registry.js";
@@ -59,6 +60,7 @@ export interface HttpServerDeps {
   config: RuntimeConfig;
   store: SqliteStore;
   skillCatalog: HostSkillCatalog;
+  intentCatalog?: IntentCatalog;
   larkCli?: LarkCliClient;
   agentRegistry?: AgentRegistry;
   feishuChannel?: FeishuChannel;
@@ -115,9 +117,80 @@ export class SuperAgentHttpServer {
   private server: http.Server | null = null;
   private readonly startedAt = Date.now();
   private readonly apiToken: string | null;
+  private readonly sseClients = new Set<http.ServerResponse>();
+  private sseWatchTimer: ReturnType<typeof setInterval> | null = null;
+  private ssePingTimer: ReturnType<typeof setInterval> | null = null;
+  private lastDashboardFp = "";
 
   constructor(private readonly deps: HttpServerDeps) {
     this.apiToken = this.loadApiToken();
+  }
+
+  private ensureSseTimers(): void {
+    if (!this.sseWatchTimer) {
+      this.lastDashboardFp = this.deps.store.getDashboardStateFingerprint();
+      this.sseWatchTimer = setInterval(() => {
+        if (this.sseClients.size === 0) return;
+        try {
+          const nextFp = this.deps.store.getDashboardStateFingerprint();
+          if (nextFp !== this.lastDashboardFp) {
+            this.lastDashboardFp = nextFp;
+            this.broadcastSseEvent("state", { fp: nextFp, ts: Date.now() });
+          }
+        } catch {
+          // ignore transient SQLite read errors during shutdown
+        }
+      }, 400);
+      this.sseWatchTimer.unref?.();
+    }
+    if (!this.ssePingTimer) {
+      this.ssePingTimer = setInterval(() => {
+        for (const client of this.sseClients) {
+          try {
+            client.write(`: ping ${Date.now()}\n\n`);
+          } catch {
+            this.sseClients.delete(client);
+          }
+        }
+      }, 25_000);
+      this.ssePingTimer.unref?.();
+    }
+  }
+
+  private maybeStopSseTimers(): void {
+    if (this.sseClients.size > 0) return;
+    if (this.sseWatchTimer) {
+      clearInterval(this.sseWatchTimer);
+      this.sseWatchTimer = null;
+    }
+    if (this.ssePingTimer) {
+      clearInterval(this.ssePingTimer);
+      this.ssePingTimer = null;
+    }
+  }
+
+  private broadcastSseEvent(eventName: string, data: Record<string, unknown>): void {
+    if (this.sseClients.size === 0) return;
+    const frame = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const client of this.sseClients) {
+      try {
+        client.write(frame);
+      } catch {
+        this.sseClients.delete(client);
+      }
+    }
+    this.maybeStopSseTimers();
+  }
+
+  notifyDashboardChanged(): void {
+    if (this.sseClients.size === 0) return;
+    try {
+      const nextFp = this.deps.store.getDashboardStateFingerprint();
+      this.lastDashboardFp = nextFp;
+      this.broadcastSseEvent("state", { fp: nextFp, ts: Date.now() });
+    } catch {
+      // ignore
+    }
   }
 
   private loadApiToken(): string | null {
@@ -360,6 +433,23 @@ export class SuperAgentHttpServer {
   }
 
   async stop(): Promise<void> {
+    if (this.sseWatchTimer) {
+      clearInterval(this.sseWatchTimer);
+      this.sseWatchTimer = null;
+    }
+    if (this.ssePingTimer) {
+      clearInterval(this.ssePingTimer);
+      this.ssePingTimer = null;
+    }
+    for (const client of this.sseClients) {
+      try {
+        client.end();
+      } catch {
+        // ignore
+      }
+    }
+    this.sseClients.clear();
+
     if (!this.server) return;
     const srv = this.server;
     this.server = null;
@@ -413,6 +503,29 @@ export class SuperAgentHttpServer {
         return;
       }
 
+      // Real-time Dashboard state push via SSE (Server-Sent Events)
+      if (method === "GET" && routePath === "/api/dashboard/events") {
+        res.writeHead(200, {
+          ...this.baseSecurityHeaders(false),
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache, no-transform",
+          connection: "keep-alive",
+          "x-accel-buffering": "no",
+        });
+        const initialFp = this.deps.store.getDashboardStateFingerprint();
+        res.write(`event: connected\ndata: ${JSON.stringify({ fp: initialFp, ts: Date.now() })}\n\n`);
+        this.sseClients.add(res);
+        this.ensureSseTimers();
+
+        const cleanup = () => {
+          this.sseClients.delete(res);
+          this.maybeStopSseTimers();
+        };
+        res.on("close", cleanup);
+        res.on("error", cleanup);
+        return;
+      }
+
       // Healthz
       if (isReadMethod && routePath === "/healthz") {
         const mem = process.memoryUsage();
@@ -441,6 +554,19 @@ export class SuperAgentHttpServer {
             totalRuns: a.totalRuns,
             failedRuns: a.failedRuns,
           })),
+        });
+        return;
+      }
+
+      // GET /api/intents (live hot-reloaded intent whitelist & doc-style prompts)
+      if (method === "GET" && routePath === "/api/intents") {
+        const cfg = this.deps.intentCatalog?.getConfig();
+        this.sendJson(res, 200, {
+          configPath: cfg?.configPath ?? null,
+          loadedAt: cfg?.loadedAt ?? null,
+          defaultIntent: cfg?.defaultIntent ?? null,
+          count: cfg?.intents.length ?? 0,
+          intents: cfg?.intents ?? [],
         });
         return;
       }
@@ -660,15 +786,20 @@ export class SuperAgentHttpServer {
             this.sendJson(res, out.statusCode, { ok: false, error: out.error });
             return;
           }
+          this.notifyDashboardChanged();
           this.sendJson(res, out.statusCode, out.body);
           return;
         }
 
-        const updated = await this.deps.feishuChannel.applyStageDecision(decisionPayload);
+        const updated = await this.deps.feishuChannel.applyStageDecision({
+          ...decisionPayload,
+          triggerSource: "dashboard",
+        });
         if (!updated) {
           this.sendJson(res, 404, { error: `Run not found: ${runId}` });
           return;
         }
+        this.notifyDashboardChanged();
         this.sendJson(res, 200, { ok: true, project: mapRunToDashboardDTO(updated) });
         return;
       }
@@ -764,15 +895,20 @@ export class SuperAgentHttpServer {
             this.sendJson(res, out.statusCode, { ok: false, error: out.error });
             return;
           }
+          this.notifyDashboardChanged();
           this.sendJson(res, out.statusCode, out.body);
           return;
         }
+        const explicitProjectName = body.projectName
+          ? String(body.projectName).trim()
+          : await this.deps.feishuChannel.summarizeProjectTitle(prompt);
         const run = this.deps.feishuChannel.createRunAndBindThread({
           prompt,
-          projectName: body.projectName ? String(body.projectName) : undefined,
+          projectName: explicitProjectName,
           kind,
           repoUrl: body.repoUrl ? String(body.repoUrl) : null,
         });
+        this.notifyDashboardChanged();
         if (body.autoStart !== false) {
           void this.deps.feishuChannel.launchDispatchedRun(run.run_id);
         }
@@ -843,6 +979,7 @@ export class SuperAgentHttpServer {
             this.sendJson(res, out.statusCode, { ok: false, error: out.error });
             return;
           }
+          this.notifyDashboardChanged();
           this.sendJson(res, out.statusCode, out.body);
           return;
         }
@@ -850,11 +987,13 @@ export class SuperAgentHttpServer {
           arbId,
           decision,
           String(body.decidedBy || "http_api"),
+          { triggerSource: "dashboard" },
         );
         if (!out.ok) {
           this.sendJson(res, 404, { error: `Pending arbitration not found: ${arbId}` });
           return;
         }
+        this.notifyDashboardChanged();
         this.sendJson(res, 200, out);
         return;
       }

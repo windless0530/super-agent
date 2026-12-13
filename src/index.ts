@@ -15,6 +15,7 @@ import { DevDeliveryGate } from "./collaboration/dev-delivery.js";
 import { DevelopmentOrchestrator } from "./collaboration/orchestrator.js";
 import { RepoProvisioner } from "./collaboration/repo-provisioner.js";
 import { ResearchWorkflow } from "./collaboration/research-workflow.js";
+import { IntentCatalog } from "./config/intents.js";
 import { loadRuntimeConfig } from "./config/loader.js";
 import type { RuntimeConfig } from "./config/schema.js";
 import { runDetached } from "./runtime/detached.js";
@@ -94,11 +95,13 @@ export function createWebApp(configOverride?: RuntimeConfig): SuperAgentWebApp {
     config.skills.max_file_bytes,
     config.skills.default_doc_skills,
   );
+  const intentCatalog = new IntentCatalog(config.intents?.config_file);
   const larkCli = new LarkCliClient(config, store);
   const httpServer = new SuperAgentHttpServer({
     config,
     store,
     skillCatalog,
+    intentCatalog,
     larkCli,
   });
 
@@ -179,6 +182,7 @@ export function createWorkerApp(
     skillCatalog,
   });
 
+  const intentCatalog = new IntentCatalog(config.intents?.config_file);
   const repoProvisioner = new RepoProvisioner(config);
   const deliveryGate = new DevDeliveryGate(config);
   const researchWorkflow = new ResearchWorkflow(
@@ -186,6 +190,7 @@ export function createWorkerApp(
     store,
     agentRegistry,
     skillCatalog,
+    { intentCatalog },
   );
   const devOrchestrator = new DevelopmentOrchestrator(
     config,
@@ -196,7 +201,7 @@ export function createWorkerApp(
     skillCatalog,
   );
   const larkCli = new LarkCliClient(config, store, undefined, cliSemaphore);
-  const clarifier = new IntentClarifier(agentRegistry);
+  const clarifier = new IntentClarifier(agentRegistry, intentCatalog);
 
   const feishuChannel = new FeishuChannel(
     config,
@@ -209,6 +214,7 @@ export function createWorkerApp(
     repoProvisioner,
     deliveryGate,
     larkCli,
+    intentCatalog,
   );
 
   const commentService = new DocCommentEditService(
@@ -292,6 +298,10 @@ export function createWorkerApp(
             feedback: typeof p.feedback === "string" ? p.feedback : undefined,
             repoUrl: typeof p.repoUrl === "string" ? p.repoUrl : undefined,
             decidedBy: String(p.decidedBy || "dashboard_owner"),
+            triggerSource:
+              typeof p.triggerSource === "string" && p.triggerSource
+                ? p.triggerSource
+                : "dashboard",
           });
           if (!updated) {
             statusCode = 404;
@@ -334,9 +344,14 @@ export function createWorkerApp(
           break;
         }
         case "create_workflow": {
+          const rawPrompt = String(p.prompt || "");
+          const explicitName =
+            typeof p.projectName === "string" && p.projectName.trim()
+              ? p.projectName.trim()
+              : await feishuChannel.summarizeProjectTitle(rawPrompt);
           const run = feishuChannel.createRunAndBindThread({
-            prompt: String(p.prompt || ""),
-            projectName: typeof p.projectName === "string" ? p.projectName : undefined,
+            prompt: rawPrompt,
+            projectName: explicitName,
             kind: (p.kind || "research") as WorkflowKind,
             repoUrl: typeof p.repoUrl === "string" ? p.repoUrl : null,
           });
@@ -552,6 +567,7 @@ export function createSuperAgentApp(
     skillCatalog,
   });
 
+  const intentCatalog = new IntentCatalog(config.intents?.config_file);
   const repoProvisioner = new RepoProvisioner(config);
   const deliveryGate = new DevDeliveryGate(config);
   const researchWorkflow = new ResearchWorkflow(
@@ -559,6 +575,7 @@ export function createSuperAgentApp(
     store,
     agentRegistry,
     skillCatalog,
+    { intentCatalog },
   );
   const devOrchestrator = new DevelopmentOrchestrator(
     config,
@@ -569,7 +586,7 @@ export function createSuperAgentApp(
     skillCatalog,
   );
   const larkCli = new LarkCliClient(config, store, undefined, cliSemaphore);
-  const clarifier = new IntentClarifier(agentRegistry);
+  const clarifier = new IntentClarifier(agentRegistry, intentCatalog);
 
   const feishuChannel = new FeishuChannel(
     config,
@@ -582,6 +599,7 @@ export function createSuperAgentApp(
     repoProvisioner,
     deliveryGate,
     larkCli,
+    intentCatalog,
   );
 
   const commentService = new DocCommentEditService(
@@ -618,6 +636,7 @@ export function createSuperAgentApp(
     config,
     store,
     skillCatalog,
+    intentCatalog,
     larkCli,
     agentRegistry,
     feishuChannel,

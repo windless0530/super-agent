@@ -191,7 +191,10 @@ export function extractReadableDocExcerpt(
  * - Paragraphs & Layout: P1/P3 or restrained clean layout adapted to content density, never gaudy
  * - Numbering: N1 native Feishu auto-numbering (<h1 seq="auto">, <h2 seq="auto">), zero manual leading numbers
  */
-export function buildFeishuDocStyleGuidance(docType: DocStyleContext): string {
+export function buildFeishuDocStyleGuidance(
+  docType: DocStyleContext,
+  canonicalDocTitle?: string,
+): string {
   const roleSpecificHint =
     docType === "research"
       ? "本篇为【深度调研/技术方案文档】：核心系统架构、数据流或机制链路必须使用 F1 直角泳道 SVG 画板；涉及分阶段路线图/排期时使用 G2 色块甘特表；多方案对比与风险审计使用 T3 热力色块表；文末 `OPEN-XX` 待决清单可使用 T4 控件清单表或清晰列表。"
@@ -201,11 +204,16 @@ export function buildFeishuDocStyleGuidance(docType: DocStyleContext): string {
           ? "本篇为【研发验收报告】：验收交付清单、测试结果核对表优先使用 T4 控件增强型表格（含 `<checkbox done=\"true|false\">`、状态彩底标签与 `<button action=\"OpenLink\">` 直达链接）。"
           : "本篇为【在线文档评论改稿】：必须保留并延续原文档的飞书原生 XML 格式、SVG 画板、色块表格与 N1 自动编号风格，仅精准落实评论修改意见。";
 
+  const titleRuleLine = canonicalDocTitle
+    ? `   - **文档标题硬约束**：\`<title>\` 必须严格使用规范组合标题 \`${canonicalDocTitle}\`（格式固定为 \`<项目编号> | <方案/spec/验收> | <任务标题>\`，其中任务标题只是组成部分，严禁丢弃编号与类型前缀）；**严禁自行调用 \`lark-cli docs +create\` 另建独立飞书文档**，由系统发布管线统一归档至 \`10-任务/YYYY-MM/\` 并原地更新。`
+    : "   - **文档标题硬约束**：`<title>` 必须严格遵循组合格式 `<项目编号> | <方案/spec/验收> | <任务标题>`（严禁只写任务摘要而省略编号与类型前缀）；**严禁自行调用 `lark-cli docs +create` 另建独立飞书文档**，由系统发布管线统一归档与原地更新。";
+
   return [
     "【飞书云文档视觉与 XML 排版规范（强制执行）】",
     roleSpecificHint,
     "1. **原生飞书 XML 直出（严禁废话与外层围栏）**：",
     "   - 必须直接输出合法的飞书云文档 XML（以 `<title>...</title>` 开头，紧接正文块），**严禁**在 `<title>` 前输出寒暄、过程说明（如“已完成修订，以下为文档：”），**严禁**用 ```` ```xml ```` 包裹全文。",
+    titleRuleLine,
     "   - 文本内的 `<`、`>`、`&` 必须转义为 `&lt;`、`&gt;`、`&amp;`，标签属性必须双引号包裹；段落换行使用 `<br/>`。",
     "2. **流程图 / 架构图（F1 分层泳道 SVG，全直角矩形）**：",
     "   - 凡需展示架构、数据管线、业务流程、状态流转时，**必须使用 `<whiteboard type=\"svg\"><svg viewBox=\"0 0 720 260\" xmlns=\"http://www.w3.org/2000/svg\">...</svg></whiteboard>`**，**禁止使用 Mermaid 画流程图**。",

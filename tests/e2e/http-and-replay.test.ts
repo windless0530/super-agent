@@ -385,6 +385,68 @@ test("E2E Decoupled Web/Worker mode: SQLite IPC telemetry, command dispatch, and
     const decJson = (await decRes.json()) as { ok: boolean; project: { status: string } };
     assert.equal(decJson.ok, true);
     assert.equal(decJson.project.status, "调研成功");
+
+    // Cross-entry real-time SSE push: Worker updates SQLite (e.g., Feishu card click) -> Web SSE notifies browser < 1.5s
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/dashboard/events`, {
+      signal: sseAbort.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    assert.equal(sseRes.headers.get("x-accel-buffering"), "no");
+    assert.ok(sseRes.headers.get("content-type")?.includes("text/event-stream"));
+
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let sseBuf = "";
+    const readUntil = async (needle: string, timeoutMs = 2500): Promise<string> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!sseBuf.includes(needle)) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error(`Timed out waiting for SSE "${needle}", got: ${sseBuf}`);
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const next = await Promise.race([
+          reader.read(),
+          new Promise<{ done: true; value: undefined }>((resolve) => {
+            timer = setTimeout(() => resolve({ done: true, value: undefined }), remaining);
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+        if (next.value) {
+          sseBuf += decoder.decode(next.value, { stream: true });
+        } else if (next.done) {
+          throw new Error(`SSE ended/timed out before "${needle}", got: ${sseBuf}`);
+        }
+      }
+      return sseBuf;
+    };
+
+    await readUntil("event: connected");
+
+    // Trigger a Feishu card click on the separate Worker process
+    const run2 = worker.feishuChannel.createRunAndBindThread({
+      prompt: "飞书卡片触发实时同步验证",
+      kind: "research",
+    });
+    worker.store.updateWorkflowRun(run2.run_id, {
+      status: "调研待验收",
+      phase: "research_awaiting_acceptance",
+    });
+    await worker.feishuChannel.handleCardAction({
+      actionValue: {
+        action: "stage_decision",
+        runId: run2.run_id,
+        stage: "research",
+        decision: "approve",
+      },
+      operatorOpenId: worker.config.feishu.owner_open_id,
+    });
+
+    const sseOutput = await readUntil("event: state", 2500);
+    assert.ok(sseOutput.includes("event: state"));
+    sseAbort.abort();
+    await reader.cancel().catch(() => {});
   } finally {
     await web.stop();
     await worker.stop();

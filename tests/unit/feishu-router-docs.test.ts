@@ -13,10 +13,14 @@ import {
 import {
   buildFeishuPostPayload,
   buildStageAcceptanceCard,
+  extractFeishuAttachmentRefs,
+  extractFeishuImageRefs,
   formatWorkerGroupName,
   normalizeMarkdownForFeishuPost,
+  parseFeishuMessageText,
   shouldRenderAsRichPost,
 } from "../../src/channels/feishu/feishu-channel.js";
+import { IntentCatalog } from "../../src/config/intents.js";
 import { DevDeliveryGate } from "../../src/collaboration/dev-delivery.js";
 import {
   buildIntentContract,
@@ -26,6 +30,7 @@ import {
 import {
   routeBoundThreadMessage,
   routeNewIntent,
+  sanitizeSummarizedTitle,
 } from "../../src/channels/feishu/intent-router.js";
 import {
   deriveTaskYearMonth,
@@ -102,7 +107,28 @@ test("IntentRouter bound-thread gives explicit commands highest priority over ar
     rawText: "请补充一下内存占用对比表格",
     run: dummyRun,
   });
-  assert.equal(rev.action, "revise_research");
+  assert.equal(rev.action, "rework_task");
+  if (rev.action === "rework_task") {
+    assert.equal(rev.stage, "research");
+  }
+
+  // Development stage awaiting rework input unconditionally routes even without revision keywords
+  const devDummyRun: any = {
+    run_id: "SA-20261211-002",
+    status: "研发待验收",
+    phase: "dev_awaiting_rework_input",
+  };
+  const devRework = routeBoundThreadMessage({
+    rawText: "按钮位置偏了，看附件截图",
+    run: devDummyRun,
+    awaitingReworkInput: true,
+    reworkStage: "development",
+    hasAttachments: true,
+  });
+  assert.equal(devRework.action, "rework_task");
+  if (devRework.action === "rework_task") {
+    assert.equal(devRework.stage, "development");
+  }
 });
 
 test("IntentClarifier skips immediately on explicit skip and builds <intent-contract>", async () => {
@@ -569,13 +595,15 @@ test("Feishu doc style normalizer enforces sharp SVG rects, clean N1 auto-number
   assert.ok(excerpt.includes("[矢量架构/流程图画板]"));
   assert.ok(!excerpt.includes("<svg"));
 
-  // Style guidance contains all 5 contracted dimensions
-  const guide = buildFeishuDocStyleGuidance("research");
+  // Style guidance contains all 5 contracted dimensions + canonical composite doc title rule
+  const guide = buildFeishuDocStyleGuidance("research", "SA-20261213-004 | 方案 | 小学奥数方格涂色精讲");
   assert.ok(guide.includes("F1"));
   assert.ok(guide.includes("G2"));
   assert.ok(guide.includes("T4"));
   assert.ok(guide.includes("T3"));
   assert.ok(guide.includes('seq="auto"'));
+  assert.ok(guide.includes("SA-20261213-004 | 方案 | 小学奥数方格涂色精讲"));
+  assert.ok(guide.includes("严禁自行调用"));
 
   // XML acceptance report gets T4 control-rich delivery checklist table idempotently
   const cfg = loadRuntimeConfig();
@@ -599,4 +627,802 @@ test("Feishu doc style normalizer enforces sharp SVG rects, clean N1 auto-number
   assert.ok(injected1.includes('<h1 seq="auto">验收交付四要素（系统确定性核验）</h1>'));
   assert.ok(injected1.includes('<checkbox done="true">远程分支与推送状态</checkbox>'));
   assert.ok(injected1.includes('<button action="OpenLink" src="https://elio.fans/sa-preview/18101/">打开体验环境</button>'));
+});
+
+test("Cross-entry real-time card sync patches all Feishu cards on Dashboard decision, sibling card click, and arbitration resolution", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-card-sync-"));
+  const cfg = loadRuntimeConfig();
+  cfg.server.host = "127.0.0.1";
+  cfg.server.port = 0;
+  cfg.server.db_path = path.join(tmp, "sa.db");
+  cfg.server.workspace_root = path.join(tmp, "ws");
+  fs.mkdirSync(cfg.server.workspace_root, { recursive: true });
+
+  const app = createSuperAgentApp(cfg, {
+    enableFeishu: false,
+    enableCommentPolling: false,
+  });
+  const patchedCalls: Array<{ role: string; messageId: string; card: Record<string, unknown> }> = [];
+  app.feishuChannel.setCardPatcher(async (role, messageId, card) => {
+    patchedCalls.push({ role, messageId, card });
+  });
+
+  try {
+    // Case 1: Dashboard approves -> BOTH Thread A card and Worker Group card get patched immediately
+    app.store.createWorkflowRun({
+      run_id: "SA-20261213-088",
+      project_name: "跨入口同步测试",
+      kind: "research",
+      status: "调研待验收",
+      phase: "research_awaiting_acceptance",
+      prompt: "test",
+      intent_contract: null,
+      workspace_dir: cfg.server.workspace_root,
+      repo_url: null,
+      repo_dir: null,
+      branch_name: null,
+      preview_url: null,
+      preview_port: null,
+      research_doc_url: "https://my.feishu.cn/docx/sync1",
+      spec_doc_url: null,
+      acceptance_doc_url: null,
+      thread_a_chat_id: "oc_a",
+      thread_a_root_msg_id: "om_root",
+      worker_chat_id: "oc_w",
+      current_round: 1,
+      spec_sha256: null,
+      open_questions_json: null,
+      metadata_json: null,
+    });
+    app.feishuChannel.trackInteractiveCard("SA-20261213-088", {
+      messageId: "om_thread_card_1",
+      role: "commander",
+      kind: "stage_acceptance",
+      stage: "research",
+      createdAt: new Date().toISOString(),
+    });
+    app.feishuChannel.trackInteractiveCard("SA-20261213-088", {
+      messageId: "om_group_card_2",
+      role: "commander",
+      kind: "stage_acceptance",
+      stage: "research",
+      createdAt: new Date().toISOString(),
+    });
+
+    await app.feishuChannel.applyStageDecision({
+      runId: "SA-20261213-088",
+      decision: "approve",
+      decidedBy: "dashboard_owner",
+      triggerSource: "dashboard",
+    });
+
+    assert.equal(patchedCalls.length, 2);
+    assert.deepEqual(
+      patchedCalls.map((c) => c.messageId).sort(),
+      ["om_group_card_2", "om_thread_card_1"],
+    );
+    for (const call of patchedCalls) {
+      const json = JSON.stringify(call.card);
+      assert.ok(json.includes("来自项目看板"));
+      assert.ok(!json.includes('"action":"stage_decision"'));
+    }
+
+    // Case 2: Clicking Feishu Card A patches sibling Card B while skipping Card A (updated via callback response)
+    patchedCalls.length = 0;
+    app.store.createWorkflowRun({
+      run_id: "SA-20261213-089",
+      project_name: "双卡片互同步测试",
+      kind: "research",
+      status: "调研待验收",
+      phase: "research_awaiting_acceptance",
+      prompt: "test2",
+      intent_contract: null,
+      workspace_dir: cfg.server.workspace_root,
+      repo_url: null,
+      repo_dir: null,
+      branch_name: null,
+      preview_url: null,
+      preview_port: null,
+      research_doc_url: "https://my.feishu.cn/docx/sync2",
+      spec_doc_url: null,
+      acceptance_doc_url: null,
+      thread_a_chat_id: "oc_a2",
+      thread_a_root_msg_id: "om_root2",
+      worker_chat_id: "oc_w2",
+      current_round: 1,
+      spec_sha256: null,
+      open_questions_json: null,
+      metadata_json: null,
+    });
+    app.feishuChannel.trackInteractiveCard("SA-20261213-089", {
+      messageId: "om_card_A",
+      role: "commander",
+      kind: "stage_acceptance",
+      stage: "research",
+      createdAt: new Date().toISOString(),
+    });
+    app.feishuChannel.trackInteractiveCard("SA-20261213-089", {
+      messageId: "om_card_B",
+      role: "commander",
+      kind: "stage_acceptance",
+      stage: "research",
+      createdAt: new Date().toISOString(),
+    });
+
+    const cardResp = await app.feishuChannel.handleCardAction({
+      actionValue: {
+        action: "stage_decision",
+        runId: "SA-20261213-089",
+        stage: "research",
+        decision: "approve",
+      },
+      operatorOpenId: cfg.feishu.owner_open_id,
+      openMessageId: "om_card_A",
+    });
+    assert.equal((cardResp.card as { type?: string } | undefined)?.type, "raw");
+    assert.equal(patchedCalls.length, 1);
+    assert.equal(patchedCalls[0]?.messageId, "om_card_B");
+
+    // Case 3: Resolving arbitration via Dashboard patches the Feishu arbitration card
+    patchedCalls.length = 0;
+    app.store.createArbitration({
+      id: "arb_sync_1",
+      run_id: "SA-20261213-089",
+      phase: "dev_phase1",
+      round: 3,
+      summary: "分歧摘要",
+      options_json: JSON.stringify(["批准当前版本继续", "取消任务"]),
+    });
+    app.feishuChannel.trackInteractiveCard("SA-20261213-089", {
+      messageId: "om_arb_card_1",
+      role: "commander",
+      kind: "arbitration",
+      arbitrationId: "arb_sync_1",
+      createdAt: new Date().toISOString(),
+    });
+    await app.feishuChannel.resolveArbitration("arb_sync_1", "取消任务", "dashboard_owner", {
+      triggerSource: "dashboard",
+    });
+    assert.equal(patchedCalls.length, 1);
+    assert.equal(patchedCalls[0]?.messageId, "om_arb_card_1");
+    assert.ok(JSON.stringify(patchedCalls[0]?.card).includes("已完成仲裁：取消任务（来自项目看板）"));
+  } finally {
+    await app.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Commander (SA-先知) summarizes every prompt into a clean <=20-char semantic title in single pass", async () => {
+  assert.equal(
+    sanitizeSummarizedTitle("标题：「魔兽世界阿尔萨斯堕落与观念转变分析」。"),
+    "魔兽世界阿尔萨斯堕落与观念转变分析",
+  );
+  assert.equal(
+    sanitizeSummarizedTitle('  标题：《小学奥数威佐夫博弈必胜序列图文证明》！\n附注说明'),
+    "小学奥数威佐夫博弈必胜序列图文证明",
+  );
+  assert.ok(sanitizeSummarizedTitle("一二三四五六七八九十一二三四五六七八九十多余字").length <= 20);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-title-sum-"));
+  const cfg = loadRuntimeConfig();
+  cfg.server.host = "127.0.0.1";
+  cfg.server.port = 0;
+  cfg.server.db_path = path.join(tmp, "sa.db");
+  cfg.server.workspace_root = path.join(tmp, "ws");
+  cfg.models.default_harness = "builtin_loop";
+  delete cfg.models.roles.developer.harness;
+  fs.mkdirSync(cfg.server.workspace_root, { recursive: true });
+
+  const commanderCalls: string[] = [];
+  const { HarnessRegistry } = await import("../../src/agents/index.js");
+  const mockHarnesses = new HarnessRegistry().register({
+    kind: "builtin_loop",
+    async execute(ctx) {
+      commanderCalls.push(ctx.systemPrompt);
+      if (ctx.systemPrompt.includes("清晰度评估器")) {
+        return {
+          text: JSON.stringify({
+            title: "魔兽世界阿尔萨斯堕落与观念转变分析",
+            needsClarification: false,
+            reason: "需求清晰",
+            questions: [],
+          }),
+          harness: "builtin_loop",
+          model: ctx.model,
+          finishReason: "stop",
+          toolTrace: [],
+          usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+          durationMs: 10,
+          sessionId: ctx.sessionId,
+        };
+      }
+      return {
+        text: "《europe项目权威数据源采集与验证》",
+        harness: "builtin_loop",
+        model: ctx.model,
+        finishReason: "stop",
+        toolTrace: [],
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+        durationMs: 10,
+        sessionId: ctx.sessionId,
+      };
+    },
+  });
+
+  const app = createSuperAgentApp(cfg, {
+    enableFeishu: false,
+    enableCommentPolling: false,
+    harnesses: mockHarnesses,
+  });
+
+  try {
+    // 1. Direct summarizeProjectTitle runs commander even for short prompts and strips brackets
+    const directTitle = await app.feishuChannel.summarizeProjectTitle("研究下 europe 数据", 5000);
+    assert.equal(directTitle, "europe项目权威数据源采集与验证");
+    assert.ok(directTitle.length <= 20);
+
+    // 2. Clarifier single-pass returns both title and clarity verdict
+    const assessment = await new IntentClarifier(app.agentRegistry).assess({
+      prompt: "分析一下魔兽世界故事里阿尔萨斯的故事，尤其是他如何在出拯救自己子民的执念下变成亡灵首领的",
+      kind: "research",
+      workspaceDir: cfg.server.workspace_root,
+    });
+    assert.equal(assessment.title, "魔兽世界阿尔萨斯堕落与观念转变分析");
+    assert.equal(assessment.needsClarification, false);
+  } finally {
+    await app.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("IntentCatalog loads config/intents.yaml, hot-reloads additions, and enforces whitelist fallback", () => {
+  const prodCatalog = new IntentCatalog("config/intents.yaml");
+  const prodCfg = prodCatalog.getConfig();
+  assert.equal(prodCfg.defaultIntent.id, "default");
+  const mathIntent = prodCatalog.resolveById("problem_explanation");
+  assert.equal(mathIntent.id, "problem_explanation");
+  assert.equal(mathIntent.name, "题目讲解");
+  assert.ok(mathIntent.docStyleSystemPrompt.includes("2023 年秋季上小学一年级"));
+  assert.ok(mathIntent.docStyleSystemPrompt.includes("解题步骤"));
+  // Unknown intent falls back strictly to default
+  assert.equal(prodCatalog.resolveById("non_existent_intent").id, "default");
+
+  // Hot-reload test with temporary YAML file
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-intents-hot-"));
+  const yamlPath = path.join(tmp, "intents.yaml");
+  try {
+    fs.writeFileSync(
+      yamlPath,
+      [
+        "default_intent:",
+        '  id: "default"',
+        '  name: "默认意图"',
+        '  description: "默认"',
+        "intents:",
+        '  - id: "problem_explanation"',
+        '    name: "题目讲解"',
+        '    description: "讲题"',
+        '    doc_style_system_prompt: "面向竞赛优等生讲题"',
+      ].join("\n"),
+      "utf8",
+    );
+    const catalog = new IntentCatalog(yamlPath);
+    assert.equal(catalog.getConfig().intents.length, 1);
+
+    // Append a second intent and bump mtime
+    const nextTime = new Date(Date.now() + 2000);
+    fs.writeFileSync(
+      yamlPath,
+      [
+        "default_intent:",
+        '  id: "default"',
+        '  name: "默认意图"',
+        '  description: "默认"',
+        "intents:",
+        '  - id: "problem_explanation"',
+        '    name: "题目讲解"',
+        '    description: "讲题"',
+        '    doc_style_system_prompt: "面向竞赛优等生讲题"',
+        '  - id: "paper_review"',
+        '    name: "论文精读"',
+        '    description: "学术论文精读与复现评估"',
+        '    doc_style_system_prompt: "按背景/方法/实验/局限四段精读"',
+      ].join("\n"),
+      "utf8",
+    );
+    fs.utimesSync(yamlPath, nextTime, nextTime);
+
+    assert.equal(catalog.getConfig().intents.length, 2);
+    assert.equal(catalog.resolveById("paper_review").name, "论文精读");
+    assert.ok(catalog.buildDocStylePromptForIntent("paper_review").includes("四段精读"));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Commander runs Stage-1 image OCR BEFORE Stage-2 intent whitelist routing & propagates intent style prompt to planner", async () => {
+  // 1. Parse post message containing text + img
+  const postRaw = JSON.stringify({
+    title: "",
+    content: [
+      [
+        { tag: "text", text: "帮我讲解一下这道题" },
+        { tag: "img", image_key: "img_v3_math_01" },
+      ],
+    ],
+  });
+  assert.equal(parseFeishuMessageText("post", postRaw), "帮我讲解一下这道题");
+  assert.equal(parseFeishuMessageText("image", JSON.stringify({ image_key: "img_only_1" })), "");
+  const extracted = extractFeishuImageRefs("post", postRaw, "om_post_1");
+  assert.deepEqual(extracted, [{ messageId: "om_post_1", imageKey: "img_v3_math_01" }]);
+
+  // 2. End-to-end commander Stage 1 (Vision/OCR) -> Stage 2 (Intent Routing + Clarification) -> Planner prompt
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-img-intent-e2e-"));
+  const cfg = loadRuntimeConfig();
+  cfg.server.host = "127.0.0.1";
+  cfg.server.port = 0;
+  cfg.server.db_path = path.join(tmp, "sa.db");
+  cfg.server.workspace_root = path.join(tmp, "ws");
+  cfg.models.default_harness = "builtin_loop";
+  delete cfg.models.roles.developer.harness;
+  fs.mkdirSync(cfg.server.workspace_root, { recursive: true });
+
+  const callOrder: string[] = [];
+  let clarifierUserPrompt = "";
+  let plannerSystemPrompt = "";
+  let reviewerSystemPrompt = "";
+
+  const { HarnessRegistry } = await import("../../src/agents/index.js");
+  const mockHarnesses = new HarnessRegistry().register({
+    kind: "builtin_loop",
+    async execute(ctx) {
+      if (ctx.role === "commander" && ctx.systemPrompt.includes("多模态附件理解与 OCR")) {
+        callOrder.push("stage1_image_ocr");
+        return {
+          text: "【OCR 原题】第 8 题：6x6 方格表甲涂 1x3 红条、乙涂 2x2 蓝块，求最多剩几个空格。【图中参考答案】直接说取 9 个 2x2 区域，未解释为何不能取全部 25 个。",
+          harness: "builtin_loop",
+          model: ctx.model,
+          finishReason: "stop",
+          toolTrace: [],
+          usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+          durationMs: 10,
+          sessionId: ctx.sessionId,
+        };
+      }
+      if (ctx.role === "commander" && ctx.systemPrompt.includes("意图白名单")) {
+        callOrder.push("stage2_intent_and_clarify");
+        clarifierUserPrompt = ctx.messages.map((m) => String(m.content)).join("\n");
+        return {
+          text: JSON.stringify({
+            title: "方格涂色9个2×2安全屋精讲",
+            intentId: "problem_explanation",
+            intentReason: "OCR 提取内容为小学奥数涂色证明题并附带参考答案",
+            needsClarification: false,
+            reason: "题干与目标清晰",
+            questions: [],
+          }),
+          harness: "builtin_loop",
+          model: ctx.model,
+          finishReason: "stop",
+          toolTrace: [],
+          usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+          durationMs: 10,
+          sessionId: ctx.sessionId,
+        };
+      }
+      if (ctx.role === "planner") {
+        callOrder.push("planner");
+        plannerSystemPrompt = ctx.systemPrompt;
+        return {
+          text: '<title>方格涂色精讲</title><h1 seq="auto">完整解题步骤</h1><p>严谨证明</p>',
+          harness: "builtin_loop",
+          model: ctx.model,
+          finishReason: "stop",
+          toolTrace: [{ tool: "read_file", input: {}, outputPreview: "ok", isError: false, timestamp: new Date().toISOString() }],
+          usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+          durationMs: 10,
+          sessionId: ctx.sessionId,
+        };
+      }
+      if (ctx.role === "plan_reviewer") {
+        callOrder.push("plan_reviewer");
+        reviewerSystemPrompt = ctx.systemPrompt;
+        return {
+          text: '```json\n{"approved": true, "evidenceAuditPassed": true, "summary": "符合题目讲解规范", "issues": []}\n```',
+          harness: "builtin_loop",
+          model: ctx.model,
+          finishReason: "stop",
+          toolTrace: [],
+          usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+          durationMs: 10,
+          sessionId: ctx.sessionId,
+        };
+      }
+      return {
+        text: "ok",
+        harness: "builtin_loop",
+        model: ctx.model,
+        finishReason: "stop",
+        toolTrace: [],
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+        durationMs: 5,
+        sessionId: ctx.sessionId,
+      };
+    },
+  });
+
+  const app = createSuperAgentApp(cfg, {
+    enableFeishu: false,
+    enableCommentPolling: false,
+    harnesses: mockHarnesses,
+  });
+
+  app.feishuChannel.setImageDownloader(async (_msgId, _imgKey, destPath) => {
+    fs.writeFileSync(destPath, Buffer.from("fake-png-bytes"));
+  });
+
+  try {
+    const res = await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_img_intent_1",
+      botRole: "commander",
+      chatId: "oc_thread_img",
+      messageId: "om_post_1",
+      senderOpenId: cfg.feishu.owner_open_id,
+      text: "帮我讲解一下这道题",
+      images: extracted,
+    });
+
+    assert.equal(res.accepted, true);
+    assert.ok(res.runId);
+
+    // Wait briefly for detached research phase to complete
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && !callOrder.includes("plan_reviewer")) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+
+    // Strict execution order: Stage 1 OCR MUST run before Stage 2 Intent/Clarification, then Planner & Reviewer!
+    assert.deepEqual(callOrder.slice(0, 4), [
+      "stage1_image_ocr",
+      "stage2_intent_and_clarify",
+      "planner",
+      "plan_reviewer",
+    ]);
+    // Stage 2 prompt MUST contain Stage 1 OCR text
+    assert.ok(clarifierUserPrompt.includes("6x6 方格表"));
+    assert.ok(clarifierUserPrompt.includes("参考答案"));
+
+    // Run metadata & intent contract record matched intent + archived image
+    const run = app.store.getWorkflowRun(res.runId!);
+    assert.equal(run?.project_name, "方格涂色9个2×2安全屋精讲");
+    assert.ok(run?.intent_contract?.includes('id="problem_explanation"'));
+    assert.ok(run?.intent_contract?.includes("6x6 方格表"));
+    const meta = JSON.parse(run?.metadata_json || "{}") as {
+      intent_id?: string;
+      intent_name?: string;
+      inbound_images?: string[];
+    };
+    assert.equal(meta.intent_id, "problem_explanation");
+    assert.equal(meta.intent_name, "题目讲解");
+    assert.equal(meta.inbound_images?.length, 1);
+    assert.ok(fs.existsSync(meta.inbound_images![0]!));
+
+    // Planner & Reviewer MUST both receive the "题目讲解" doc_style_system_prompt!
+    assert.ok(plannerSystemPrompt.includes("2023 年秋季上小学一年级"));
+    assert.ok(plannerSystemPrompt.includes("解题步骤"));
+    assert.ok(reviewerSystemPrompt.includes("题目讲解"));
+    assert.ok(reviewerSystemPrompt.includes("2023 年秋季上小学一年级"));
+  } finally {
+    await app.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Unified Rework Pipeline: Feishu card 打回返工 waits for prompt, then reuses multimodal PDF intake + existing intent + existing worker group without re-classifying", async () => {
+  // 1. Attachment parser supports PDF file messages alongside image & post
+  const pdfRaw = JSON.stringify({ file_key: "file_v3_math_pdf", file_name: "奥数真题详解.pdf" });
+  assert.equal(parseFeishuMessageText("file", pdfRaw), "");
+  const pdfRefs = extractFeishuAttachmentRefs("file", pdfRaw, "om_pdf_rework_1");
+  assert.deepEqual(pdfRefs, [
+    {
+      messageId: "om_pdf_rework_1",
+      kind: "file",
+      fileKey: "file_v3_math_pdf",
+      fileName: "奥数真题详解.pdf",
+    },
+  ]);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-unified-rework-"));
+  const cfg = loadRuntimeConfig();
+  cfg.server.host = "127.0.0.1";
+  cfg.server.port = 0;
+  cfg.server.db_path = path.join(tmp, "sa.db");
+  cfg.server.workspace_root = path.join(tmp, "ws");
+  cfg.models.default_harness = "builtin_loop";
+  delete cfg.models.roles.developer.harness;
+  fs.mkdirSync(cfg.server.workspace_root, { recursive: true });
+
+  const events: string[] = [];
+  let clarifierCalled = 0;
+  let plannerPromptSeen = "";
+  let plannerSystemSeen = "";
+
+  const { HarnessRegistry } = await import("../../src/agents/index.js");
+  const mockHarnesses = new HarnessRegistry().register({
+    kind: "builtin_loop",
+    async execute(ctx) {
+      if (ctx.role === "commander" && ctx.systemPrompt.includes("多模态附件理解与 OCR")) {
+        events.push("multimodal_pdf_intake");
+        return {
+          text: "【PDF 提取】第 3 页给出了反例构造：当 2×2 蓝块错位排列时，剩余空格可达 12 个。",
+          harness: "builtin_loop",
+          model: ctx.model,
+          finishReason: "stop",
+          toolTrace: [],
+          usage: { inputTokens: 10, outputTokens: 15, totalTokens: 25 },
+          durationMs: 10,
+          sessionId: ctx.sessionId,
+        };
+      }
+      if (ctx.role === "commander" && ctx.systemPrompt.includes("意图白名单")) {
+        clarifierCalled += 1;
+        events.push("unexpected_intent_reclassify");
+        return {
+          text: JSON.stringify({
+            title: "不应该被重分类",
+            intentId: "default",
+            needsClarification: false,
+            questions: [],
+          }),
+          harness: "builtin_loop",
+          model: ctx.model,
+          finishReason: "stop",
+          toolTrace: [],
+          usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+          durationMs: 5,
+          sessionId: ctx.sessionId,
+        };
+      }
+      if (ctx.role === "planner") {
+        events.push("planner_rework");
+        plannerSystemSeen = ctx.systemPrompt;
+        plannerPromptSeen = ctx.messages.map((m) => String(m.content)).join("\n");
+        return {
+          text: '<title>SA-20261213-077 | 方案 | 方格涂色精讲</title><h1 seq="auto">返工修订版</h1><p>结合 PDF 反例完善证明</p>',
+          harness: "builtin_loop",
+          model: ctx.model,
+          finishReason: "stop",
+          toolTrace: [
+            {
+              tool: "read_file",
+              input: {},
+              outputPreview: "pdf",
+              isError: false,
+              timestamp: new Date().toISOString(),
+            },
+          ],
+          usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+          durationMs: 10,
+          sessionId: ctx.sessionId,
+        };
+      }
+      if (ctx.role === "plan_reviewer") {
+        events.push("reviewer_rework");
+        return {
+          text: '```json\n{"approved": true, "evidenceAuditPassed": true, "summary": "返工版严谨完整", "issues": []}\n```',
+          harness: "builtin_loop",
+          model: ctx.model,
+          finishReason: "stop",
+          toolTrace: [],
+          usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+          durationMs: 5,
+          sessionId: ctx.sessionId,
+        };
+      }
+      return {
+        text: "ok",
+        harness: "builtin_loop",
+        model: ctx.model,
+        finishReason: "stop",
+        toolTrace: [],
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+        durationMs: 5,
+        sessionId: ctx.sessionId,
+      };
+    },
+  });
+
+  const app = createSuperAgentApp(cfg, {
+    enableFeishu: false,
+    enableCommentPolling: false,
+    harnesses: mockHarnesses,
+  });
+
+  const downloadedKinds: Array<{ kind: string; ext: string }> = [];
+  app.feishuChannel.setResourceDownloader(async (ref, destPath) => {
+    downloadedKinds.push({ kind: ref.kind, ext: path.extname(destPath) });
+    fs.writeFileSync(destPath, Buffer.from("%PDF-1.4 fake pdf bytes"));
+  });
+
+  const patchedCards: Array<{ messageId: string; cardJson: string }> = [];
+  app.feishuChannel.setCardPatcher(async (_role, messageId, card) => {
+    patchedCards.push({ messageId, cardJson: JSON.stringify(card) });
+  });
+
+  try {
+    const runWs = path.join(cfg.server.workspace_root, "SA-20261213-077");
+    fs.mkdirSync(runWs, { recursive: true });
+    app.store.createWorkflowRun({
+      run_id: "SA-20261213-077",
+      project_name: "方格涂色精讲",
+      kind: "research",
+      status: "调研待验收",
+      phase: "research_awaiting_acceptance",
+      prompt: "帮我讲解方格涂色奥数题",
+      intent_contract: "<intent-contract>original</intent-contract>",
+      workspace_dir: runWs,
+      repo_url: null,
+      repo_dir: null,
+      branch_name: null,
+      preview_url: null,
+      preview_port: null,
+      research_doc_url: "https://my.feishu.cn/docx/existing_doc_77",
+      spec_doc_url: null,
+      acceptance_doc_url: null,
+      thread_a_chat_id: "oc_thread_77",
+      thread_a_root_msg_id: "om_root_77",
+      worker_chat_id: "oc_existing_group_77",
+      current_round: 1,
+      spec_sha256: null,
+      open_questions_json: null,
+      metadata_json: JSON.stringify({
+        intent_id: "problem_explanation",
+        intent_name: "题目讲解",
+        research_chat_id: "oc_existing_group_77",
+      }),
+    });
+    app.store.bindChannel({
+      id: "bind_ta_77",
+      run_id: "SA-20261213-077",
+      binding_type: "thread_a",
+      chat_id: "oc_thread_77",
+      root_message_id: "om_root_77",
+    });
+    app.feishuChannel.trackInteractiveCard("SA-20261213-077", {
+      messageId: "om_card_grp_77",
+      role: "commander",
+      kind: "stage_acceptance",
+      stage: "research",
+      createdAt: new Date().toISOString(),
+    });
+
+    // Step 1: User clicks "打回返工" on Feishu card -> MUST NOT launch blind rework!
+    const cardResp = await app.feishuChannel.handleCardAction({
+      actionValue: {
+        action: "stage_decision",
+        runId: "SA-20261213-077",
+        stage: "research",
+        decision: "rework",
+      },
+      operatorOpenId: cfg.feishu.owner_open_id,
+      openMessageId: "om_card_thread_77",
+    });
+    assert.equal((cardResp.toast as { type?: string } | undefined)?.type, "success");
+    assert.ok(JSON.stringify(cardResp.card).includes("请在话题中回复修改原因或建议"));
+    assert.equal(patchedCards.length, 1);
+    assert.ok(patchedCards[0]!.cardJson.includes("等待您在话题中回复修改原因或建议"));
+
+    // SA-先知 MUST reply in Thread A asking for the rejection reason / revision advice
+    const outboxAfterRework = app.store.listOutbox(20);
+    const commanderPromptReply = outboxAfterRework.find(
+      (m) => m.run_id === "SA-20261213-077" && m.target_type === "reply",
+    );
+    assert.ok(commanderPromptReply);
+    assert.ok(commanderPromptReply!.payload_json.includes("收到，已为您打回调研返工"));
+    assert.ok(commanderPromptReply!.payload_json.includes("打回的原因"));
+
+    const afterCardRun = app.store.getWorkflowRun("SA-20261213-077")!;
+    assert.equal(afterCardRun.status, "调研待验收");
+    assert.equal(afterCardRun.phase, "research_awaiting_rework_input");
+    const afterCardMeta = JSON.parse(afterCardRun.metadata_json || "{}") as Record<string, unknown>;
+    assert.equal(afterCardMeta.awaiting_rework_input, true);
+    assert.equal(afterCardMeta.rework_stage, "research");
+    assert.equal(events.length, 0); // ZERO blind planner run!
+
+    // Step 2: User replies in Thread A with a PDF attachment + natural prompt (no magic keywords!)
+    const reworkRes = await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_rework_pdf_77",
+      botRole: "commander",
+      chatId: "oc_thread_77",
+      messageId: "om_pdf_rework_1",
+      rootId: "om_root_77",
+      senderOpenId: cfg.feishu.owner_open_id,
+      text: "参考这份 PDF 第 3 页的思路",
+      attachments: pdfRefs,
+    });
+    assert.equal(reworkRes.accepted, true);
+    assert.equal(reworkRes.runId, "SA-20261213-077");
+
+    // Wait briefly for detached rework workflow to complete
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && !events.includes("reviewer_rework")) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+
+    // Verify unified pipeline invariants:
+    // 1) Shared Stage 1 multimodal intake ran on the PDF with `.pdf` preserved
+    assert.deepEqual(downloadedKinds, [{ kind: "file", ext: ".pdf" }]);
+    assert.deepEqual(events, ["multimodal_pdf_intake", "planner_rework", "reviewer_rework"]);
+    // 2) Intent classification & re-titling were SKIPPED (intent + title preserved)
+    assert.equal(clarifierCalled, 0);
+    const finalRun = app.store.getWorkflowRun("SA-20261213-077")!;
+    assert.equal(finalRun.project_name, "方格涂色精讲");
+    assert.equal(finalRun.worker_chat_id, "oc_existing_group_77");
+    const finalMeta = JSON.parse(finalRun.metadata_json || "{}") as {
+      intent_id?: string;
+      research_chat_id?: string;
+      awaiting_rework_input?: boolean;
+      inbound_attachments?: string[];
+    };
+    assert.equal(finalMeta.intent_id, "problem_explanation");
+    assert.equal(finalMeta.research_chat_id, "oc_existing_group_77");
+    assert.equal(finalMeta.awaiting_rework_input, false);
+    assert.equal(finalMeta.inbound_attachments?.length, 1);
+    assert.ok(finalMeta.inbound_attachments![0]!.endsWith(".pdf"));
+    assert.ok(fs.existsSync(finalMeta.inbound_attachments![0]!));
+
+    // 3) Planner received BOTH the PDF OCR content + archived .pdf path + original "题目讲解" style!
+    assert.ok(plannerPromptSeen.includes("当 2×2 蓝块错位排列时"));
+    assert.ok(plannerPromptSeen.includes(".pdf"));
+    assert.ok(plannerSystemSeen.includes("2023 年秋季上小学一年级"));
+
+    // Step 3: Dashboard "重启研发" (reopen on 研发成功) ALSO waits for Thread A prompt without launching a blind run!
+    app.store.createWorkflowRun({
+      run_id: "SA-20261213-078",
+      project_name: "重启研发等待测试",
+      kind: "development",
+      status: "研发成功",
+      phase: "development_approved",
+      prompt: "开发测试服务",
+      intent_contract: null,
+      workspace_dir: runWs,
+      repo_url: "windless0530/demo",
+      repo_dir: null,
+      branch_name: "feat/SA-20261213-078",
+      preview_url: null,
+      preview_port: null,
+      research_doc_url: null,
+      spec_doc_url: null,
+      acceptance_doc_url: null,
+      thread_a_chat_id: "oc_thread_78",
+      thread_a_root_msg_id: "om_root_78",
+      worker_chat_id: "oc_dev_group_78",
+      current_round: 1,
+      spec_sha256: null,
+      open_questions_json: null,
+      metadata_json: JSON.stringify({ dev_chat_id: "oc_dev_group_78" }),
+    });
+    const reopenEventsBefore = events.length;
+    await app.feishuChannel.applyStageDecision({
+      runId: "SA-20261213-078",
+      decision: "reopen",
+      decidedBy: "dashboard_owner",
+      triggerSource: "dashboard",
+    });
+    const reopenedRun = app.store.getWorkflowRun("SA-20261213-078")!;
+    assert.equal(reopenedRun.status, "研发待验收");
+    assert.equal(reopenedRun.phase, "dev_awaiting_rework_input");
+    const reopenMeta = JSON.parse(reopenedRun.metadata_json || "{}") as Record<string, unknown>;
+    assert.equal(reopenMeta.awaiting_rework_input, true);
+    assert.equal(reopenMeta.rework_stage, "development");
+    assert.equal(events.length, reopenEventsBefore); // ZERO blind dev run!
+    const devReopenReply = app.store
+      .listOutbox(30)
+      .find((m) => m.run_id === "SA-20261213-078" && m.target_type === "reply");
+    assert.ok(devReopenReply);
+    assert.ok(devReopenReply!.payload_json.includes("收到，已为您重启研发"));
+  } finally {
+    await app.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

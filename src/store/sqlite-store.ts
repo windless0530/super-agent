@@ -1205,6 +1205,24 @@ export class SqliteStore {
     return this.getArbitration(id);
   }
 
+  /**
+   * Computes a lightweight, cross-process fingerprint of Dashboard-visible state
+   * (workflow runs, status transitions, and arbitrations) for real-time SSE change detection.
+   */
+  getDashboardStateFingerprint(): string {
+    const row = this.db
+      .prepare(
+        `SELECT
+          (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM workflow_runs) AS runs_fp,
+          (SELECT COUNT(*) || ':' || COALESCE(MAX(created_at), '') FROM workflow_status_transitions) AS trans_fp,
+          (SELECT COUNT(*) || ':' || COALESCE(MAX(resolved_at), '') || ':' || COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END), 0) FROM arbitrations) AS arb_fp`,
+      )
+      .get() as
+      | { runs_fp?: string; trans_fp?: string; arb_fp?: string }
+      | undefined;
+    return `${row?.runs_fp ?? "0:"}|${row?.trans_fp ?? "0:"}|${row?.arb_fp ?? "0::0"}`;
+  }
+
   // ---- pending_dev_setups ----
   upsertPendingDevSetup(
     setup: Omit<PendingDevSetupRow, "status" | "created_at" | "updated_at">,

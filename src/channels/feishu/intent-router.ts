@@ -9,7 +9,7 @@ export type BoundThreadRoute =
   | { action: "resolve_arbitration"; arbitrationId: string; decisionText: string }
   | { action: "answer_clarification"; clarificationId: string; answerText: string }
   | { action: "supply_repo_setup"; repoHint: string }
-  | { action: "revise_research"; instruction: string }
+  | { action: "rework_task"; stage: "research" | "development"; instruction: string }
   | { action: "contextual_qa"; question: string };
 
 const PURE_GREETING_RE =
@@ -30,7 +30,7 @@ const CONDITIONAL_COMBO_RE =
   /(?:先调研|先研究|先分析|先评估|先看下)[\s\S]{1,120}(?:如果可行|可行的话|若可行|没问题的话|确认可行后|如果合适|可以的话)[\s\S]{0,40}(?:直接实现|直接开发|就实现|就开发|就开始写|转研发|启动研发)/i;
 
 const REVISION_INSTRUCTION_RE =
-  /(?:补充|修改|调整|加上|去掉|增加|细化|重写|更新一下|改一下|再查一下|再调研|重新评估|展开说说|补全|加上对比|增加风险)/i;
+  /(?:补充|修改|调整|加上|去掉|增加|细化|重写|重做|返工|更新一下|改一下|改下|再改|再查一下|再调研|重新评估|展开说说|补全|加上对比|增加风险|重新回答|重新生成|另写一版|再写一版|重新整理|重新写|更新文档|更新飞书文档|生成.{0,8}飞书文档|修复|补图|配图|加.{0,4}图)/i;
 
 export function stripUrlsAndMentions(text: string): string {
   return text
@@ -42,14 +42,41 @@ export function stripUrlsAndMentions(text: string): string {
     .trim();
 }
 
+/**
+ * Sanitizes an LLM-generated task title into a concise, complete summary strictly <= 20 chars.
+ * Strips quotes, brackets, markdown markers, leading labels ("标题："), and trailing punctuation.
+ */
+export function sanitizeSummarizedTitle(raw: string, maxChars = 20): string {
+  const firstLine =
+    raw
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .map((l) => l.trim())
+      .find((l) => l.length > 0) ?? "";
+
+  let cleaned = firstLine
+    .replace(/^[-*#>\d.\s、)）]+/, "")
+    .replace(/^(?:任务标题|项目标题|标题|摘要|主题|任务)\s*[:：]\s*/i, "")
+    .replace(/[`*"“”'‘’《》【】「」『』[\]（）()]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[，。、：；！？,.;:!?…·—-]+$/g, "")
+    .trim();
+
+  if (cleaned.length > maxChars) {
+    cleaned = cleaned.slice(0, maxChars).replace(/[，。、：；！？,.;:!?…·—\s-]+$/g, "").trim();
+  }
+  return cleaned;
+}
+
 export function deriveProjectName(prompt: string): string {
   const cleaned = stripUrlsAndMentions(prompt)
-    .replace(/^(?:请|帮我|麻烦|帮忙|先|直接|立即|请你)/, "")
+    .replace(/^(?:请|帮我|麻烦|帮忙|先|直接|立即|请你|我现在要给|我现在想|研究下|分析一下|调研一下)/, "")
     .replace(/[\r\n]+/g, " ")
     .trim();
   if (!cleaned) return "未命名任务";
   const firstClause = cleaned.split(/[。！？!?\n]/)[0]?.trim() || cleaned;
-  return firstClause.length > 20 ? firstClause.slice(0, 20) : firstClause;
+  return sanitizeSummarizedTitle(firstClause, 20) || "未命名任务";
 }
 
 /**
@@ -142,8 +169,9 @@ export function routeNewIntent(
  * 2. Pending arbitration — text decision fallback
  * 3. Pending clarification — answers
  * 4. Pending dev setup — repo URL supply
- * 5. Research-stage revision instructions -> continue research
- * 6. Contextual Q&A
+ * 5. Explicit awaiting-rework state (after clicking "打回返工" on a Feishu card) -> unconditional rework_task
+ * 6. Implicit revision/rework instruction or attachment follow-up on research/development stage -> rework_task
+ * 7. Contextual Q&A
  */
 export function routeBoundThreadMessage(params: {
   rawText: string;
@@ -151,6 +179,9 @@ export function routeBoundThreadMessage(params: {
   pendingArbitrationId?: string;
   pendingClarificationId?: string;
   hasPendingDevSetup?: boolean;
+  awaitingReworkInput?: boolean;
+  reworkStage?: "research" | "development";
+  hasAttachments?: boolean;
 }): BoundThreadRoute {
   const cleaned = stripUrlsAndMentions(params.rawText);
 
@@ -191,18 +222,44 @@ export function routeBoundThreadMessage(params: {
     };
   }
 
-  // 5. Research phase revision instruction
-  if (
-    (params.run.status === "调研待验收" || params.run.status === "调研成功") &&
-    REVISION_INSTRUCTION_RE.test(cleaned)
-  ) {
+  const isDevStage =
+    params.run.status.startsWith("研发") || params.run.phase.startsWith("dev_");
+  const inferredStage: "research" | "development" =
+    params.reworkStage ?? (isDevStage ? "development" : "research");
+
+  // 5. Explicit awaiting-rework state (e.g. user clicked "打回返工" on a Feishu card and is now providing prompt/attachments)
+  if (params.awaitingReworkInput) {
     return {
-      action: "revise_research",
-      instruction: params.rawText.trim(),
+      action: "rework_task",
+      stage: inferredStage,
+      instruction: params.rawText.trim() || "请按最新附件与上下文进行返工修订",
     };
   }
 
-  // 6. Contextual Q&A
+  // 6. Research or Development stage revision/rework instruction (or attachment-bearing follow-up)
+  const isResearchReworkable =
+    params.run.status === "调研待验收" ||
+    params.run.status === "调研成功" ||
+    params.run.status === "调研中" ||
+    params.run.status === "调研失败";
+  const isDevReworkable =
+    params.run.status === "研发待验收" ||
+    params.run.status === "研发成功" ||
+    params.run.status === "研发中" ||
+    params.run.status === "研发失败";
+
+  if (
+    (isResearchReworkable || isDevReworkable) &&
+    (REVISION_INSTRUCTION_RE.test(cleaned) || Boolean(params.hasAttachments))
+  ) {
+    return {
+      action: "rework_task",
+      stage: isDevReworkable ? "development" : "research",
+      instruction: params.rawText.trim() || "请按最新附件与上下文进行返工修订",
+    };
+  }
+
+  // 7. Contextual Q&A
   return {
     action: "contextual_qa",
     question: params.rawText.trim(),

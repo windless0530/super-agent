@@ -130,7 +130,8 @@ export function computeDashboardSummary(allRuns: WorkflowRunRow[]): DashboardSum
   };
 }
 
-export function computePipelineNodes(status: string): PipelineStepDTO[] {
+export function computePipelineNodes(status: string, phase?: string): PipelineStepDTO[] {
+  const awaitingRework = Boolean(phase && phase.endsWith("_awaiting_rework_input"));
   switch (status) {
     case "等待澄清":
       return [
@@ -149,7 +150,7 @@ export function computePipelineNodes(status: string): PipelineStepDTO[] {
     case "调研待验收":
       return [
         { index: 1, label: "已完成调研", state: "done" },
-        { index: 2, label: "待验收", state: "waiting" },
+        { index: 2, label: awaitingRework ? "待回复返工意见" : "待验收", state: "waiting" },
         { index: 3, label: "待研发", state: "pending" },
         { index: 4, label: "待研发验收", state: "pending" },
       ];
@@ -179,7 +180,7 @@ export function computePipelineNodes(status: string): PipelineStepDTO[] {
         { index: 1, label: "已完成调研", state: "done" },
         { index: 2, label: "调研通过", state: "done" },
         { index: 3, label: "已完成研发", state: "done" },
-        { index: 4, label: "待验收", state: "waiting" },
+        { index: 4, label: awaitingRework ? "待回复返工意见" : "待验收", state: "waiting" },
       ];
     case "研发成功":
       return [
@@ -205,12 +206,15 @@ export function computePipelineNodes(status: string): PipelineStepDTO[] {
   }
 }
 
-export function computeContextualActions(status: string): ProjectActionDTO[] {
+export function computeContextualActions(status: string, phase?: string): ProjectActionDTO[] {
+  const awaitingRework = Boolean(phase && phase.endsWith("_awaiting_rework_input"));
   switch (status) {
     case "调研待验收":
       return [
         { decision: "approve", label: "验收通过", tone: "primary" },
-        { decision: "rework", label: "打回返工", tone: "warn", needsInput: "feedback" },
+        ...(!awaitingRework
+          ? [{ decision: "rework" as const, label: "打回返工", tone: "warn" as const }]
+          : []),
         {
           decision: "fail",
           label: "驳回",
@@ -221,7 +225,9 @@ export function computeContextualActions(status: string): ProjectActionDTO[] {
     case "研发待验收":
       return [
         { decision: "approve", label: "验收通过", tone: "primary" },
-        { decision: "rework", label: "打回返工", tone: "warn", needsInput: "feedback" },
+        ...(!awaitingRework
+          ? [{ decision: "rework" as const, label: "打回返工", tone: "warn" as const }]
+          : []),
         {
           decision: "fail",
           label: "驳回",
@@ -232,21 +238,21 @@ export function computeContextualActions(status: string): ProjectActionDTO[] {
     case "调研成功":
       return [
         { decision: "start_dev", label: "启动研发", tone: "primary", needsInput: "repo" },
-        { decision: "reopen", label: "重开调研", tone: "neutral", needsInput: "feedback" },
+        { decision: "reopen", label: "重开调研", tone: "neutral" },
       ];
     case "调研失败":
       return [
         { decision: "override_approve", label: "改判通过", tone: "primary" },
-        { decision: "reopen", label: "重开", tone: "neutral", needsInput: "feedback" },
+        { decision: "reopen", label: "重开调研", tone: "neutral" },
       ];
     case "研发成功":
       return [
-        { decision: "reopen", label: "重开返工", tone: "neutral", needsInput: "feedback" },
+        { decision: "reopen", label: "重启研发", tone: "neutral" },
       ];
     case "研发失败":
       return [
         { decision: "override_approve", label: "改判通过", tone: "primary" },
-        { decision: "reopen", label: "重开", tone: "neutral", needsInput: "feedback" },
+        { decision: "reopen", label: "重启研发", tone: "neutral" },
       ];
     case "等待澄清":
     case "调研中":
@@ -285,8 +291,8 @@ export function mapRunToDashboardDTO(run: WorkflowRunRow): DashboardProjectDTO {
     hasThreadA: Boolean(run.thread_a_chat_id || run.thread_a_root_msg_id),
     hasWorkerGroup: Boolean(run.worker_chat_id),
     branchName: run.branch_name,
-    progressNodes: computePipelineNodes(run.status),
-    actions: computeContextualActions(run.status),
+    progressNodes: computePipelineNodes(run.status, run.phase),
+    actions: computeContextualActions(run.status, run.phase),
     canAccept: run.status === "调研待验收" || run.status === "研发待验收",
   };
 }
@@ -2239,7 +2245,11 @@ export function renderDashboardHtml(basePath: string): string {
           showToast(data.error || ('操作失败 HTTP ' + res.status), 'err');
           return;
         }
-        showToast('操作已生效：' + runId + ' → ' + (data.project?.status || ''), 'ok');
+        if ((decision === 'rework' || decision === 'reopen') && !(extra && extra.feedback)) {
+          showToast('已通知 SA-先知：请在飞书原话题回复原因或修复建议（支持图片/PDF）', 'ok');
+        } else {
+          showToast('操作已生效：' + runId + ' → ' + (data.project?.status || ''), 'ok');
+        }
         await loadProjects();
       } catch {
         showToast('网络请求失败', 'err');
@@ -2461,15 +2471,43 @@ export function renderDashboardHtml(basePath: string): string {
     }, 1000);
     initFromUrl();
     loadProjects();
+
+    // Real-time push via SSE so Feishu card/text actions or other tabs reflect within <0.5s
+    let sseSource = null;
+    let sseReloadTimer = null;
+    function scheduleSseReload() {
+      if (document.hidden) return;
+      clearTimeout(sseReloadTimer);
+      sseReloadTimer = setTimeout(() => {
+        void loadProjects();
+      }, 80);
+    }
+    function connectSse() {
+      if (typeof EventSource === 'undefined') return;
+      try {
+        if (sseSource) { sseSource.close(); sseSource = null; }
+        sseSource = new EventSource(BASE + '/api/dashboard/events');
+        sseSource.addEventListener('state', scheduleSseReload);
+      } catch {
+        // Fallback polling below keeps Dashboard functional if EventSource is blocked
+      }
+    }
+    connectSse();
+
+    // Safety-net background poll (30s) in case a proxy drops SSE
     setInterval(() => {
       if (!document.hidden) void loadProjects();
-    }, 15000);
+    }, 30000);
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) {
         const todayKey = formatLocalDateOffset(0);
         if (todayKey !== lastRenderedToday) renderDatePills(elDate.value);
         void loadProjects();
+        if (sseSource && sseSource.readyState === 2) connectSse();
       }
+    });
+    window.addEventListener('pagehide', () => {
+      if (sseSource) { sseSource.close(); sseSource = null; }
     });
   </script>
 </body>

@@ -215,7 +215,7 @@ export class DocCommentEditService {
           "你当前处于【受控单文档评论改稿模式】：只能修改这一篇绑定文档与该任务工作区。",
           "请根据用户评论意见输出修订后的完整文档正文（保持飞书原生 XML 格式），并在最后附一行 `SUMMARY: <一句话修改摘要>`。",
           "",
-          buildFeishuDocStyleGuidance("comment_edit"),
+          buildFeishuDocStyleGuidance("comment_edit", binding.title),
         ].join("\n"),
         messages: [
           {

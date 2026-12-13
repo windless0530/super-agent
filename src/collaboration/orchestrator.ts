@@ -10,6 +10,7 @@ import {
   extractReadableDocExcerpt,
   isFeishuXmlDocument,
 } from "../channels/feishu/feishu-doc-style.js";
+import { formatTaskDocTitle } from "../channels/feishu/lark-cli-client.js";
 import type { RoleName, RuntimeConfig } from "../config/schema.js";
 import type { HostSkillCatalog } from "../skills/host-skill-catalog.js";
 import type { SqliteStore } from "../store/sqlite-store.js";
@@ -84,6 +85,7 @@ export class DevelopmentOrchestrator {
     intentContract?: string | null;
     researchMarkdown?: string | null;
     repoHint?: string | null;
+    inboundAttachmentPaths?: string[];
     workspaceDir: string;
     startFromPhase?: "phase1" | "phase2";
     humanDecisionNote?: string;
@@ -96,6 +98,9 @@ export class DevelopmentOrchestrator {
   }): Promise<DevWorkflowResult> {
     const maxRounds = this.options.maxPhaseRounds ?? 3;
     const maxSelfTestRetries = this.options.maxSelfTestRetriesPerRound ?? 2;
+    const inboundAttachments = Array.from(
+      new Set(params.inboundAttachmentPaths ?? []),
+    ).filter((p) => Boolean(p && p.trim()));
 
     const phase1Dir = path.join(params.workspaceDir, "phase1-spec");
     const phase2Dir = path.join(params.workspaceDir, "phase2-dev");
@@ -178,6 +183,11 @@ export class DevelopmentOrchestrator {
         await params.onRoleMessage?.("spec_writer", specStartMsg);
         await params.onProgress?.(specStartMsg);
 
+        const canonicalSpecTitle = formatTaskDocTitle(
+          params.runId,
+          "spec",
+          params.projectName || params.runId,
+        );
         const specSystem = [
           "你是 SA-研发-导师（spec_writer）。负责编写可直接指导编码与验收的工程 Spec。",
           "Spec 必须显式包含：",
@@ -185,7 +195,7 @@ export class DevelopmentOrchestrator {
           "2. 「验收标准与可体验环境产物」章节（明确必测用例、如果是 Web/HTTP/UI 项目则明确外部可访问体验环境端口与健康检查契约）；",
           `3. 任务分支与远端推送契约（必须在 \`${repo.branchName}\` 分支开发，禁止提交至 main/master/develop，交付前推送至 origin）。`,
           "",
-          buildFeishuDocStyleGuidance("spec"),
+          buildFeishuDocStyleGuidance("spec", canonicalSpecTitle),
           docSkillsBlock ? `\n参考文档 Skill：\n${docSkillsBlock}` : "",
         ]
           .filter(Boolean)
@@ -197,6 +207,9 @@ export class DevelopmentOrchestrator {
           `用户需求：\n${params.prompt}`,
           params.intentContract ? `意图契约：\n${params.intentContract}` : "",
           params.researchMarkdown ? `上游调研方案：\n${params.researchMarkdown}` : "",
+          inboundAttachments.length > 0
+            ? `原始附件本地路径（图片/PDF/文件，可按需查阅）：\n${inboundAttachments.map((p, idx) => `${idx + 1}. ${p}`).join("\n")}`
+            : "",
           specMarkdown ? `上一轮 Spec：\n${specMarkdown}` : "",
           lastFeedback ? `上一轮审查意见：\n${lastFeedback}` : "",
         ]
@@ -391,6 +404,9 @@ export class DevelopmentOrchestrator {
               role: "user",
               content: [
                 `冻结 Spec（SHA-256 = ${specSha}）：\n${specMarkdown}`,
+                inboundAttachments.length > 0
+                  ? `原始附件本地路径（图片/PDF/文件，可按需查阅核对需求或报错截图）：\n${inboundAttachments.map((p, idx) => `${idx + 1}. ${p}`).join("\n")}`
+                  : "",
                 selfTestFeedback ? `需要修复的问题：\n${selfTestFeedback}` : "",
               ]
                 .filter(Boolean)

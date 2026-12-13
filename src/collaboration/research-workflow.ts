@@ -8,6 +8,8 @@ import {
   extractReadableDocExcerpt,
   isFeishuXmlDocument,
 } from "../channels/feishu/feishu-doc-style.js";
+import { formatTaskDocTitle } from "../channels/feishu/lark-cli-client.js";
+import type { IntentCatalog } from "../config/intents.js";
 import type { RuntimeConfig } from "../config/schema.js";
 import type { HostSkillCatalog } from "../skills/host-skill-catalog.js";
 import type { SqliteStore } from "../store/sqlite-store.js";
@@ -127,6 +129,7 @@ export class ResearchWorkflow {
     private readonly options: {
       maxRounds?: number;
       requireRetrievalEvidence?: boolean;
+      intentCatalog?: IntentCatalog;
     } = {},
   ) {}
 
@@ -135,6 +138,9 @@ export class ResearchWorkflow {
     projectName?: string;
     prompt: string;
     intentContract?: string | null;
+    intentId?: string | null;
+    inboundAttachmentPaths?: string[];
+    inboundImagePaths?: string[];
     workspaceDir: string;
     humanRevisionInstruction?: string;
     onProgress?: (msg: string) => Promise<void> | void;
@@ -171,6 +177,13 @@ export class ResearchWorkflow {
     }
 
     const docSkillsBlock = this.skillCatalog?.buildDefaultDocSkillsPrompt() ?? "";
+    const matchedIntent = this.options.intentCatalog?.resolveById(params.intentId);
+    const intentStyleBlock = this.options.intentCatalog
+      ? this.options.intentCatalog.buildDocStylePromptForIntent(params.intentId)
+      : "";
+    const inboundAttachments = Array.from(
+      new Set([...(params.inboundAttachmentPaths ?? []), ...(params.inboundImagePaths ?? [])]),
+    ).filter((p) => Boolean(p && p.trim()));
     let lastFeedback = params.humanRevisionInstruction
       ? `【人类修订指令】\n${params.humanRevisionInstruction}`
       : checkpoint.reviewVerdicts[checkpoint.reviewVerdicts.length - 1]?.verdict.summary ?? "";
@@ -191,6 +204,12 @@ export class ResearchWorkflow {
               `🧭 接单开始调研｜第 ${round}/${maxRounds} 轮（${params.runId}）`,
               `- **任务标题**：${params.projectName || "技术调研方案"}`,
               `- **任务编号**：\`${params.runId}\``,
+              ...(matchedIntent
+                ? [`- **命中意图**：\`${matchedIntent.name}\`（\`${matchedIntent.id}\`）`]
+                : []),
+              ...(inboundAttachments.length > 0
+                ? [`- **附件输入**：已解析并存档 **${inboundAttachments.length}** 份原始附件（图片/PDF/文件）`]
+                : []),
               `- **当前状态**：第 ${round}/${maxRounds} 轮深度调研与方案撰写中...`,
               "",
               "#### 任务目标",
@@ -210,14 +229,20 @@ export class ResearchWorkflow {
       await params.onRoleMessage?.("planner", startMsg);
       await params.onProgress?.(startMsg);
 
+      const canonicalResearchDocTitle = formatTaskDocTitle(
+        params.runId,
+        "research",
+        params.projectName || params.runId,
+      );
       const plannerSystem = [
         "你是 SA-方案-导师（planner）。你负责深度调研并撰写高质量、可落地的技术方案文档。",
         "严格约束：",
         "1. 严禁零检索纯脑补：必须通过真实工具/文件/搜索检索收集硬证据并在方案中标注依据。",
         "2. 如有待决或阻塞问题，使用 `OPEN-01: [BLOCKING] ...` 或 `OPEN-02: ...` 格式列出，便于下游 Spec 消费。",
-        "3. 输出直接可发布的飞书原生 Docx XML 文档，严格遵循以下视觉与排版规范（禁止文档前输出过程寒暄）。",
+        "3. 输出直接可发布的飞书原生 Docx XML 文档，严格遵循以下视觉与排版规范（禁止文档前输出过程寒暄，禁止自行调用 `lark-cli docs +create` 另建重复文档）。",
+        ...(intentStyleBlock ? ["", intentStyleBlock] : []),
         "",
-        buildFeishuDocStyleGuidance("research"),
+        buildFeishuDocStyleGuidance("research", canonicalResearchDocTitle),
         docSkillsBlock ? `\n已预加载宿主机文档规范 Skill：\n${docSkillsBlock}` : "",
       ]
         .filter(Boolean)
@@ -225,7 +250,13 @@ export class ResearchWorkflow {
 
       const plannerPromptParts = [
         `任务编号：${params.runId}`,
+        matchedIntent
+          ? `命中意图：${matchedIntent.name} (${matchedIntent.id})`
+          : "",
         `用户目标：\n${params.prompt}`,
+        inboundAttachments.length > 0
+          ? `原始附件本地路径（图片/PDF/文档，可调用 view_file / 文件读取工具复核细节，必要时可在文档中配图引用）：\n${inboundAttachments.map((p, idx) => `${idx + 1}. ${p}`).join("\n")}`
+          : "",
         params.intentContract ? `已确认意图契约：\n${params.intentContract}` : "",
         checkpoint.draftMarkdown
           ? `上一轮方案草稿：\n${checkpoint.draftMarkdown}`
@@ -272,7 +303,12 @@ export class ResearchWorkflow {
         "1. 检查作者真实工具检索轨迹（toolTrace）。如果作者零检索纯脑补，必须驳回（approved=false, evidenceAuditPassed=false）。",
         "2. 核查方案架构可行性、边界条件、风险控制与 OPEN-XX 阻塞项标注。",
         "3. 核查飞书文档视觉规范：是否输出干净的飞书原生 XML（无前导寒暄）、流程图是否采用 F1 全直角 `<whiteboard type=\"svg\">`（禁止 Mermaid 流程图与圆角 `<rect>`）、排期是否采用 G2 原生色块甘特表、表格是否按需采用 T3 热力色块/T4 控件表、标题是否使用 N1 `seq=\"auto\"` 且无手写重复编号。若明显退化为纯黑白 Markdown 或用 Mermaid 画流程图，须在 issues 中要求整改。",
-        "4. 请务必输出一个 JSON 代码块：",
+        ...(intentStyleBlock
+          ? [
+              `4. 核查专项意图文风落实情况：本任务命中「${matchedIntent?.name ?? ""}」(${matchedIntent?.id ?? ""})，必须逐条核验作者是否严格满足下方专项文风与必含内容要求（若有缺漏须打回补充）：\n${intentStyleBlock}`,
+            ]
+          : []),
+        `${intentStyleBlock ? "5" : "4"}. 请务必输出一个 JSON 代码块：`,
         '```json\n{"approved": true|false, "evidenceAuditPassed": true|false, "summary": "简明结论", "issues": ["问题1"]}\n```',
       ].join("\n");
 
