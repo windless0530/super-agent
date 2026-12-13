@@ -15,6 +15,19 @@ export type BoundThreadRoute =
 const PURE_GREETING_RE =
   /^(?:你好|您好|hi|hello|hey|哈喽|在吗|在不在|有人吗|早上好|下午好|晚上好|早安|晚安|ping|测试|test)[!！?？。\s~]*$/i;
 
+export const GREETING_REPLY_HINT =
+  "你好！我是 **SA-先知**。请直接告诉我你想调研的主题、要写的方案/文档，或需要开发/修复的具体需求与仓库地址，我会立即安排团队接单。";
+
+export function isPureGreetingMessage(
+  rawText: string,
+  threadHistory: InboxEventRow[] = [],
+): boolean {
+  const cleanedCurrent = stripUrlsAndMentions(rawText);
+  const effectivePrompt = buildEffectivePromptFromHistory(rawText, threadHistory);
+  const cleanedEffective = stripUrlsAndMentions(effectivePrompt);
+  return !cleanedEffective || (PURE_GREETING_RE.test(cleanedCurrent) && threadHistory.length <= 1);
+}
+
 const EXPLICIT_START_DEV_RE =
   /^(?:启动研发|开始研发|开工|进入研发|转研发|开始开发|启动开发)(?:\s+.*)?$/i;
 const EXPLICIT_STATUS_RE =
@@ -121,15 +134,13 @@ export function routeNewIntent(
   rawText: string,
   threadHistory: InboxEventRow[] = [],
 ): NewIntentRoute {
-  const cleanedCurrent = stripUrlsAndMentions(rawText);
   const effectivePrompt = buildEffectivePromptFromHistory(rawText, threadHistory);
   const cleanedEffective = stripUrlsAndMentions(effectivePrompt);
 
-  if (!cleanedEffective || PURE_GREETING_RE.test(cleanedCurrent) && threadHistory.length <= 1) {
+  if (isPureGreetingMessage(rawText, threadHistory)) {
     return {
       action: "greeting",
-      replyHint:
-        "你好！我是 **SA-先知**。请直接告诉我你想调研的主题、要写的方案/文档，或需要开发/修复的具体需求与仓库地址，我会立即安排团队接单。",
+      replyHint: GREETING_REPLY_HINT,
     };
   }
 

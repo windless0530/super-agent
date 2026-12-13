@@ -28,9 +28,11 @@ import {
 } from "../../src/config/users.js";
 import { DevDeliveryGate } from "../../src/collaboration/dev-delivery.js";
 import {
+  ATTACHMENT_CONTENT_DELIMITER,
   buildIntentContract,
   IntentClarifier,
   isExplicitSkipClarification,
+  parseUnifiedIntakeOutput,
 } from "../../src/channels/feishu/intent-clarifier.js";
 import {
   routeBoundThreadMessage,
@@ -828,7 +830,7 @@ test("Commander (SA-先知) summarizes every prompt into a clean <=20-char seman
     kind: "builtin_loop",
     async execute(ctx) {
       commanderCalls.push(ctx.systemPrompt);
-      if (ctx.systemPrompt.includes("清晰度评估器")) {
+      if (ctx.systemPrompt.includes("统一前置需求理解引擎")) {
         return {
           text: JSON.stringify({
             title: "魔兽世界阿尔萨斯堕落与观念转变分析",
@@ -949,7 +951,7 @@ test("IntentCatalog loads config/intents.yaml, hot-reloads additions, and enforc
   }
 });
 
-test("Commander runs Stage-1 image OCR BEFORE Stage-2 intent whitelist routing & propagates intent style prompt to planner", async () => {
+test("Commander runs unified single-call multimodal OCR + semantic routing + intent whitelist & propagates style prompt to planner", async () => {
   // 1. Parse post message containing text + img
   const postRaw = JSON.stringify({
     title: "",
@@ -965,7 +967,7 @@ test("Commander runs Stage-1 image OCR BEFORE Stage-2 intent whitelist routing &
   const extracted = extractFeishuImageRefs("post", postRaw, "om_post_1");
   assert.deepEqual(extracted, [{ messageId: "om_post_1", imageKey: "img_v3_math_01" }]);
 
-  // 2. End-to-end commander Stage 1 (Vision/OCR) -> Stage 2 (Intent Routing + Clarification) -> Planner prompt
+  // 2. End-to-end single-call commander (Vision/OCR + WorkflowKind + Intent + Title + Clarification) -> Planner & Reviewer
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-img-intent-e2e-"));
   const cfg = loadRuntimeConfig();
   cfg.server.host = "127.0.0.1";
@@ -977,39 +979,35 @@ test("Commander runs Stage-1 image OCR BEFORE Stage-2 intent whitelist routing &
   fs.mkdirSync(cfg.server.workspace_root, { recursive: true });
 
   const callOrder: string[] = [];
-  let clarifierUserPrompt = "";
+  let unifiedUserPrompt = "";
   let plannerSystemPrompt = "";
+  let plannerUserPrompt = "";
   let reviewerSystemPrompt = "";
 
   const { HarnessRegistry } = await import("../../src/agents/index.js");
   const mockHarnesses = new HarnessRegistry().register({
     kind: "builtin_loop",
     async execute(ctx) {
-      if (ctx.role === "commander" && ctx.systemPrompt.includes("多模态附件理解与 OCR")) {
-        callOrder.push("stage1_image_ocr");
+      if (ctx.role === "commander" && ctx.systemPrompt.includes("统一前置需求理解引擎")) {
+        callOrder.push("unified_intake");
+        unifiedUserPrompt = ctx.messages.map((m) => String(m.content)).join("\n");
         return {
-          text: "【OCR 原题】第 8 题：6x6 方格表甲涂 1x3 红条、乙涂 2x2 蓝块，求最多剩几个空格。【图中参考答案】直接说取 9 个 2x2 区域，未解释为何不能取全部 25 个。",
-          harness: "builtin_loop",
-          model: ctx.model,
-          finishReason: "stop",
-          toolTrace: [],
-          usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
-          durationMs: 10,
-          sessionId: ctx.sessionId,
-        };
-      }
-      if (ctx.role === "commander" && ctx.systemPrompt.includes("意图白名单")) {
-        callOrder.push("stage2_intent_and_clarify");
-        clarifierUserPrompt = ctx.messages.map((m) => String(m.content)).join("\n");
-        return {
-          text: JSON.stringify({
-            title: "方格涂色9个2×2安全屋精讲",
-            intentId: "problem_explanation",
-            intentReason: "OCR 提取内容为小学奥数涂色证明题并附带参考答案",
-            needsClarification: false,
-            reason: "题干与目标清晰",
-            questions: [],
-          }),
+          text: [
+            "```json",
+            JSON.stringify({
+              action: "start_workflow",
+              workflowKind: "research",
+              title: "方格涂色9个2×2安全屋精讲",
+              intentId: "problem_explanation",
+              intentReason: "OCR 提取内容为小学奥数涂色证明题并附带参考答案",
+              needsClarification: false,
+              reason: "题干与目标清晰",
+              questions: [],
+            }),
+            "```",
+            ATTACHMENT_CONTENT_DELIMITER,
+            '【OCR 原题】第 8 题：6x6 方格表甲涂 1x3 红条、乙涂 2x2 蓝块，求最多剩几个空格（公式 \\frac{36}{4} = 9）。【图中参考答案】直接说"取 9 个 2x2 区域"，未解释为何不能取全部 25 个。',
+          ].join("\n"),
           harness: "builtin_loop",
           model: ctx.model,
           finishReason: "stop",
@@ -1022,6 +1020,7 @@ test("Commander runs Stage-1 image OCR BEFORE Stage-2 intent whitelist routing &
       if (ctx.role === "planner") {
         callOrder.push("planner");
         plannerSystemPrompt = ctx.systemPrompt;
+        plannerUserPrompt = ctx.messages.map((m) => String(m.content)).join("\n");
         return {
           text: '<title>方格涂色精讲</title><h1 seq="auto">完整解题步骤</h1><p>严谨证明</p>',
           harness: "builtin_loop",
@@ -1090,18 +1089,18 @@ test("Commander runs Stage-1 image OCR BEFORE Stage-2 intent whitelist routing &
       await new Promise((r) => setTimeout(r, 30));
     }
 
-    // Strict execution order: Stage 1 OCR MUST run before Stage 2 Intent/Clarification, then Planner & Reviewer!
-    assert.deepEqual(callOrder.slice(0, 4), [
-      "stage1_image_ocr",
-      "stage2_intent_and_clarify",
+    // Strict single-call order: ONLY 1 commander call (unified_intake), then planner & plan_reviewer!
+    assert.deepEqual(callOrder.slice(0, 3), [
+      "unified_intake",
       "planner",
       "plan_reviewer",
     ]);
-    // Stage 2 prompt MUST contain Stage 1 OCR text
-    assert.ok(clarifierUserPrompt.includes("6x6 方格表"));
-    assert.ok(clarifierUserPrompt.includes("参考答案"));
+    assert.equal(callOrder.filter((c) => c === "unified_intake").length, 1);
+    assert.ok(unifiedUserPrompt.includes("本地附件路径"));
+    assert.ok(plannerUserPrompt.includes("6x6 方格表"));
+    assert.ok(plannerUserPrompt.includes("\\frac{36}{4} = 9"));
 
-    // Run metadata & intent contract record matched intent + archived image
+    // Run metadata & intent contract record matched intent + OCR + archived image
     const run = app.store.getWorkflowRun(res.runId!);
     assert.equal(run?.project_name, "方格涂色9个2×2安全屋精讲");
     assert.ok(run?.intent_contract?.includes('id="problem_explanation"'));
@@ -1507,11 +1506,20 @@ test("Multi-User Atomic RBAC, Quota Gate, and Route B External Group (oc_850acfe
   const mockHarnesses = new HarnessRegistry().register({
     kind: "builtin_loop",
     async execute(ctx) {
-      if (ctx.role === "commander" && ctx.systemPrompt.includes("清晰度评估器")) {
+      if (ctx.role === "commander" && ctx.systemPrompt.includes("统一前置需求理解引擎")) {
+        const userText = ctx.messages.map((m) => String(m.content)).join("\n");
+        const isPureDev = userText.includes("开发一个监控脚本");
+        const isChained = userText.includes("如果可行就直接实现");
         return {
           text: JSON.stringify({
-            title: "小学奥数题图文精讲",
-            intentId: "problem_explanation",
+            action: "start_workflow",
+            workflowKind: isPureDev
+              ? "development"
+              : isChained
+                ? "research_then_development"
+                : "research",
+            title: isPureDev ? "监控脚本开发任务" : "小学奥数题图文精讲",
+            intentId: isPureDev ? "default" : "problem_explanation",
             needsClarification: false,
             questions: [],
           }),
@@ -1777,6 +1785,214 @@ test("Multi-User Atomic RBAC, Quota Gate, and Route B External Group (oc_850acfe
     const tulipApi = usersApi.users.find((u) => u.id === "usr_tulip");
     assert.equal(tulipApi?.usage.dailyRuns, 1);
     assert.ok((tulipApi?.usage.monthlyTokens ?? 0) >= 400);
+  } finally {
+    await app.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Unified Single-Call Intake: two-section parser handles formulas/quotes, pure greetings use 0 LLM calls, OCR dev keywords do not trip RBAC, and pure dev forces default intent", async () => {
+  // 1. Two-section output parser handles LaTeX backslashes, quotes & markdown cleanly without breaking JSON
+  const twoSec = parseUnifiedIntakeOutput(
+    [
+      "```json",
+      '{"action":"start_workflow","workflowKind":"research","title":"快速排序边界分析","intentId":"problem_explanation","needsClarification":false,"questions":[]}',
+      "```",
+      ATTACHMENT_CONTENT_DELIMITER,
+      '原题：请解释如何"写个脚本"并"修复 bug"，满足 $T(n) = \\Theta(n \\log n)$。',
+    ].join("\n"),
+    true,
+  );
+  assert.equal(twoSec.parsed?.workflowKind, "research");
+  assert.equal(twoSec.parsed?.intentId, "problem_explanation");
+  assert.ok(twoSec.attachmentSummaryMarkdown.includes('\\Theta(n \\log n)'));
+  assert.ok(twoSec.attachmentSummaryMarkdown.includes('"写个脚本"'));
+
+  // 2. End-to-end verification
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-unified-intake-"));
+  const usersYamlPath = path.join(tmp, "users.yaml");
+  fs.writeFileSync(
+    usersYamlPath,
+    [
+      "external_intake_chats:",
+      '  - "oc_850acfe407e55da77730fbb1ec748281"',
+      "users:",
+      '  - id: "usr_elio"',
+      '    union_id: "on_8bd1b808ef076f86642923601b6acf56"',
+      '    open_id: "ou_f70e9c988c9daaeae25115fbfc8bbfd1"',
+      '    display_name: "Elio"',
+      '    role: "owner"',
+      '    status: "active"',
+      "    is_external: false",
+      '  - id: "usr_tulip"',
+      '    union_id: "on_d2d8fb3b682597c02c1a3d5c7dd4bcaa"',
+      '    open_id: "ou_41f3bc21e6f1cd062d348775774e4334"',
+      '    display_name: "tulip"',
+      '    role: "member"',
+      '    status: "active"',
+      "    is_external: true",
+      '    worker_delivery_mode: "thread_relay"',
+      "    allowed_intake_chats:",
+      '      - "oc_850acfe407e55da77730fbb1ec748281"',
+      "    quota:",
+      "      max_daily_runs: 10",
+      "      max_monthly_runs: 100",
+      "      max_active_runs: 3",
+      "      max_reworks_per_run: 5",
+      "      max_monthly_tokens: 5000000",
+    ].join("\n"),
+    "utf8",
+  );
+
+  const cfg = loadRuntimeConfig();
+  cfg.server.host = "127.0.0.1";
+  cfg.server.port = 0;
+  cfg.server.db_path = path.join(tmp, "sa.db");
+  cfg.server.workspace_root = path.join(tmp, "ws");
+  cfg.users = { config_file: usersYamlPath };
+  cfg.models.default_harness = "builtin_loop";
+  delete cfg.models.roles.developer.harness;
+  fs.mkdirSync(cfg.server.workspace_root, { recursive: true });
+
+  let commanderCalls = 0;
+  const { HarnessRegistry } = await import("../../src/agents/index.js");
+  const mockHarnesses = new HarnessRegistry().register({
+    kind: "builtin_loop",
+    async execute(ctx) {
+      if (ctx.role === "commander") {
+        commanderCalls += 1;
+        const userText = ctx.messages.map((m) => String(m.content)).join("\n");
+        if (userText.includes("仓库 windless0530/demo")) {
+          // Even if LLM mistakenly returned problem_explanation for pure development, engine MUST force default
+          return {
+            text: JSON.stringify({
+              action: "start_workflow",
+              workflowKind: "development",
+              title: "修复登录接口空指针",
+              intentId: "problem_explanation",
+              needsClarification: false,
+              questions: [],
+            }),
+            harness: "builtin_loop",
+            model: ctx.model,
+            finishReason: "stop",
+            toolTrace: [],
+            usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+            durationMs: 10,
+            sessionId: ctx.sessionId,
+          };
+        }
+        return {
+          text: [
+            JSON.stringify({
+              action: "start_workflow",
+              workflowKind: "research",
+              title: "算法题写脚本思路精讲",
+              intentId: "problem_explanation",
+              intentReason: "虽然题干出现写个脚本/修复bug，但本质是算法题讲解",
+              needsClarification: false,
+              questions: [],
+            }),
+            ATTACHMENT_CONTENT_DELIMITER,
+            "【OCR 原题】某信息学竞赛题：请写个脚本并修复 bug 来模拟约瑟夫环过程。",
+          ].join("\n"),
+          harness: "builtin_loop",
+          model: ctx.model,
+          finishReason: "stop",
+          toolTrace: [],
+          usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+          durationMs: 10,
+          sessionId: ctx.sessionId,
+        };
+      }
+      if (ctx.role === "planner") {
+        return {
+          text: '<title>算法题精讲</title><h1 seq="auto">解题步骤</h1><p>详细讲解</p>',
+          harness: "builtin_loop",
+          model: ctx.model,
+          finishReason: "stop",
+          toolTrace: [{ tool: "read_file", input: {}, outputPreview: "ok", isError: false, timestamp: new Date().toISOString() }],
+          usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+          durationMs: 10,
+          sessionId: ctx.sessionId,
+        };
+      }
+      return {
+        text: '```json\n{"approved": true, "evidenceAuditPassed": true, "summary": "ok", "issues": []}\n```',
+        harness: "builtin_loop",
+        model: ctx.model,
+        finishReason: "stop",
+        toolTrace: [],
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+        durationMs: 10,
+        sessionId: ctx.sessionId,
+      };
+    },
+  });
+
+  const app = createSuperAgentApp(cfg, {
+    enableFeishu: false,
+    enableCommentPolling: false,
+    harnesses: mockHarnesses,
+  });
+  app.feishuChannel.setImageDownloader(async (_msgId, _imgKey, destPath) => {
+    fs.writeFileSync(destPath, Buffer.from("fake-png-bytes"));
+  });
+
+  try {
+    // A) Pure-text greeting uses ZERO LLM calls
+    const greetRes = await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_greet_zero_llm",
+      botRole: "commander",
+      chatId: "oc_owner_p2p",
+      messageId: "om_greet_1",
+      senderOpenId: cfg.feishu.owner_open_id,
+      text: "你好！",
+    });
+    assert.equal(greetRes.accepted, true);
+    assert.equal(greetRes.runId, undefined);
+    assert.equal(commanderCalls, 0);
+
+    // B) Member (tulip, NO workflow:development) sends screenshot/prompt containing "写个脚本/修复 bug"
+    //    Single unified commander call classifies it semantically as research + problem_explanation -> NOT blocked by RBAC!
+    const tulipRes = await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_tulip_coding_problem",
+      botRole: "commander",
+      chatId: "oc_850acfe407e55da77730fbb1ec748281",
+      chatType: "group",
+      messageId: "om_tulip_algo_1",
+      senderOpenId: "ou_41f3bc21e6f1cd062d348775774e4334",
+      senderUnionId: "on_d2d8fb3b682597c02c1a3d5c7dd4bcaa",
+      text: "@SA-先知 帮我讲讲这道题怎么写个脚本修复 bug",
+      mentions: [{ openId: cfg.feishu.bots.commander.open_id, name: "SA-先知" }],
+      images: [{ messageId: "om_tulip_algo_1", imageKey: "img_algo_1" }],
+    });
+    assert.equal(tulipRes.accepted, true);
+    assert.ok(tulipRes.runId);
+    assert.equal(commanderCalls, 1); // Strictly 1 single commander call!
+    const tulipRun = app.store.getWorkflowRun(tulipRes.runId!)!;
+    assert.equal(tulipRun.kind, "research");
+    assert.equal(tulipRun.project_name, "算法题写脚本思路精讲");
+    assert.ok(tulipRun.prompt.includes("约瑟夫环"));
+    const tulipMeta = JSON.parse(tulipRun.metadata_json || "{}") as { intent_id?: string };
+    assert.equal(tulipMeta.intent_id, "problem_explanation");
+
+    // C) Owner pure development task forces intent_id = "default" (never misapplies research style)
+    const devRes = await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_owner_pure_dev",
+      botRole: "commander",
+      chatId: "oc_owner_p2p",
+      messageId: "om_owner_dev_1",
+      senderOpenId: cfg.feishu.owner_open_id,
+      text: "帮我直接修改代码修复登录空指针，仓库 windless0530/demo",
+    });
+    assert.equal(devRes.accepted, true);
+    assert.ok(devRes.runId);
+    assert.equal(commanderCalls, 2);
+    const devRun = app.store.getWorkflowRun(devRes.runId!)!;
+    assert.equal(devRun.kind, "development");
+    const devMeta = JSON.parse(devRun.metadata_json || "{}") as { intent_id?: string };
+    assert.equal(devMeta.intent_id, "default");
   } finally {
     await app.stop();
     fs.rmSync(tmp, { recursive: true, force: true });

@@ -304,7 +304,14 @@ export function parseFeishuMessageText(msgType: string, rawContent: string): str
   }
 }
 
-function describeAttachmentType(filePath: string): string {
+export const MULTIMODAL_OCR_RULES: string[] = [
+  "1. 必须实际打开并仔细阅读下方每一个本地附件（图片与 PDF 请使用 `view_file` 读图/读文档，PDF 若页数较多可辅以 `pdftotext` / Python 解析），严禁盲猜或跳过读取；",
+  "2. **OCR / 全文逐字提取**：完整、准确地转录图片或 PDF 中的所有文字、题目编号、数学公式、表格内容、图形标注与手写批注；",
+  "3. **视觉结构理解**：简明描述图形、几何示意图、架构图或页面布局的关键结构关系；",
+  "4. **参考答案/已有解法或现状识别**：明确标注附件中是否包含参考答案、标准解析、错误截图或修订要求；如有，原样摘录关键步骤并标出初步观察到的跳跃或疑点。",
+];
+
+export function describeAttachmentType(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase();
   if ([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"].includes(ext)) return "图片";
   if (ext === ".pdf") return "PDF 文档";
@@ -312,7 +319,7 @@ function describeAttachmentType(filePath: string): string {
   return `附件文件 (${ext || "unknown"})`;
 }
 
-function readInlineTextPreview(filePath: string, maxChars = 12_000): string | null {
+export function readInlineTextPreview(filePath: string, maxChars = 12_000): string | null {
   const ext = path.extname(filePath).toLowerCase();
   if (!PLAIN_TEXT_EXTS.has(ext)) return null;
   try {
@@ -372,11 +379,8 @@ export async function understandInboundAttachments(params: {
       systemPrompt: [
         "你是 SA-先知 的多模态附件理解与 OCR 提取模块（支持图片、PDF 及文本/文档附件）。",
         "硬性要求：",
-        "1. 必须实际打开并仔细阅读下方每一个本地附件（图片与 PDF 请使用 `view_file` 读图/读文档，PDF 若页数较多可辅以 `pdftotext` / Python 解析），严禁盲猜或跳过读取；",
-        "2. **OCR / 全文逐字提取**：完整、准确地转录图片或 PDF 中的所有文字、题目编号、数学公式、表格内容、图形标注与手写批注；",
-        "3. **视觉结构理解**：简明描述图形、几何示意图、架构图或页面布局的关键结构关系；",
-        "4. **参考答案/已有解法或现状识别**：明确标注附件中是否包含参考答案、标准解析、错误截图或修订要求；如有，原样摘录关键步骤并标出初步观察到的跳跃或疑点。",
-        "请输出结构清晰、简洁准确的中文多模态理解与 OCR 提取结果（供后续意图识别、返工修订与下游团队直接消费）。",
+        ...MULTIMODAL_OCR_RULES,
+        "请输出结构清晰、简洁准确的中文多模态理解与 OCR 提取结果（供后续返工修订与下游团队直接消费）。",
       ].join("\n"),
       messages: [
         {

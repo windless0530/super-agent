@@ -45,9 +45,11 @@ import {
   type ClarificationQuestion,
 } from "./intent-clarifier.js";
 import {
+  buildEffectivePromptFromHistory,
   deriveProjectName,
+  GREETING_REPLY_HINT,
+  isPureGreetingMessage,
   routeBoundThreadMessage,
-  routeNewIntent,
   sanitizeSummarizedTitle,
   stripUrlsAndMentions,
 } from "./intent-router.js";
@@ -1298,7 +1300,20 @@ export class FeishuChannel {
       return { accepted: false, reason: "group_not_mentioned" };
     }
 
-    // Fast Quota pre-check BEFORE expensive Stage 1 Vision/OCR so over-quota users get <1s feedback
+    // 5. Unbound thread: backfill root message history & inspect inbound attachment refs (0 LLM)
+    const history = evt.rootId
+      ? this.store.getThreadInboxHistory(evt.chatId, evt.rootId)
+      : [];
+    const attachmentRefs = await this.collectInboundAttachmentRefs(evt, history);
+
+    // Zero-LLM fast-path for pure-text greetings (never consumes LLM tokens or user quota)
+    if (attachmentRefs.length === 0 && isPureGreetingMessage(evt.text, history)) {
+      this.enqueueReply("commander", evt.messageId, GREETING_REPLY_HINT, null, 10);
+      this.store.updateInboxStatus(evt.eventId, "done");
+      return { accepted: true };
+    }
+
+    // Fast Quota pre-check BEFORE unified commander LLM call so over-quota users get <1s feedback
     const earlyQuotaCheck = this.checkUserQuotaForNewRun(actorUser);
     if (!earlyQuotaCheck.allowed) {
       this.enqueueReply("commander", evt.messageId, earlyQuotaCheck.reason, null, 10);
@@ -1309,28 +1324,40 @@ export class FeishuChannel {
     // Commander accepted new unbound message -> instant native `Get` reaction ACK
     await this.addReactionGet(evt.botRole, evt.messageId);
 
-    // 5. Unbound thread: backfill root message history from inbox_events
-    const history = evt.rootId
-      ? this.store.getThreadInboxHistory(evt.chatId, evt.rootId)
-      : [];
+    // Download inbound attachments (if any) into temporary media dir before single-call LLM intake
+    const downloadedPaths =
+      attachmentRefs.length > 0 ? await this.downloadInboundAttachments(attachmentRefs) : [];
+    const basePrompt = buildEffectivePromptFromHistory(evt.text, history);
 
-    // 5.5 Shared Stage 1 — Multimodal Intake (images, PDFs, files) BEFORE intent routing/title/clarification
-    const intake = await this.ingestInboundMultimodal(evt, history);
-    const hasAttachments = intake.localPaths.length > 0;
-    const textForRouting = hasAttachments ? intake.enrichedText : evt.text;
+    // 6. Unified Single-Call SA-先知 Intake (New Task):
+    //    ONE commander turn performs: Multimodal Vision/OCR + Semantic WorkflowKind + Whitelist Intent + <=20-char Title + Clarity Assessment
+    const assessment = await this.clarifier.analyzeNewRequest({
+      rawText: evt.text,
+      effectivePrompt: basePrompt,
+      threadHistory: history,
+      localPaths: downloadedPaths,
+      workspaceDir: this.config.server.workspace_root,
+      label: `unified-intake:${evt.messageId}`,
+      currentRound: 0,
+      intentCatalog: this.intentCatalog,
+    });
 
-    const route = routeNewIntent(textForRouting, history);
-
-    if (route.action === "greeting" && !hasAttachments) {
-      this.enqueueReply("commander", evt.messageId, route.replyHint, null, 10);
+    if (assessment.action === "greeting" && downloadedPaths.length === 0) {
+      this.enqueueReply(
+        "commander",
+        evt.messageId,
+        assessment.replyHint || GREETING_REPLY_HINT,
+        null,
+        10,
+      );
       this.store.updateInboxStatus(evt.eventId, "done");
       return { accepted: true };
     }
 
-    let effectiveKind: WorkflowKind =
-      route.action === "start_workflow" ? route.kind : "research";
+    let effectiveKind: WorkflowKind = assessment.workflowKind;
 
-    // Atomic RBAC permission check (multi-stage workflows require ALL stage atomic permissions)
+    // Atomic RBAC permission check AFTER semantic workflowKind classification
+    // (prevents OCR/problem text mentioning "写个脚本/修复 bug" from falsely blocking legitimate research/explanation requests)
     const requiredPerms = requiredPermissionsForWorkflowKind(effectiveKind);
     if (!userHasAllPermissions(actorUser, requiredPerms)) {
       if (
@@ -1352,7 +1379,7 @@ export class FeishuChannel {
       }
     }
 
-    // Quota gate before consuming any LLM tokens for intent classification / workflow
+    // Quota re-check guard against concurrent bursts during the unified intake turn
     const quotaCheck = this.checkUserQuotaForNewRun(actorUser);
     if (!quotaCheck.allowed) {
       this.enqueueReply("commander", evt.messageId, quotaCheck.reason, null, 10);
@@ -1360,22 +1387,7 @@ export class FeishuChannel {
       return { accepted: true };
     }
 
-    const basePrompt =
-      route.action === "start_workflow" ? route.effectivePrompt : textForRouting;
-    const enrichedPrompt =
-      intake.summaryMarkdown && !basePrompt.includes("[附件理解与 OCR 提取内容]")
-        ? `${basePrompt}\n\n[附件理解与 OCR 提取内容]\n${intake.summaryMarkdown}`
-        : basePrompt;
-
-    // 6. Stage 2 (New Task Only) — Unified commander understanding:
-    //    Intent whitelist routing (N intents + default) + <=20-char semantic title + clarity assessment
-    const assessment = await this.clarifier.assess({
-      prompt: enrichedPrompt,
-      kind: effectiveKind,
-      workspaceDir: this.config.server.workspace_root,
-      currentRound: 0,
-      intentCatalog: this.intentCatalog,
-    });
+    const enrichedPrompt = assessment.enrichedPrompt;
     const summarizedTitle =
       assessment.title && assessment.title.length >= 2
         ? assessment.title
@@ -1403,8 +1415,12 @@ export class FeishuChannel {
         ...(assessment.intentReason ? { intent_reason: assessment.intentReason } : {}),
       }),
     });
-    if (intake.localPaths.length > 0 || intake.summaryMarkdown) {
-      this.persistRunInboundAttachments(run.run_id, intake.localPaths, intake.summaryMarkdown);
+    if (assessment.localPaths.length > 0 || assessment.attachmentSummaryMarkdown) {
+      this.persistRunInboundAttachments(
+        run.run_id,
+        assessment.localPaths,
+        assessment.attachmentSummaryMarkdown,
+      );
     }
 
     this.store.updateInboxStatus(evt.eventId, "done");
@@ -1443,7 +1459,7 @@ export class FeishuChannel {
       intentId: assessment.intentId,
       intentName: assessment.intentName,
       intentReason: assessment.intentReason,
-      imageOcrContext: intake.summaryMarkdown || undefined,
+      imageOcrContext: assessment.attachmentSummaryMarkdown || undefined,
     });
     this.store.updateWorkflowRun(run.run_id, { intent_contract: contract });
     await this.dispatchTaskToStageWorker(run.run_id, {
@@ -1966,13 +1982,13 @@ export class FeishuChannel {
   }
 
   /**
-   * Shared Stage 1 — Pluggable Multimodal Intake (images, PDFs, text/doc files).
-   * Used identically for BOTH new tasks and rework prompts before routing/dispatch.
+   * Collects and deduplicates inbound attachment references (images + post imgs + files)
+   * across current event, inbox history, and optional parent/root message backfill (0 LLM calls).
    */
-  async ingestInboundMultimodal(
+  private async collectInboundAttachmentRefs(
     evt: FeishuInboundEvent,
     history: InboxEventRow[],
-  ): Promise<MultimodalIntakeResult> {
+  ): Promise<InboundAttachmentRef[]> {
     const rawRefs: InboundAttachmentRef[] = [];
     if (Array.isArray(evt.attachments)) {
       rawRefs.push(...evt.attachments);
@@ -1996,7 +2012,30 @@ export class FeishuChannel {
       }
     }
 
-    const deduped = deduplicateAttachmentRefs(rawRefs);
+    return deduplicateAttachmentRefs(rawRefs);
+  }
+
+  private async downloadInboundAttachments(refs: InboundAttachmentRef[]): Promise<string[]> {
+    const mediaDir = path.join(this.config.server.workspace_root, ".inbound-media");
+    const localPaths: string[] = [];
+    for (let i = 0; i < refs.length; i += 1) {
+      const ref = refs[i];
+      if (!ref) continue;
+      const downloaded = await this.downloadInboundAttachment(ref, mediaDir, i);
+      if (downloaded) localPaths.push(downloaded);
+    }
+    return localPaths;
+  }
+
+  /**
+   * Attachment-only Multimodal Intake (images, PDFs, text/doc files) for bound-thread rework/follow-ups.
+   * Skips workflow routing, intent classification & title generation; returns immediately with 0 LLM calls if no attachments.
+   */
+  async ingestInboundMultimodal(
+    evt: FeishuInboundEvent,
+    history: InboxEventRow[],
+  ): Promise<MultimodalIntakeResult> {
+    const deduped = await this.collectInboundAttachmentRefs(evt, history);
     if (deduped.length === 0) {
       return {
         localPaths: [],
@@ -2005,15 +2044,7 @@ export class FeishuChannel {
       };
     }
 
-    const mediaDir = path.join(this.config.server.workspace_root, ".inbound-media");
-    const localPaths: string[] = [];
-    for (let i = 0; i < deduped.length; i += 1) {
-      const ref = deduped[i];
-      if (!ref) continue;
-      const downloaded = await this.downloadInboundAttachment(ref, mediaDir, i);
-      if (downloaded) localPaths.push(downloaded);
-    }
-
+    const localPaths = await this.downloadInboundAttachments(deduped);
     return understandInboundAttachments({
       text: evt.text,
       localPaths,
