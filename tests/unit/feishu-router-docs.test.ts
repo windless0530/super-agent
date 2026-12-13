@@ -21,6 +21,11 @@ import {
   shouldRenderAsRichPost,
 } from "../../src/channels/feishu/feishu-channel.js";
 import { IntentCatalog } from "../../src/config/intents.js";
+import {
+  requiredPermissionsForWorkflowKind,
+  UserDirectory,
+  userHasAllPermissions,
+} from "../../src/config/users.js";
 import { DevDeliveryGate } from "../../src/collaboration/dev-delivery.js";
 import {
   buildIntentContract,
@@ -50,6 +55,10 @@ test("IntentRouter guards write authorization, defaults substantive requests to 
   assert.equal(
     formatWorkerGroupName("development", "SA-20261211-002", "多Agent架构实现"),
     "Agent Worker-研发-SA-20261211-002-多Agent架构实现",
+  );
+  assert.equal(
+    formatWorkerGroupName("research", "SA-20261213-005", "太阳寿命与演化周期调研", "tulip"),
+    "Agent Worker-研究-SA-20261213-005-tulip-太阳寿命与演化周期调研",
   );
 
   // Pure greeting
@@ -1421,6 +1430,353 @@ test("Unified Rework Pipeline: Feishu card 打回返工 waits for prompt, then r
       .find((m) => m.run_id === "SA-20261213-078" && m.target_type === "reply");
     assert.ok(devReopenReply);
     assert.ok(devReopenReply!.payload_json.includes("收到，已为您重启研发"));
+  } finally {
+    await app.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Multi-User Atomic RBAC, Quota Gate, and Route B External Group (oc_850acfe407e55da77730fbb1ec748281)", async () => {
+  // 1. Atomic permissions check (no combinatorial permission names)
+  assert.deepEqual(requiredPermissionsForWorkflowKind("research"), ["workflow:research"]);
+  assert.deepEqual(requiredPermissionsForWorkflowKind("development"), ["workflow:development"]);
+  assert.deepEqual(requiredPermissionsForWorkflowKind("research_then_development"), [
+    "workflow:research",
+    "workflow:development",
+  ]);
+
+  const prodDir = new UserDirectory("config/users.yaml");
+  assert.equal(prodDir.isExternalIntakeChat("oc_850acfe407e55da77730fbb1ec748281"), true);
+  const tulip = prodDir.findById("usr_tulip");
+  assert.ok(tulip);
+  assert.equal(tulip!.role, "member");
+  assert.equal(tulip!.isExternal, true);
+  assert.equal(tulip!.workerDeliveryMode, "worker_group");
+  assert.equal(userHasAllPermissions(tulip!, ["workflow:research"]), true);
+  assert.equal(userHasAllPermissions(tulip!, ["workflow:development"]), false);
+  assert.equal(userHasAllPermissions(tulip!, ["dashboard:read"]), false);
+
+  // 2. End-to-end Route B external group + RBAC + Quota + Role-aware cards + Dashboard requester DTO
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-multiuser-rbac-"));
+  const usersYamlPath = path.join(tmp, "users.yaml");
+  fs.writeFileSync(
+    usersYamlPath,
+    [
+      "external_intake_chats:",
+      '  - "oc_850acfe407e55da77730fbb1ec748281"',
+      "users:",
+      '  - id: "usr_elio"',
+      '    union_id: "on_8bd1b808ef076f86642923601b6acf56"',
+      '    open_id: "ou_f70e9c988c9daaeae25115fbfc8bbfd1"',
+      '    display_name: "Elio"',
+      '    role: "owner"',
+      '    status: "active"',
+      "    is_external: false",
+      '  - id: "usr_tulip"',
+      '    union_id: "on_d2d8fb3b682597c02c1a3d5c7dd4bcaa"',
+      '    open_id: "ou_41f3bc21e6f1cd062d348775774e4334"',
+      '    display_name: "tulip"',
+      '    role: "member"',
+      '    status: "active"',
+      "    is_external: true",
+      '    worker_delivery_mode: "thread_relay"',
+      "    allowed_intake_chats:",
+      '      - "oc_850acfe407e55da77730fbb1ec748281"',
+      "    quota:",
+      "      max_daily_runs: 1",
+      "      max_monthly_runs: 10",
+      "      max_active_runs: 1",
+      "      max_reworks_per_run: 1",
+      "      max_monthly_tokens: 100000",
+    ].join("\n"),
+    "utf8",
+  );
+
+  const cfg = loadRuntimeConfig();
+  cfg.server.host = "127.0.0.1";
+  cfg.server.port = 0;
+  cfg.server.db_path = path.join(tmp, "sa.db");
+  cfg.server.workspace_root = path.join(tmp, "ws");
+  cfg.users = { config_file: usersYamlPath };
+  cfg.models.default_harness = "builtin_loop";
+  delete cfg.models.roles.developer.harness;
+  fs.mkdirSync(cfg.server.workspace_root, { recursive: true });
+
+  const { HarnessRegistry } = await import("../../src/agents/index.js");
+  let reviewerDone = false;
+  const mockHarnesses = new HarnessRegistry().register({
+    kind: "builtin_loop",
+    async execute(ctx) {
+      if (ctx.role === "commander" && ctx.systemPrompt.includes("清晰度评估器")) {
+        return {
+          text: JSON.stringify({
+            title: "小学奥数题图文精讲",
+            intentId: "problem_explanation",
+            needsClarification: false,
+            questions: [],
+          }),
+          harness: "builtin_loop",
+          model: ctx.model,
+          finishReason: "stop",
+          toolTrace: [],
+          usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
+          durationMs: 10,
+          sessionId: ctx.sessionId,
+        };
+      }
+      if (ctx.role === "planner") {
+        return {
+          text: '<title>方案</title><h1 seq="auto">核心解答</h1><p>详细步骤</p>',
+          harness: "builtin_loop",
+          model: ctx.model,
+          finishReason: "stop",
+          toolTrace: [
+            { tool: "read_file", input: {}, outputPreview: "ok", isError: false, timestamp: new Date().toISOString() },
+          ],
+          usage: { inputTokens: 200, outputTokens: 100, totalTokens: 300 },
+          durationMs: 10,
+          sessionId: ctx.sessionId,
+        };
+      }
+      if (ctx.role === "plan_reviewer") {
+        reviewerDone = true;
+        return {
+          text: '```json\n{"approved": true, "evidenceAuditPassed": true, "summary": "通过", "issues": []}\n```',
+          harness: "builtin_loop",
+          model: ctx.model,
+          finishReason: "stop",
+          toolTrace: [],
+          usage: { inputTokens: 50, outputTokens: 50, totalTokens: 100 },
+          durationMs: 10,
+          sessionId: ctx.sessionId,
+        };
+      }
+      return {
+        text: "ok",
+        harness: "builtin_loop",
+        model: ctx.model,
+        finishReason: "stop",
+        toolTrace: [],
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+        durationMs: 5,
+        sessionId: ctx.sessionId,
+      };
+    },
+  });
+
+  const app = createSuperAgentApp(cfg, {
+    enableFeishu: false,
+    enableCommentPolling: false,
+    harnesses: mockHarnesses,
+  });
+  // Keep test 100% offline/hermetic: stub Feishu doc publishing and verify requester args
+  let publishedRequesterUnionId: string | null | undefined;
+  let publishedRequesterChatId: string | null | undefined;
+  const ch = app.feishuChannel as unknown as {
+    larkCli: {
+      publishOrUpdateTaskDocument: (p: {
+        requesterUnionId?: string | null;
+        requesterChatId?: string | null;
+      }) => Promise<{
+        documentId: string;
+        url: string;
+        title: string;
+        docFormat: "xml";
+        usedUserFallback: boolean;
+        ownerPermissionGranted: boolean;
+      }>;
+    };
+  };
+  ch.larkCli.publishOrUpdateTaskDocument = async (p) => {
+    publishedRequesterUnionId = p.requesterUnionId;
+    publishedRequesterChatId = p.requesterChatId;
+    return {
+      documentId: "doxcnMockTulip",
+      url: "https://my.feishu.cn/docx/doxcnMockTulip",
+      title: "mock",
+      docFormat: "xml",
+      usedUserFallback: false,
+      ownerPermissionGranted: true,
+    };
+  };
+  const { host, port } = await app.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const extChatId = "oc_850acfe407e55da77730fbb1ec748281";
+    const cmdOpenId = cfg.feishu.bots.commander.open_id;
+
+    // A) Normal chat in external group WITHOUT @SA-先知 MUST be ignored
+    const ignored = await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_ext_no_mention",
+      botRole: "commander",
+      chatId: extChatId,
+      chatType: "group",
+      messageId: "om_ext_1",
+      senderOpenId: "ou_41f3bc21e6f1cd062d348775774e4334",
+      senderUnionId: "on_d2d8fb3b682597c02c1a3d5c7dd4bcaa",
+      text: "晚上吃什么？",
+      mentions: [],
+    });
+    assert.equal(ignored.accepted, false);
+    assert.equal(ignored.reason, "group_not_mentioned");
+
+    // B) Explicit development request by member MUST be blocked politely (missing workflow:development)
+    const devDenied = await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_ext_dev_denied",
+      botRole: "commander",
+      chatId: extChatId,
+      chatType: "group",
+      messageId: "om_ext_2",
+      senderOpenId: "ou_41f3bc21e6f1cd062d348775774e4334",
+      senderUnionId: "on_d2d8fb3b682597c02c1a3d5c7dd4bcaa",
+      text: "@SA-先知 帮我开发一个监控脚本",
+      mentions: [{ openId: cmdOpenId, name: "SA-先知" }],
+    });
+    assert.equal(devDenied.accepted, true);
+    assert.equal(devDenied.runId, undefined);
+    const denyOutbox = app.store.listOutbox(20).find((m) => m.target_id === "om_ext_2");
+    assert.ok(denyOutbox?.payload_json.includes("workflow:development"));
+
+    // C) Chained request by member safely degrades to research-only, records requester, hides dev/dashboard buttons!
+    const okRes = await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_ext_research_ok",
+      botRole: "commander",
+      chatId: extChatId,
+      chatType: "group",
+      messageId: "om_ext_3",
+      senderOpenId: "ou_41f3bc21e6f1cd062d348775774e4334",
+      senderUnionId: "on_d2d8fb3b682597c02c1a3d5c7dd4bcaa",
+      text: "@SA-先知 先调研一下这道小学奥数题，如果可行就直接实现",
+      mentions: [{ openId: cmdOpenId, name: "SA-先知" }],
+    });
+    assert.equal(okRes.accepted, true);
+    assert.ok(okRes.runId);
+
+    const deadline = Date.now() + 3000;
+    while (
+      Date.now() < deadline &&
+      (!reviewerDone || app.store.getWorkflowRun(okRes.runId!)?.status !== "调研待验收")
+    ) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+
+    const run = app.store.getWorkflowRun(okRes.runId!)!;
+    assert.equal(run.status, "调研待验收");
+    assert.equal(run.kind, "research"); // safely degraded from research_then_development
+    assert.equal(run.requester_user_id, "usr_tulip");
+    assert.equal(run.requester_union_id, "on_d2d8fb3b682597c02c1a3d5c7dd4bcaa");
+    assert.equal(run.worker_chat_id, null); // Route B thread_relay -> no separate worker group
+    assert.equal(publishedRequesterUnionId, "on_d2d8fb3b682597c02c1a3d5c7dd4bcaa");
+    assert.equal(publishedRequesterChatId, extChatId);
+
+    // Acceptance card sent in thread MUST hide "通过并启动研发" and "打开项目看板" for member!
+    const accCardMsg = app.store
+      .listOutbox(50)
+      .find((m) => m.run_id === run.run_id && m.target_type === "card" && m.idempotency_key.startsWith("research_ready_card:"));
+    assert.ok(accCardMsg);
+    assert.ok(!accCardMsg!.payload_json.includes("通过并启动研发"));
+    assert.ok(!accCardMsg!.payload_json.includes("打开项目看板"));
+    assert.ok(accCardMsg!.payload_json.includes("验收通过"));
+
+    // Thread A MUST NOT receive noisy planner/reviewer working chatter!
+    const noisyThreadReplies = app.store
+      .listOutbox(50)
+      .filter(
+        (m) =>
+          m.run_id === run.run_id &&
+          m.target_type === "reply" &&
+          (m.payload_json.includes("【SA-方案-导师】") || m.payload_json.includes("【SA-方案-圣裁】")),
+      );
+    assert.equal(noisyThreadReplies.length, 0);
+
+    // Token usage ledger recorded usage under usr_tulip!
+    const monthStart = new Date();
+    monthStart.setDate(1);
+    monthStart.setHours(0, 0, 0, 0);
+    assert.ok(app.store.sumUserTokensSince("usr_tulip", monthStart.toISOString()) >= 400);
+
+    // D) Second new task same day hits max_daily_runs: 1 quota gate
+    const quotaBlocked = await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_ext_quota_hit",
+      botRole: "commander",
+      chatId: extChatId,
+      chatType: "group",
+      messageId: "om_ext_4",
+      senderOpenId: "ou_41f3bc21e6f1cd062d348775774e4334",
+      senderUnionId: "on_d2d8fb3b682597c02c1a3d5c7dd4bcaa",
+      text: "@SA-先知 再帮我调研另一道题",
+      mentions: [{ openId: cmdOpenId, name: "SA-先知" }],
+    });
+    assert.equal(quotaBlocked.accepted, true);
+    assert.equal(quotaBlocked.runId, undefined);
+    const quotaMsg = app.store.listOutbox(50).find((m) => m.target_id === "om_ext_4");
+    assert.ok(quotaMsg?.payload_json.includes("每日配额上限"));
+
+    // E) Object-level AuthZ: tulip CANNOT approve Elio's task card
+    app.store.createWorkflowRun({
+      run_id: "SA-20261213-990",
+      project_name: "Elio专属任务",
+      kind: "research",
+      status: "调研待验收",
+      phase: "research_awaiting_acceptance",
+      prompt: "owner task",
+      intent_contract: null,
+      workspace_dir: cfg.server.workspace_root,
+      repo_url: null,
+      repo_dir: null,
+      branch_name: null,
+      preview_url: null,
+      preview_port: null,
+      research_doc_url: null,
+      spec_doc_url: null,
+      acceptance_doc_url: null,
+      thread_a_chat_id: "oc_owner_p2p",
+      thread_a_root_msg_id: "om_owner_root",
+      worker_chat_id: null,
+      current_round: 1,
+      spec_sha256: null,
+      open_questions_json: null,
+      metadata_json: null,
+      requester_user_id: "usr_elio",
+      requester_union_id: "on_8bd1b808ef076f86642923601b6acf56",
+      requester_open_id: "ou_f70e9c988c9daaeae25115fbfc8bbfd1",
+    });
+    const crossUserCard = await app.feishuChannel.handleCardAction({
+      actionValue: { action: "stage_decision", runId: "SA-20261213-990", stage: "research", decision: "approve" },
+      operatorOpenId: "ou_41f3bc21e6f1cd062d348775774e4334",
+      operatorUnionId: "on_d2d8fb3b682597c02c1a3d5c7dd4bcaa",
+    });
+    assert.equal((crossUserCard.toast as { type?: string })?.type, "warning");
+    assert.equal(app.store.getWorkflowRun("SA-20261213-990")?.status, "调研待验收");
+
+    // E2) Owner supremacy: Elio (owner) CAN approve tulip's task card with zero quota limits!
+    const ownerApproveTulip = await app.feishuChannel.handleCardAction({
+      actionValue: { action: "stage_decision", runId: run.run_id, stage: "research", decision: "approve" },
+      operatorOpenId: "ou_f70e9c988c9daaeae25115fbfc8bbfd1",
+      operatorUnionId: "on_8bd1b808ef076f86642923601b6acf56",
+    });
+    assert.equal((ownerApproveTulip.toast as { type?: string })?.type, "success");
+    assert.equal(app.store.getWorkflowRun(run.run_id)?.status, "调研成功");
+
+    // F) Dashboard projects API returns requester nickname/role & supports ?requester=usr_tulip filter + /api/users
+    const filtered = (await fetch(`${baseUrl}/api/dashboard/projects?requester=usr_tulip`).then((r) =>
+      r.json(),
+    )) as { projects: Array<{ runId: string; requester?: { id: string; displayName: string; role: string } }>; requesters: unknown[] };
+    assert.equal(filtered.projects.length, 1);
+    assert.equal(filtered.projects[0]!.runId, run.run_id);
+    assert.equal(filtered.projects[0]!.requester?.displayName, "tulip");
+    assert.equal(filtered.projects[0]!.requester?.role, "member");
+    assert.ok(filtered.requesters.length >= 2);
+
+    const usersApi = (await fetch(`${baseUrl}/api/users`).then((r) => r.json())) as {
+      count: number;
+      users: Array<{ id: string; usage: { dailyRuns: number; monthlyTokens: number } }>;
+    };
+    assert.equal(usersApi.count, 2);
+    const tulipApi = usersApi.users.find((u) => u.id === "usr_tulip");
+    assert.equal(tulipApi?.usage.dailyRuns, 1);
+    assert.ok((tulipApi?.usage.monthlyTokens ?? 0) >= 400);
   } finally {
     await app.stop();
     fs.rmSync(tmp, { recursive: true, force: true });

@@ -101,6 +101,9 @@ export class Agent {
   private lastErrorMessage: string | null = null;
   private lastErrorTimestamp: string | null = null;
   private lastRunTimestamp: string | null = null;
+  private usageListener:
+    | ((event: { role: RoleName; label?: string; workspaceRoot: string; usage: TokenUsage }) => void)
+    | null = null;
 
   constructor(cfg: AgentConfig) {
     this.id = cfg.id;
@@ -174,6 +177,14 @@ export class Agent {
 
   get lastError(): string | null {
     return this.lastErrorMessage;
+  }
+
+  setUsageListener(
+    listener:
+      | ((event: { role: RoleName; label?: string; workspaceRoot: string; usage: TokenUsage }) => void)
+      | null,
+  ): void {
+    this.usageListener = listener;
   }
 
   getActiveSessionIds(): string[] {
@@ -266,6 +277,18 @@ export class Agent {
       this.consecutiveFailuresCount = 0;
       this.lastRunTimestamp = new Date().toISOString();
       this.accumulateUsage(result.usage);
+      if (this.usageListener && result.usage) {
+        try {
+          this.usageListener({
+            role: this.role,
+            label: input.label,
+            workspaceRoot,
+            usage: result.usage,
+          });
+        } catch {
+          // usage telemetry must never break agent execution
+        }
+      }
 
       return {
         ...result,

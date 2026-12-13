@@ -17,6 +17,13 @@ import {
   type RoleName,
   type RuntimeConfig,
 } from "../../config/schema.js";
+import {
+  requiredPermissionsForWorkflowKind,
+  userHasAllPermissions,
+  userHasPermission,
+  type ConfiguredUser,
+  type UserDirectory,
+} from "../../config/users.js";
 import type { AgentRegistry } from "../../agents/registry.js";
 import { AgentAbortError } from "../../agents/types.js";
 import { runDetached } from "../../runtime/detached.js";
@@ -392,7 +399,121 @@ export class FeishuChannel {
     private readonly deliveryGate: DevDeliveryGate,
     private readonly larkCli: LarkCliClient,
     private readonly intentCatalog?: IntentCatalog,
-  ) {}
+    private readonly userDirectory?: UserDirectory,
+  ) {
+    this.syncConfiguredUsersToStore();
+  }
+
+  syncConfiguredUsersToStore(): void {
+    if (!this.userDirectory) return;
+    const snap = this.userDirectory.getSnapshot();
+    for (const u of snap.users) {
+      this.store.upsertUser({
+        id: u.id,
+        union_id: u.unionId,
+        open_id: u.openId || null,
+        display_name: u.displayName,
+        avatar_url: u.avatarUrl ?? null,
+        role: u.role,
+        status: u.status,
+        is_external: u.isExternal,
+        quota_json: JSON.stringify(u.quota),
+      });
+    }
+    const owner = this.userDirectory.getOwnerUser();
+    if (owner) {
+      this.store.backfillLegacyRunRequester({
+        id: owner.id,
+        union_id: owner.unionId,
+        open_id: owner.openId || this.config.feishu.owner_open_id || null,
+      });
+    }
+  }
+
+  /**
+   * Refreshes cached user nicknames & avatars from Feishu:
+   * - Internal users: `contact.user.get` (name + 72px avatar cached locally in `<workspace_root>/avatars/`)
+   * - External intake group members: `im.chatMembers.get` (name + open_id/union_id sync)
+   */
+  async syncFeishuUserProfiles(): Promise<void> {
+    if (!this.userDirectory) return;
+    const cmd = this.bots.get("commander");
+    if (!cmd) return;
+    this.syncConfiguredUsersToStore();
+
+    const snap = this.userDirectory.getSnapshot();
+    const avatarDir = path.join(this.config.server.workspace_root, "avatars");
+    fs.mkdirSync(avatarDir, { recursive: true });
+
+    for (const u of snap.users) {
+      if (u.isExternal || !u.openId) continue;
+      try {
+        const res = await cmd.client.contact.user.get({
+          path: { user_id: u.openId },
+          params: { user_id_type: "open_id" },
+        });
+        const rec = asRecord(res);
+        const data = asRecord(rec?.data);
+        const userObj = asRecord(data?.user);
+        const name = typeof userObj?.name === "string" ? userObj.name.trim() : undefined;
+        const avatarObj = asRecord(userObj?.avatar);
+        const avatarRemoteUrl =
+          typeof avatarObj?.avatar_72 === "string"
+            ? avatarObj.avatar_72
+            : typeof avatarObj?.avatar_origin === "string"
+              ? avatarObj.avatar_origin
+              : undefined;
+
+        let localAvatarRoute: string | undefined;
+        if (avatarRemoteUrl) {
+          try {
+            const resp = await fetch(avatarRemoteUrl);
+            if (resp.ok) {
+              const buf = Buffer.from(await resp.arrayBuffer());
+              if (buf.length > 0 && buf.length < 2 * 1024 * 1024) {
+                const safeId = u.id.replace(/[^a-zA-Z0-9_-]/g, "");
+                const fileName = `${safeId}.png`;
+                fs.writeFileSync(path.join(avatarDir, fileName), buf);
+                localAvatarRoute = `/assets/avatars/${fileName}`;
+              }
+            }
+          } catch {
+            // non-fatal avatar cache failure
+          }
+        }
+        this.store.updateUserProfile(u.id, {
+          display_name: name || u.displayName,
+          avatar_url: localAvatarRoute ?? u.avatarUrl ?? null,
+          open_id: u.openId,
+        });
+      } catch {
+        // graceful degradation if contact scope missing
+      }
+    }
+
+    for (const chatId of snap.externalIntakeChats) {
+      try {
+        const membersUnion = await cmd.client.im.chatMembers.get({
+          path: { chat_id: chatId },
+          params: { member_id_type: "union_id" },
+        });
+        const items = Array.isArray(membersUnion?.data?.items)
+          ? membersUnion.data.items
+          : [];
+        for (const item of items) {
+          const unionId = typeof item.member_id === "string" ? item.member_id.trim() : "";
+          const name = typeof item.name === "string" ? item.name.trim() : "";
+          if (!unionId || !name) continue;
+          const matched = this.userDirectory.findByFeishuIdentity(undefined, unionId);
+          if (matched) {
+            this.store.updateUserProfile(matched.id, { display_name: name });
+          }
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+  }
 
   setCardPatcher(patcher: FeishuCardPatcher | null): void {
     this.cardPatcher = patcher;
@@ -485,6 +606,7 @@ export class FeishuChannel {
       awaitingReworkInput: opts.awaitingReworkInput,
     });
     const dashboardUrl = `${this.config.server.public_url}/?q=${encodeURIComponent(run.run_id)}`;
+    const cardCaps = this.getCardCapabilitiesForRun(run);
 
     await Promise.allSettled(
       matching.map(async (card) => {
@@ -512,6 +634,8 @@ export class FeishuChannel {
               : run.acceptance_doc_url) || undefined,
           previewUrl: run.preview_url || undefined,
           dashboardUrl,
+          allowStartDev: cardCaps.allowStartDev,
+          allowDashboard: cardCaps.allowDashboard,
           resolvedBanner: banner,
         });
         try {
@@ -662,6 +786,9 @@ export class FeishuChannel {
 
       this.startWsForBot(rt, 0);
     }
+
+    // Sync user profiles & avatars in the background once commander client is ready
+    runDetached("sync-user-profiles", () => this.syncFeishuUserProfiles());
 
     // Start ordered outbox delivery loop
     this.outboxTimer = setInterval(() => {
@@ -831,14 +958,203 @@ export class FeishuChannel {
     return false;
   }
 
+  resolveAuthorizedUser(openId?: string | null, unionId?: string | null): ConfiguredUser | null {
+    if (this.userDirectory) {
+      this.syncConfiguredUsersToStore();
+      return this.userDirectory.resolveAuthorizedFeishuUser(openId, unionId);
+    }
+    if (!this.isOwnerAuthorized(openId ?? undefined, unionId ?? undefined)) {
+      return null;
+    }
+    return {
+      id: "usr_owner",
+      unionId: unionId?.trim() || this.config.feishu.owner_union_id || openId?.trim() || "owner",
+      openId: openId?.trim() || this.config.feishu.owner_open_id || "",
+      displayName: "Owner",
+      role: "owner",
+      status: "active",
+      isExternal: false,
+      workerDeliveryMode: "worker_group",
+      allowedIntakeChats: [],
+      permissions: [
+        "workflow:research",
+        "workflow:development",
+        "dashboard:read",
+        "dashboard:admin",
+        "user:manage",
+      ],
+      quota: {
+        maxDailyRuns: null,
+        maxMonthlyRuns: null,
+        maxActiveRuns: null,
+        maxReworksPerRun: null,
+        maxMonthlyTokens: null,
+      },
+    };
+  }
+
+  private resolveRunRequester(run: WorkflowRunRow): ConfiguredUser | undefined {
+    if (!this.userDirectory) return undefined;
+    return (
+      this.userDirectory.findById(run.requester_user_id) ??
+      this.userDirectory.findByFeishuIdentity(run.requester_open_id, run.requester_union_id) ??
+      this.userDirectory.getOwnerUser()
+    );
+  }
+
+  private canActorOperateRun(actor: ConfiguredUser, run: WorkflowRunRow): boolean {
+    if (actor.role === "owner" || userHasPermission(actor, "dashboard:admin")) {
+      return true;
+    }
+    if (run.requester_user_id && actor.id === run.requester_user_id) return true;
+    if (run.requester_union_id && actor.unionId === run.requester_union_id) return true;
+    if (run.requester_open_id && actor.openId === run.requester_open_id) return true;
+    return false;
+  }
+
+  private getCardCapabilitiesForRun(run: WorkflowRunRow): {
+    allowStartDev: boolean;
+    allowDashboard: boolean;
+  } {
+    const requester = this.resolveRunRequester(run);
+    if (!requester) {
+      return { allowStartDev: true, allowDashboard: true };
+    }
+    return {
+      allowStartDev: userHasPermission(requester, "workflow:development"),
+      allowDashboard: userHasPermission(requester, "dashboard:read"),
+    };
+  }
+
+  private shouldUseThreadRelay(run: WorkflowRunRow): boolean {
+    const requester = this.resolveRunRequester(run);
+    if (requester?.workerDeliveryMode === "thread_relay" || requester?.isExternal) {
+      return true;
+    }
+    if (this.userDirectory?.isExternalIntakeChat(run.thread_a_chat_id)) {
+      return true;
+    }
+    return false;
+  }
+
+  private isCommanderMentioned(evt: FeishuInboundEvent): boolean {
+    const cmdOpenId = this.config.feishu.bots.commander?.open_id;
+    const cmdName = this.config.feishu.bots.commander?.display_name || "SA-先知";
+    const mentions = evt.mentions ?? [];
+    if (
+      mentions.some(
+        (m) =>
+          (cmdOpenId && m.openId === cmdOpenId) ||
+          (m.name && m.name.includes(cmdName)),
+      )
+    ) {
+      return true;
+    }
+    if (evt.text.includes(`@${cmdName}`)) {
+      return true;
+    }
+    return false;
+  }
+
+  private checkUserQuotaForNewRun(
+    user: ConfiguredUser,
+  ): { allowed: true } | { allowed: false; reason: string } {
+    if (user.role === "owner") return { allowed: true };
+    const q = user.quota;
+
+    if (q.maxActiveRuns !== null) {
+      const active = this.store.countUserActiveRuns(user.id);
+      if (active >= q.maxActiveRuns) {
+        return {
+          allowed: false,
+          reason: `⏳ 您当前已有 **${active}** 个进行中的任务（并发上限 ${q.maxActiveRuns}），请等待当前任务完成或验收后再发起新任务。`,
+        };
+      }
+    }
+
+    if (q.maxDailyRuns !== null) {
+      const dayStart = new Date();
+      dayStart.setHours(0, 0, 0, 0);
+      const daily = this.store.countUserRunsSince(user.id, dayStart.toISOString());
+      if (daily >= q.maxDailyRuns) {
+        return {
+          allowed: false,
+          reason: `📊 您今日已发起 **${daily}/${q.maxDailyRuns}** 次任务，已达到每日配额上限，明日 00:00 自动重置。`,
+        };
+      }
+    }
+
+    if (q.maxMonthlyRuns !== null) {
+      const monthStart = new Date();
+      monthStart.setDate(1);
+      monthStart.setHours(0, 0, 0, 0);
+      const monthly = this.store.countUserRunsSince(user.id, monthStart.toISOString());
+      if (monthly >= q.maxMonthlyRuns) {
+        return {
+          allowed: false,
+          reason: `📊 您本月已发起 **${monthly}/${q.maxMonthlyRuns}** 次任务，已达到本月配额上限。`,
+        };
+      }
+    }
+
+    if (q.maxMonthlyTokens !== null) {
+      const monthStart = new Date();
+      monthStart.setDate(1);
+      monthStart.setHours(0, 0, 0, 0);
+      const tokens = this.store.sumUserTokensSince(user.id, monthStart.toISOString());
+      if (tokens >= q.maxMonthlyTokens) {
+        return {
+          allowed: false,
+          reason: `📊 您本月 Token 用量已达上限（${tokens.toLocaleString()} / ${q.maxMonthlyTokens.toLocaleString()}），请联系管理员调整配额。`,
+        };
+      }
+    }
+
+    return { allowed: true };
+  }
+
+  private checkUserQuotaForRework(
+    user: ConfiguredUser,
+    run: WorkflowRunRow,
+  ): { allowed: true } | { allowed: false; reason: string } {
+    if (user.role === "owner") return { allowed: true };
+    const q = user.quota;
+
+    if (q.maxReworksPerRun !== null) {
+      const reworks = Number(run.rework_count ?? 0);
+      if (reworks >= q.maxReworksPerRun) {
+        return {
+          allowed: false,
+          reason: `📊 任务 \`${run.run_id}\` 已返工 **${reworks}/${q.maxReworksPerRun}** 次，达到单任务返工次数上限。`,
+        };
+      }
+    }
+
+    if (q.maxMonthlyTokens !== null) {
+      const monthStart = new Date();
+      monthStart.setDate(1);
+      monthStart.setHours(0, 0, 0, 0);
+      const tokens = this.store.sumUserTokensSince(user.id, monthStart.toISOString());
+      if (tokens >= q.maxMonthlyTokens) {
+        return {
+          allowed: false,
+          reason: `📊 您本月 Token 用量已达上限（${tokens.toLocaleString()} / ${q.maxMonthlyTokens.toLocaleString()}），暂无法继续返工。`,
+        };
+      }
+    }
+
+    return { allowed: true };
+  }
+
   // =========================================================================
   // Inbound Message Handling (also callable via POST /api/feishu/replay & E2E)
   // =========================================================================
   async handleInboundEvent(
     evt: FeishuInboundEvent,
   ): Promise<{ accepted: boolean; reason?: string; runId?: string }> {
-    // 1. Owner whitelist authentication (cross-app union_id preferred, open_id fallback)
-    if (!this.isOwnerAuthorized(evt.senderOpenId, evt.senderUnionId)) {
+    // 1. Multi-user RBAC whitelist authentication (cross-app union_id preferred, open_id fallback)
+    const actorUser = this.resolveAuthorizedUser(evt.senderOpenId, evt.senderUnionId);
+    if (!actorUser) {
       return { accepted: false, reason: "non_owner_ignored" };
     }
 
@@ -852,6 +1168,7 @@ export class FeishuChannel {
       root_id: evt.rootId ?? null,
       parent_id: evt.parentId ?? null,
       sender_open_id: evt.senderOpenId,
+      sender_union_id: evt.senderUnionId ?? actorUser.unionId ?? null,
       text_content: evt.text,
       raw_json: JSON.stringify(evt.raw ?? evt),
     });
@@ -864,6 +1181,12 @@ export class FeishuChannel {
     const boundRun = this.store.findRunByChannel(evt.chatId, rootKey);
 
     if (boundRun) {
+      // Object-level AuthZ: only the task requester or owner/admin may operate on this task
+      if (!this.canActorOperateRun(actorUser, boundRun)) {
+        this.store.updateInboxStatus(evt.eventId, "ignored");
+        return { accepted: false, reason: "not_run_requester" };
+      }
+
       const isWorkerGroup = this.isWorkerGroupChat(boundRun, evt.chatId);
       const mentions = evt.mentions ?? [];
 
@@ -944,6 +1267,7 @@ export class FeishuChannel {
         boundRoute,
         { ...evt, text: boundText },
         boundIntake,
+        actorUser,
       );
       this.store.updateInboxStatus(evt.eventId, "done");
       return { accepted: true, runId: boundRun.run_id };
@@ -953,6 +1277,33 @@ export class FeishuChannel {
     if (evt.botRole !== "commander") {
       this.store.updateInboxStatus(evt.eventId, "ignored");
       return { accepted: false, reason: "unbound_non_commander" };
+    }
+
+    // Check intake chat scope for non-owner users
+    if (
+      this.userDirectory &&
+      !this.userDirectory.isIntakeChatAllowedForUser(actorUser, evt.chatId)
+    ) {
+      this.store.updateInboxStatus(evt.eventId, "ignored");
+      return { accepted: false, reason: "intake_chat_not_allowed" };
+    }
+
+    // In shared group chats (e.g. Route B external group oc_850acfe407e55da77730fbb1ec748281),
+    // only start a NEW unbound task when @SA-先知 is explicitly mentioned so normal chat isn't hijacked.
+    const isSharedGroupChat =
+      evt.chatType === "group" ||
+      Boolean(this.userDirectory?.isExternalIntakeChat(evt.chatId));
+    if (isSharedGroupChat && !this.isCommanderMentioned(evt)) {
+      this.store.updateInboxStatus(evt.eventId, "ignored");
+      return { accepted: false, reason: "group_not_mentioned" };
+    }
+
+    // Fast Quota pre-check BEFORE expensive Stage 1 Vision/OCR so over-quota users get <1s feedback
+    const earlyQuotaCheck = this.checkUserQuotaForNewRun(actorUser);
+    if (!earlyQuotaCheck.allowed) {
+      this.enqueueReply("commander", evt.messageId, earlyQuotaCheck.reason, null, 10);
+      this.store.updateInboxStatus(evt.eventId, "done");
+      return { accepted: true };
     }
 
     // Commander accepted new unbound message -> instant native `Get` reaction ACK
@@ -976,8 +1327,39 @@ export class FeishuChannel {
       return { accepted: true };
     }
 
-    const effectiveKind: WorkflowKind =
+    let effectiveKind: WorkflowKind =
       route.action === "start_workflow" ? route.kind : "research";
+
+    // Atomic RBAC permission check (multi-stage workflows require ALL stage atomic permissions)
+    const requiredPerms = requiredPermissionsForWorkflowKind(effectiveKind);
+    if (!userHasAllPermissions(actorUser, requiredPerms)) {
+      if (
+        effectiveKind === "research_then_development" &&
+        userHasPermission(actorUser, "workflow:research")
+      ) {
+        // Safely degrade chained request to research-only for users without workflow:development
+        effectiveKind = "research";
+      } else {
+        this.enqueueReply(
+          "commander",
+          evt.messageId,
+          `🔒 当前账号角色（\`${actorUser.role}\`）暂未开通 **研发编码（\`workflow:development\`）** 权限，仅支持方案调研、题目讲解与文档撰写类任务。如需纯方案/讲解分析，请直接描述问题即可。`,
+          null,
+          10,
+        );
+        this.store.updateInboxStatus(evt.eventId, "done");
+        return { accepted: true };
+      }
+    }
+
+    // Quota gate before consuming any LLM tokens for intent classification / workflow
+    const quotaCheck = this.checkUserQuotaForNewRun(actorUser);
+    if (!quotaCheck.allowed) {
+      this.enqueueReply("commander", evt.messageId, quotaCheck.reason, null, 10);
+      this.store.updateInboxStatus(evt.eventId, "done");
+      return { accepted: true };
+    }
+
     const basePrompt =
       route.action === "start_workflow" ? route.effectivePrompt : textForRouting;
     const enrichedPrompt =
@@ -999,13 +1381,18 @@ export class FeishuChannel {
         ? assessment.title
         : await this.summarizeProjectTitle(enrichedPrompt);
 
-    // 7. Create workflow run and bind Thread A
+    // 7. Create workflow run and bind Thread A (recording requester identity)
     const run = this.createRunAndBindThread({
       prompt: enrichedPrompt,
       projectName: summarizedTitle,
       kind: effectiveKind,
       chatId: evt.chatId,
       rootMessageId: rootKey,
+      requester: {
+        userId: actorUser.id,
+        unionId: actorUser.unionId,
+        openId: evt.senderOpenId || actorUser.openId,
+      },
     });
 
     // Persist matched intent profile + archive downloaded inbound attachments into task workspace
@@ -1074,6 +1461,11 @@ export class FeishuChannel {
     chatId?: string | null;
     rootMessageId?: string | null;
     repoUrl?: string | null;
+    requester?: {
+      userId: string;
+      unionId?: string | null;
+      openId?: string | null;
+    } | null;
   }): WorkflowRunRow {
     const runId = this.store.nextRunId();
     const workspaceDir = this.repoProvisioner.getTaskWorkspaceDir(runId);
@@ -1081,32 +1473,54 @@ export class FeishuChannel {
     const repoHint = params.repoUrl ?? extractRepoHintFromText(params.prompt);
     const initialStatus: DashboardStatus =
       params.kind === "development" ? "研发中" : "调研中";
+    const defaultOwner = this.userDirectory?.getOwnerUser();
+    const requesterUserId = params.requester?.userId ?? defaultOwner?.id ?? null;
+    const requesterUnionId =
+      params.requester?.unionId ??
+      defaultOwner?.unionId ??
+      this.config.feishu.owner_union_id ??
+      null;
+    const requesterOpenId =
+      params.requester?.openId ??
+      defaultOwner?.openId ??
+      this.config.feishu.owner_open_id ??
+      null;
 
-    const run = this.store.createWorkflowRun({
-      run_id: runId,
-      project_name: projectName,
-      kind: params.kind,
-      status: initialStatus,
-      phase: params.kind === "development" ? "dev_queued" : "research_queued",
-      prompt: params.prompt,
-      intent_contract: null,
-      workspace_dir: workspaceDir,
-      repo_url: repoHint,
-      repo_dir: null,
-      branch_name: null,
-      preview_url: null,
-      preview_port: null,
-      research_doc_url: null,
-      spec_doc_url: null,
-      acceptance_doc_url: null,
-      thread_a_chat_id: params.chatId ?? null,
-      thread_a_root_msg_id: params.rootMessageId ?? null,
-      worker_chat_id: null,
-      current_round: 0,
-      spec_sha256: null,
-      open_questions_json: null,
-      metadata_json: null,
-    });
+    const run = this.store.createWorkflowRun(
+      {
+        run_id: runId,
+        project_name: projectName,
+        kind: params.kind,
+        status: initialStatus,
+        phase: params.kind === "development" ? "dev_queued" : "research_queued",
+        prompt: params.prompt,
+        intent_contract: null,
+        workspace_dir: workspaceDir,
+        repo_url: repoHint,
+        repo_dir: null,
+        branch_name: null,
+        preview_url: null,
+        preview_port: null,
+        research_doc_url: null,
+        spec_doc_url: null,
+        acceptance_doc_url: null,
+        thread_a_chat_id: params.chatId ?? null,
+        thread_a_root_msg_id: params.rootMessageId ?? null,
+        worker_chat_id: null,
+        current_round: 0,
+        spec_sha256: null,
+        open_questions_json: null,
+        metadata_json: null,
+        requester_user_id: requesterUserId,
+        requester_union_id: requesterUnionId,
+        requester_open_id: requesterOpenId,
+        rework_count: 0,
+      },
+      {
+        actor: requesterUserId || "owner",
+        triggerSource: "create",
+      },
+    );
 
     if (params.chatId && params.rootMessageId) {
       this.store.bindChannel({
@@ -1199,13 +1613,32 @@ export class FeishuChannel {
     }
     if (existing) return existing;
 
-    const groupName = formatWorkerGroupName(stage, run.run_id, run.project_name);
-    const createdChatId = await this.createStageWorkerTopicGroup(run, stage, groupName);
+    const cardCaps = this.getCardCapabilitiesForRun(run);
+    const requester = this.resolveRunRequester(run);
+    const requesterDb = run.requester_user_id
+      ? this.store.getUserById(run.requester_user_id)
+      : undefined;
+    const requesterName = requesterDb?.display_name || requester?.displayName || null;
+    const groupName = formatWorkerGroupName(
+      stage,
+      run.run_id,
+      run.project_name,
+      requesterName,
+    );
+    const created = await this.createStageWorkerTopicGroup(run, stage, groupName);
+    const createdChatId = created?.chatId ?? null;
+    const requesterInWorkerGroup = created?.requesterIncluded ?? false;
+    const joinShareLink = created?.shareLink ?? null;
+
     if (createdChatId) {
       const key = stage === "research" ? "research_chat_id" : "dev_chat_id";
       this.store.updateWorkflowRun(runId, {
         worker_chat_id: createdChatId,
-        metadata_json: mergeMetadataJson(run.metadata_json, { [key]: createdChatId }),
+        metadata_json: mergeMetadataJson(run.metadata_json, {
+          [key]: createdChatId,
+          requester_in_worker_group: requesterInWorkerGroup,
+          ...(joinShareLink ? { worker_group_share_link: joinShareLink } : {}),
+        }),
       });
       this.store.bindChannel({
         id: `bind_wg_${stage}_${runId}`,
@@ -1214,17 +1647,30 @@ export class FeishuChannel {
         chat_id: createdChatId,
         root_message_id: "",
       });
+    } else if (this.shouldUseThreadRelay(run)) {
+      this.store.updateWorkflowRun(runId, {
+        metadata_json: mergeMetadataJson(run.metadata_json, {
+          requester_in_worker_group: false,
+        }),
+      });
     }
 
     const targetMsg = replyToMessageId || run.thread_a_root_msg_id;
+    const showGroupLinkInThreadA = Boolean(
+      createdChatId && (requesterInWorkerGroup || joinShareLink),
+    );
     const card = buildDispatchCard({
       runId: run.run_id,
       projectName: run.project_name,
       kind: stage === "research" ? "research" : "development",
-      groupName,
-      workerChatId: createdChatId,
+      groupName: createdChatId ? groupName : undefined,
+      workerChatId: showGroupLinkInThreadA ? createdChatId : null,
+      groupJoinUrl: !requesterInWorkerGroup && joinShareLink ? joinShareLink : undefined,
       dashboardUrl: `${this.config.server.public_url}/?q=${encodeURIComponent(run.run_id)}`,
+      allowDashboard: cardCaps.allowDashboard,
+      threadRelayMode: !showGroupLinkInThreadA,
     });
+    const dmTargetOpenId = run.requester_open_id || this.config.feishu.owner_open_id;
 
     if (targetMsg) {
       this.store.enqueueOutbox({
@@ -1238,14 +1684,14 @@ export class FeishuChannel {
         priority: 5,
         depends_on_id: null,
       });
-    } else if (this.config.feishu.owner_open_id) {
+    } else if (dmTargetOpenId) {
       this.store.enqueueOutbox({
         id: `ob_dmcard_${stage}_${runId}_${Date.now()}`,
         idempotency_key: `dispatch_dm_card:${stage}:${runId}`,
         run_id: runId,
         bot_role: "commander",
         target_type: "dm_card",
-        target_id: this.config.feishu.owner_open_id,
+        target_id: dmTargetOpenId,
         payload_json: JSON.stringify(card),
         priority: 5,
         depends_on_id: null,
@@ -1585,9 +2031,14 @@ export class FeishuChannel {
     if (!run) return;
 
     const researchChatId = await this.ensureStageWorkerGroup(runId, "research");
-    const meta = this.readRunMetadataRecord(run);
+    const refreshedRun = this.store.getWorkflowRun(runId) ?? run;
+    const meta = this.readRunMetadataRecord(refreshedRun);
     const intentId = typeof meta.intent_id === "string" ? meta.intent_id : undefined;
-    const inboundAttachmentPaths = this.readRunAttachmentPaths(run);
+    const inboundAttachmentPaths = this.readRunAttachmentPaths(refreshedRun);
+    const requesterInWorkerGroup =
+      meta.requester_in_worker_group === undefined
+        ? !this.shouldUseThreadRelay(refreshedRun)
+        : Boolean(meta.requester_in_worker_group);
 
     try {
       const result = await this.researchWorkflow.run({
@@ -1601,6 +2052,8 @@ export class FeishuChannel {
         workspaceDir: run.workspace_dir,
         humanRevisionInstruction,
         onRoleMessage: async (role, msg) => {
+          // Worker discussion (导师 ⇄ 圣裁) stays strictly inside the dedicated Worker Group,
+          // NEVER polluting Thread A (whether P2P or external intake group).
           if (researchChatId) {
             this.enqueueChat(role, researchChatId, msg, runId, 15);
             await this.drainOutbox();
@@ -1618,15 +2071,20 @@ export class FeishuChannel {
           authorRole: "planner",
           content: result.finalMarkdown,
           workspaceDir: run.workspace_dir,
+          requesterUnionId: run.requester_union_id,
+          requesterChatId: run.thread_a_chat_id,
         });
         if (pub.url) docUrl = pub.url;
       } catch (err) {
         console.warn(`[ResearchPhase] Doc publish fallback warning: ${String(err)}`);
       }
 
-      // Check conditional combo: research_then_development
+      // Check conditional combo: research_then_development (only if requester holds workflow:development)
+      const requester = this.resolveRunRequester(run);
+      const canAutoDev = !requester || userHasPermission(requester, "workflow:development");
       if (
         run.kind === "research_then_development" &&
+        canAutoDev &&
         result.consensusReached &&
         !result.hasBlockingOpenQuestions
       ) {
@@ -1651,6 +2109,7 @@ export class FeishuChannel {
       // Transition atomically to 调研待验收 with interactive acceptance card (manual confirm/reject buttons)
       const latestRun = this.store.getWorkflowRun(runId) ?? run;
       const dashboardUrl = `${this.config.server.public_url}/?q=${encodeURIComponent(run.run_id)}`;
+      const cardCaps = this.getCardCapabilitiesForRun(latestRun);
       const acceptanceCard = buildStageAcceptanceCard({
         stage: "research",
         runId: run.run_id,
@@ -1669,9 +2128,34 @@ export class FeishuChannel {
         ],
         docUrl: docUrl || undefined,
         dashboardUrl,
+        allowStartDev: cardCaps.allowStartDev,
+        allowDashboard: cardCaps.allowDashboard,
       });
 
       if (researchChatId) {
+        const groupAcceptanceCard = !requesterInWorkerGroup
+          ? buildStageAcceptanceCard({
+              stage: "research",
+              runId: run.run_id,
+              projectName: run.project_name,
+              summaryLines: [
+                result.consensusReached
+                  ? `✅ **SA-方案-导师** 与 **SA-方案-圣裁** 已在第 ${result.roundsExecuted} 轮达成一致。`
+                  : `⚠️ 满 ${result.roundsExecuted} 轮仍有未决分歧，已在文档末尾保留「未决分歧」待您拍板。`,
+                result.openQuestions.length > 0
+                  ? `📌 **待决项**：${result.openQuestions.map((q) => `${q.id}${q.blocking ? "[BLOCKING]" : ""}`).join("、")}`
+                  : "📌 **待决项**：无阻塞项",
+                docUrl
+                  ? `📄 **方案文档**：[打开飞书方案文档](${docUrl})`
+                  : `📁 **本地产物**：\`${run.workspace_dir}/research/final-plan.md\``,
+                "💡 管理员视图：可直接操作验收、打回或打开项目看板。",
+              ],
+              docUrl: docUrl || undefined,
+              dashboardUrl,
+              allowStartDev: true,
+              allowDashboard: true,
+            })
+          : acceptanceCard;
         this.store.enqueueOutbox({
           id: `ob_res_grp_card_${runId}_${Date.now()}`,
           idempotency_key: `research_ready_grp_card:${runId}:r${result.roundsExecuted}:${Date.now()}`,
@@ -1679,7 +2163,7 @@ export class FeishuChannel {
           bot_role: "commander",
           target_type: "chat_card",
           target_id: researchChatId,
-          payload_json: JSON.stringify(acceptanceCard),
+          payload_json: JSON.stringify(groupAcceptanceCard),
           priority: 11,
           depends_on_id: null,
         });
@@ -1714,7 +2198,7 @@ export class FeishuChannel {
           },
           auditCtx,
         );
-      } else if (this.config.feishu.owner_open_id) {
+      } else if (latestRun.requester_open_id || this.config.feishu.owner_open_id) {
         this.store.transitionStageWithOutbox(
           runId,
           {
@@ -1728,7 +2212,7 @@ export class FeishuChannel {
             run_id: runId,
             bot_role: "commander",
             target_type: "dm_card",
-            target_id: this.config.feishu.owner_open_id,
+            target_id: latestRun.requester_open_id || this.config.feishu.owner_open_id,
             payload_json: JSON.stringify(acceptanceCard),
             priority: 10,
             depends_on_id: null,
@@ -1849,6 +2333,8 @@ export class FeishuChannel {
             authorRole: "spec_writer",
             content: res.specMarkdown,
             workspaceDir: run.workspace_dir,
+            requesterUnionId: run.requester_union_id,
+            requesterChatId: run.thread_a_chat_id,
           });
           if (pubSpec.url) specUrl = pubSpec.url;
         } catch {
@@ -1864,6 +2350,8 @@ export class FeishuChannel {
             authorRole: "developer",
             content: res.acceptanceMarkdown,
             workspaceDir: run.workspace_dir,
+            requesterUnionId: run.requester_union_id,
+            requesterChatId: run.thread_a_chat_id,
           });
           if (pubAcc.url) accUrl = pubAcc.url;
         } catch {
@@ -1879,6 +2367,7 @@ export class FeishuChannel {
       const latestDevRun = this.store.getWorkflowRun(runId) ?? run;
       if (res.delivery) {
         const dashboardUrl = `${this.config.server.public_url}/?q=${encodeURIComponent(runId)}`;
+        const devCardCaps = this.getCardCapabilitiesForRun(latestDevRun);
         const summaryText = this.deliveryGate.formatFeishuAcceptanceSummary(
           latestDevRun.project_name,
           res.delivery,
@@ -1895,6 +2384,8 @@ export class FeishuChannel {
           docUrl: accUrl || undefined,
           previewUrl: res.delivery.previewUrl,
           dashboardUrl,
+          allowStartDev: devCardCaps.allowStartDev,
+          allowDashboard: devCardCaps.allowDashboard,
         });
 
         if (devChatId) {
@@ -1922,14 +2413,14 @@ export class FeishuChannel {
             priority: 8,
             depends_on_id: null,
           });
-        } else if (this.config.feishu.owner_open_id) {
+        } else if (latestDevRun.requester_open_id || this.config.feishu.owner_open_id) {
           this.store.enqueueOutbox({
             id: `ob_dev_dm_${runId}_${Date.now()}`,
             idempotency_key: `dev_ready_dm_card:${runId}:${Date.now()}`,
             run_id: runId,
             bot_role: "commander",
             target_type: "dm_card",
-            target_id: this.config.feishu.owner_open_id,
+            target_id: latestDevRun.requester_open_id || this.config.feishu.owner_open_id,
             payload_json: JSON.stringify(devAcceptanceCard),
             priority: 8,
             depends_on_id: null,
@@ -1971,6 +2462,7 @@ export class FeishuChannel {
     route: ReturnType<typeof routeBoundThreadMessage>,
     evt: FeishuInboundEvent,
     intake?: MultimodalIntakeResult,
+    actorUser?: ConfiguredUser,
   ): Promise<void> {
     // For non-rework bound actions that carried attachments (e.g. clarification reply or Q&A photo/PDF),
     // archive them into the run workspace before executing the action.
@@ -2026,6 +2518,16 @@ export class FeishuChannel {
           return;
         }
         if (route.command === "start_dev") {
+          if (actorUser && !userHasPermission(actorUser, "workflow:development")) {
+            this.enqueueReply(
+              "commander",
+              evt.messageId,
+              `🔒 当前账号角色（\`${actorUser.role}\`）暂未开通研发权限（\`workflow:development\`），无法启动研发阶段。`,
+              run.run_id,
+              5,
+            );
+            return;
+          }
           const repoHint = extractRepoHintFromText(route.text) || run.repo_url;
           this.enqueueReply(
             "commander",
@@ -2039,7 +2541,7 @@ export class FeishuChannel {
             decision: "start_dev",
             feedback: route.text,
             repoUrl: repoHint || undefined,
-            decidedBy: evt.senderOpenId,
+            decidedBy: actorUser?.id || evt.senderOpenId,
             triggerSource: "feishu_text",
           });
           return;
@@ -2113,6 +2615,26 @@ export class FeishuChannel {
       }
 
       case "rework_task": {
+        const requiredPerm =
+          route.stage === "development" ? "workflow:development" : "workflow:research";
+        if (actorUser && !userHasPermission(actorUser, requiredPerm)) {
+          this.enqueueReply(
+            "commander",
+            evt.messageId,
+            `🔒 当前账号角色（\`${actorUser.role}\`）暂未开通 \`${requiredPerm}\` 权限，无法执行该阶段返工。`,
+            run.run_id,
+            8,
+          );
+          return;
+        }
+        if (actorUser) {
+          const reworkQuota = this.checkUserQuotaForRework(actorUser, run);
+          if (!reworkQuota.allowed) {
+            this.enqueueReply("commander", evt.messageId, reworkQuota.reason, run.run_id, 8);
+            return;
+          }
+        }
+        this.store.incrementRunReworkCount(run.run_id);
         // Unified rework pipeline:
         // - Multimodal attachments already understood via Shared Stage 1 (`ingestInboundMultimodal`)
         // - Skips intent re-classification & re-titling (reuses existing intent_id & project_name)
@@ -2461,14 +2983,14 @@ export class FeishuChannel {
                 ].join("\n");
           if (updated.thread_a_root_msg_id) {
             this.enqueueReply("commander", updated.thread_a_root_msg_id, promptText, updated.run_id, 6);
-          } else if (this.config.feishu.owner_open_id) {
+          } else if (updated.requester_open_id || this.config.feishu.owner_open_id) {
             this.store.enqueueOutbox({
               id: `ob_rework_wait_${updated.run_id}_${Date.now()}`,
               idempotency_key: `rework_wait:${updated.run_id}:${Date.now()}`,
               run_id: updated.run_id,
               bot_role: "commander",
               target_type: "dm_text",
-              target_id: this.config.feishu.owner_open_id,
+              target_id: updated.requester_open_id || this.config.feishu.owner_open_id,
               payload_json: JSON.stringify({ text: promptText }),
               priority: 6,
               depends_on_id: null,
@@ -2510,16 +3032,22 @@ export class FeishuChannel {
   }
 
   async handleCardAction(action: FeishuCardAction): Promise<Record<string, unknown>> {
-    if (!this.isOwnerAuthorized(action.operatorOpenId, action.operatorUnionId)) {
-      return { toast: { type: "warning", content: "仅 Owner 可执行该操作" } };
+    const actorUser = this.resolveAuthorizedUser(action.operatorOpenId, action.operatorUnionId);
+    if (!actorUser) {
+      return { toast: { type: "warning", content: "当前账号未开通操作权限" } };
     }
-    const actor = action.operatorOpenId || action.operatorUnionId || "feishu_card";
+    const actor = actorUser.id || action.operatorOpenId || action.operatorUnionId || "feishu_card";
     const kind = String(action.actionValue.action || "");
 
     if (kind === "resolve_arbitration") {
       try {
         const arbId = String(action.actionValue.arbitrationId || "");
         const arbDecision = String(action.actionValue.decision || "");
+        const existingArb = this.store.getArbitration(arbId);
+        const arbRun = existingArb ? this.store.getWorkflowRun(existingArb.run_id) : undefined;
+        if (arbRun && !this.canActorOperateRun(actorUser, arbRun)) {
+          return { toast: { type: "warning", content: "仅任务需求方或管理员可执行此仲裁" } };
+        }
         const res = await this.resolveArbitration(arbId, arbDecision, actor, {
           triggerSource: "feishu_card",
           excludeMessageId: action.openMessageId,
@@ -2553,7 +3081,27 @@ export class FeishuChannel {
       if (!run) {
         return { toast: { type: "error", content: `未找到任务 ${runId}` } };
       }
+      if (!this.canActorOperateRun(actorUser, run)) {
+        return { toast: { type: "warning", content: "仅该任务的需求方或管理员可操作此卡片" } };
+      }
+      if (
+        rawDecision === "approve_and_start_dev" &&
+        !userHasPermission(actorUser, "workflow:development")
+      ) {
+        return {
+          toast: { type: "warning", content: "当前角色未开通研发权限，请点「验收通过」即可" },
+        };
+      }
+      if (rawDecision === "rework") {
+        const reworkQuota = this.checkUserQuotaForRework(actorUser, run);
+        if (!reworkQuota.allowed) {
+          return {
+            toast: { type: "warning", content: reworkQuota.reason.replace(/\*\*/g, "").slice(0, 100) },
+          };
+        }
+      }
 
+      const cardCaps = this.getCardCapabilitiesForRun(run);
       const buildUpdatedCard = (targetRun: WorkflowRunRow, banner: string) => {
         const dashboardUrl = `${this.config.server.public_url}/?q=${encodeURIComponent(runId)}`;
         return buildStageAcceptanceCard({
@@ -2575,6 +3123,8 @@ export class FeishuChannel {
               : targetRun.acceptance_doc_url) || undefined,
           previewUrl: targetRun.preview_url || undefined,
           dashboardUrl,
+          allowStartDev: cardCaps.allowStartDev,
+          allowDashboard: cardCaps.allowDashboard,
           resolvedBanner: banner,
         });
       };
@@ -2727,7 +3277,7 @@ export class FeishuChannel {
     run: WorkflowRunRow,
     stage: "research" | "development",
     groupName: string,
-  ): Promise<string | null> {
+  ): Promise<{ chatId: string; requesterIncluded: boolean; shareLink?: string } | null> {
     const cmd = this.bots.get("commander");
     if (!cmd) return null;
 
@@ -2739,16 +3289,28 @@ export class FeishuChannel {
       .map((r) => this.config.feishu.bots[r].app_id)
       .filter(Boolean);
 
-    const baseData = {
+    // Owner (admin) is ALWAYS invited into every task's worker group as group owner:
+    // - Owner's own task: [Owner] + stage bots
+    // - Another user's task: [Owner, Requester] + stage bots (using external:true for external contacts,
+    //   with 2-step `--as user` invite + permanent join link fallback when Bot hits 232043!)
+    const ownerOpenId = this.config.feishu.owner_open_id?.trim() || "";
+    const requesterOpenId = run.requester_open_id?.trim() || "";
+    const requesterUnionId = run.requester_union_id?.trim() || "";
+    const requester = this.resolveRunRequester(run);
+    const isExternalRequester = Boolean(requester?.isExternal);
+    const allMembers = Array.from(new Set([ownerOpenId, requesterOpenId].filter(Boolean)));
+    const ownerOnlyMembers = ownerOpenId ? [ownerOpenId] : allMembers;
+    const isSameAsOwner = !requesterOpenId || requesterOpenId === ownerOpenId;
+
+    const makeBaseData = (members: string[], externalFlag: boolean) => ({
       name: groupName,
       description: `Super Agent ${stage === "research" ? "研究" : "研发"}协作话题群 (${run.run_id})`,
       chat_mode: "topic" as const,
       chat_type: "private" as const,
-      owner_id: this.config.feishu.owner_open_id || undefined,
-      user_id_list: this.config.feishu.owner_open_id
-        ? [this.config.feishu.owner_open_id]
-        : [],
-    };
+      ...(externalFlag ? { external: true } : {}),
+      owner_id: ownerOpenId || requesterOpenId || undefined,
+      user_id_list: members,
+    });
 
     const finalizeCreatedGroup = async (
       chatId: string,
@@ -2779,45 +3341,93 @@ export class FeishuChannel {
       return chatId;
     };
 
-    try {
+    const generateShareLink = async (chatId: string): Promise<string | undefined> => {
+      try {
+        const linkRes = await cmd.client.im.chat.link({
+          path: { chat_id: chatId },
+          data: { validity_period: "permanently" },
+        });
+        const url = linkRes?.data?.share_link;
+        return typeof url === "string" && url.trim() ? url.trim() : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+
+    const tryCreate = async (
+      members: string[],
+      externalFlag: boolean,
+      withBots: boolean,
+    ): Promise<string | null> => {
+      const base = makeBaseData(members, externalFlag);
       const resp = await cmd.client.im.chat.create({
         params: { user_id_type: "open_id", set_bot_manager: true },
-        data: { ...baseData, bot_id_list: botIds },
+        data: withBots ? { ...base, bot_id_list: botIds } : base,
       });
-      if (resp?.data?.chat_id) {
-        return await finalizeCreatedGroup(String(resp.data.chat_id), false);
-      }
-      // Graceful personal-edition fallback when 230003 blocks bot-to-bot invite:
-      // 1) Create true topic group with owner; 2) Try inviting stage bots via `--as user` (lark-cli)
-      const fallbackResp = await cmd.client.im.chat.create({
-        params: { user_id_type: "open_id", set_bot_manager: true },
-        data: baseData,
-      });
-      const chatId = fallbackResp?.data?.chat_id;
-      if (chatId) {
-        return await finalizeCreatedGroup(String(chatId), true);
-      }
-      return null;
-    } catch (err: unknown) {
+      return resp?.data?.chat_id ? String(resp.data.chat_id) : null;
+    };
+
+    // 1) Try creating group with BOTH owner + requester (first with bots, then personal-edition fallback)
+    let lastErr: unknown = null;
+    for (const withBots of [true, false]) {
       try {
-        const fallbackResp = await cmd.client.im.chat.create({
-          params: { user_id_type: "open_id", set_bot_manager: true },
-          data: baseData,
-        });
-        const chatId = fallbackResp?.data?.chat_id;
+        const chatId = await tryCreate(allMembers, isExternalRequester, withBots);
         if (chatId) {
-          return await finalizeCreatedGroup(String(chatId), true);
+          return {
+            chatId: await finalizeCreatedGroup(chatId, !withBots),
+            requesterIncluded: true,
+          };
         }
-      } catch {
-        // log original error below
+      } catch (err) {
+        lastErr = err;
       }
-      const errRec = asRecord(err);
+    }
+
+    // 2) External-requester two-step recovery (when Bot hits 232043 on un-paired external user):
+    //    Create an `external: true` topic group with Owner as group owner, then:
+    //    a) Try inviting requester via `--profile sa-router --as user` (works once user OAuth logged in);
+    //    b) Generate a permanent one-tap `share_link` via `im.chat.link` so requester can join in 1 tap!
+    if (!isSameAsOwner && ownerOnlyMembers.length > 0) {
+      const externalModes = isExternalRequester ? [true, false] : [false];
+      for (const extMode of externalModes) {
+        for (const withBots of [true, false]) {
+          try {
+            const chatId = await tryCreate(ownerOnlyMembers, extMode, withBots);
+            if (chatId) {
+              await finalizeCreatedGroup(chatId, !withBots);
+              let requesterIncluded = false;
+              if (extMode && (requesterUnionId || requesterOpenId)) {
+                const inv = await this.larkCli
+                  .inviteUserToChatAsUser(
+                    chatId,
+                    requesterUnionId || requesterOpenId,
+                    requesterUnionId ? "union_id" : "open_id",
+                    run.workspace_dir,
+                  )
+                  .catch(() => ({ ok: false }));
+                requesterIncluded = inv.ok;
+              }
+              const shareLink =
+                extMode && !requesterIncluded
+                  ? await generateShareLink(chatId)
+                  : undefined;
+              return { chatId, requesterIncluded, shareLink };
+            }
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+      }
+    }
+
+    if (lastErr) {
+      const errRec = asRecord(lastErr);
       const errResp = asRecord(errRec?.response);
       console.warn(
-        `[FeishuChannel] createStageWorkerTopicGroup failed: ${JSON.stringify(errResp?.data || (err instanceof Error ? err.message : err)).slice(0, 300)}`,
+        `[FeishuChannel] createStageWorkerTopicGroup failed: ${JSON.stringify(errResp?.data || (lastErr instanceof Error ? lastErr.message : lastErr)).slice(0, 300)}`,
       );
-      return null;
     }
+    return null;
   }
 
   enqueueReply(
@@ -3118,9 +3728,15 @@ export function formatWorkerGroupName(
   stage: "research" | "development",
   runId: string,
   projectName: string,
+  requesterName?: string | null,
 ): string {
   const stageTag = stage === "research" ? "研究" : "研发";
-  const prefix = `Agent Worker-${stageTag}-${runId}-`;
+  const safeReq = requesterName
+    ? requesterName.replace(/[\r\n-]+/g, "").trim().slice(0, 12)
+    : "";
+  const prefix = safeReq
+    ? `Agent Worker-${stageTag}-${runId}-${safeReq}-`
+    : `Agent Worker-${stageTag}-${runId}-`;
   const maxTitleLen = Math.min(20, Math.max(4, 60 - prefix.length));
   const title =
     projectName.length > maxTitleLen
@@ -3135,7 +3751,10 @@ export function buildDispatchCard(params: {
   kind: WorkflowKind;
   groupName?: string;
   workerChatId?: string | null;
+  groupJoinUrl?: string;
   dashboardUrl: string;
+  allowDashboard?: boolean;
+  threadRelayMode?: boolean;
 }): Record<string, unknown> {
   const kindLabel =
     params.kind === "research"
@@ -3144,7 +3763,18 @@ export function buildDispatchCard(params: {
         ? "研发实现"
         : "研究→研发组合";
   const actions: Array<Record<string, unknown>> = [];
-  if (params.workerChatId) {
+  if (params.groupJoinUrl) {
+    actions.push({
+      tag: "button",
+      text: {
+        tag: "plain_text",
+        content:
+          params.kind === "development" ? "一键加入研发跟进群" : "一键加入研究跟进群",
+      },
+      type: "primary",
+      url: params.groupJoinUrl,
+    });
+  } else if (params.workerChatId) {
     actions.push({
       tag: "button",
       text: {
@@ -3156,12 +3786,34 @@ export function buildDispatchCard(params: {
       url: `https://applink.feishu.cn/client/chat/open?openChatId=${params.workerChatId}`,
     });
   }
-  actions.push({
-    tag: "button",
-    text: { tag: "plain_text", content: "打开项目看板" },
-    type: "default",
-    url: params.dashboardUrl,
-  });
+  if (params.allowDashboard !== false) {
+    actions.push({
+      tag: "button",
+      text: { tag: "plain_text", content: "打开项目看板" },
+      type: "default",
+      url: params.dashboardUrl,
+    });
+  }
+
+  const elements: Array<Record<string, unknown>> = [
+    {
+      tag: "markdown",
+      content: [
+        `**任务编号**：\`${params.runId}\``,
+        `**任务标题**：${params.projectName}`,
+        `**当前阶段**：${kindLabel}`,
+        params.groupName ? `**协作话题群**：\`${params.groupName}\`` : "",
+        params.threadRelayMode
+          ? "已拉起独立研究协作群并通知方案导师与审裁角色入场，评审通过后将在本话题推送最终方案文档与验收卡片。"
+          : "已拉起协作话题群并通知执行与审裁角色入场，请点击下方按钮直达话题群查看实时交互过程。",
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    },
+  ];
+  if (actions.length > 0) {
+    elements.push({ tag: "action", actions });
+  }
 
   return {
     config: { wide_screen_mode: true },
@@ -3172,24 +3824,7 @@ export function buildDispatchCard(params: {
         content: `🚀 已接单派发｜${params.runId} ${params.projectName}`,
       },
     },
-    elements: [
-      {
-        tag: "markdown",
-        content: [
-          `**任务编号**：\`${params.runId}\``,
-          `**任务标题**：${params.projectName}`,
-          `**当前阶段**：${kindLabel}`,
-          params.groupName ? `**协作话题群**：\`${params.groupName}\`` : "",
-          "已拉起协作话题群并通知执行与审裁角色入场，请点击下方按钮直达话题群查看实时交互过程。",
-        ]
-          .filter(Boolean)
-          .join("\n"),
-      },
-      {
-        tag: "action",
-        actions,
-      },
-    ],
+    elements,
   };
 }
 
@@ -3201,6 +3836,8 @@ export function buildStageAcceptanceCard(params: {
   docUrl?: string;
   previewUrl?: string;
   dashboardUrl: string;
+  allowStartDev?: boolean;
+  allowDashboard?: boolean;
   resolvedBanner?: string;
 }): Record<string, unknown> {
   const isDev = params.stage === "development";
@@ -3234,7 +3871,7 @@ export function buildStageAcceptanceCard(params: {
         },
       },
     ];
-    if (!isDev) {
+    if (!isDev && params.allowStartDev !== false) {
       decisionButtons.push({
         tag: "button",
         text: { tag: "plain_text", content: "通过并启动研发" },
@@ -3291,13 +3928,17 @@ export function buildStageAcceptanceCard(params: {
       url: params.docUrl,
     });
   }
-  linkButtons.push({
-    tag: "button",
-    text: { tag: "plain_text", content: "打开项目看板" },
-    type: "default",
-    url: params.dashboardUrl,
-  });
-  elements.push({ tag: "action", actions: linkButtons });
+  if (params.allowDashboard !== false) {
+    linkButtons.push({
+      tag: "button",
+      text: { tag: "plain_text", content: "打开项目看板" },
+      type: "default",
+      url: params.dashboardUrl,
+    });
+  }
+  if (linkButtons.length > 0) {
+    elements.push({ tag: "action", actions: linkButtons });
+  }
 
   return {
     config: { wide_screen_mode: true, update_multi: true },

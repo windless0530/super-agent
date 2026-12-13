@@ -18,6 +18,7 @@ import { ResearchWorkflow } from "./collaboration/research-workflow.js";
 import { IntentCatalog } from "./config/intents.js";
 import { loadRuntimeConfig } from "./config/loader.js";
 import type { RuntimeConfig } from "./config/schema.js";
+import { UserDirectory } from "./config/users.js";
 import { runDetached } from "./runtime/detached.js";
 import { Semaphore } from "./runtime/semaphore.js";
 import { mapRunToDashboardDTO } from "./server/dashboard.js";
@@ -86,6 +87,38 @@ export interface SuperAgentWorkerApp {
  * Pure Web Dashboard & HTTP API process (communicates with Worker exclusively via SQLite WAL).
  * Zero Feishu WSClients, zero Agent loops -> restarts in <0.3s without interrupting active runs.
  */
+function createUserDirectory(config: RuntimeConfig): UserDirectory {
+  return new UserDirectory(config.users?.config_file, {
+    openId: config.feishu.owner_open_id,
+    unionId: config.feishu.owner_union_id,
+    displayName: "Elio",
+  });
+}
+
+function attachTokenLedgerHook(
+  agentRegistry: AgentRegistry,
+  store: SqliteStore,
+  userDirectory: UserDirectory,
+): void {
+  agentRegistry.setUsageListener(({ role, label, workspaceRoot, usage }) => {
+    const runIdMatch =
+      label?.match(/\b(SA-\d{8}-\d{3})\b/) ||
+      workspaceRoot.match(/\b(SA-\d{8}-\d{3})\b/);
+    const runId = runIdMatch?.[1] ?? null;
+    const run = runId ? store.getWorkflowRun(runId) : undefined;
+    const userId =
+      run?.requester_user_id || userDirectory.getOwnerUser()?.id || "usr_owner";
+    store.recordUserTokenUsage({
+      user_id: userId,
+      run_id: runId,
+      agent_role: role,
+      input_tokens: usage.inputTokens,
+      output_tokens: usage.outputTokens,
+      total_tokens: usage.totalTokens,
+    });
+  });
+}
+
 export function createWebApp(configOverride?: RuntimeConfig): SuperAgentWebApp {
   const config = configOverride ?? loadRuntimeConfig();
   const store = new SqliteStore(config.server.db_path);
@@ -96,12 +129,35 @@ export function createWebApp(configOverride?: RuntimeConfig): SuperAgentWebApp {
     config.skills.default_doc_skills,
   );
   const intentCatalog = new IntentCatalog(config.intents?.config_file);
+  const userDirectory = createUserDirectory(config);
+  for (const u of userDirectory.getSnapshot().users) {
+    store.upsertUser({
+      id: u.id,
+      union_id: u.unionId,
+      open_id: u.openId || null,
+      display_name: u.displayName,
+      avatar_url: u.avatarUrl ?? null,
+      role: u.role,
+      status: u.status,
+      is_external: u.isExternal,
+      quota_json: JSON.stringify(u.quota),
+    });
+  }
+  const webOwner = userDirectory.getOwnerUser();
+  if (webOwner) {
+    store.backfillLegacyRunRequester({
+      id: webOwner.id,
+      union_id: webOwner.unionId,
+      open_id: webOwner.openId || config.feishu.owner_open_id || null,
+    });
+  }
   const larkCli = new LarkCliClient(config, store);
   const httpServer = new SuperAgentHttpServer({
     config,
     store,
     skillCatalog,
     intentCatalog,
+    userDirectory,
     larkCli,
   });
 
@@ -183,6 +239,8 @@ export function createWorkerApp(
   });
 
   const intentCatalog = new IntentCatalog(config.intents?.config_file);
+  const userDirectory = createUserDirectory(config);
+  attachTokenLedgerHook(agentRegistry, store, userDirectory);
   const repoProvisioner = new RepoProvisioner(config);
   const deliveryGate = new DevDeliveryGate(config);
   const researchWorkflow = new ResearchWorkflow(
@@ -215,6 +273,7 @@ export function createWorkerApp(
     deliveryGate,
     larkCli,
     intentCatalog,
+    userDirectory,
   );
 
   const commentService = new DocCommentEditService(
@@ -568,6 +627,8 @@ export function createSuperAgentApp(
   });
 
   const intentCatalog = new IntentCatalog(config.intents?.config_file);
+  const userDirectory = createUserDirectory(config);
+  attachTokenLedgerHook(agentRegistry, store, userDirectory);
   const repoProvisioner = new RepoProvisioner(config);
   const deliveryGate = new DevDeliveryGate(config);
   const researchWorkflow = new ResearchWorkflow(
@@ -600,6 +661,7 @@ export function createSuperAgentApp(
     deliveryGate,
     larkCli,
     intentCatalog,
+    userDirectory,
   );
 
   const commentService = new DocCommentEditService(
@@ -637,6 +699,7 @@ export function createSuperAgentApp(
     store,
     skillCatalog,
     intentCatalog,
+    userDirectory,
     larkCli,
     agentRegistry,
     feishuChannel,

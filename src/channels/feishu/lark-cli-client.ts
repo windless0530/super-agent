@@ -324,6 +324,8 @@ export class LarkCliClient {
     authorRole: RoleName;
     content: string;
     workspaceDir: string;
+    requesterUnionId?: string | null;
+    requesterChatId?: string | null;
   }): Promise<PublishedDocument> {
     const title = formatTaskDocTitle(
       params.runId,
@@ -469,6 +471,24 @@ export class LarkCliClient {
           .filter(Boolean)
           .join("\n");
       }
+
+      // If task was requested by a non-owner user (e.g. external member in Route B group),
+      // grant collaborator edit permission using Owner's `--as user` identity (fallback to openchat).
+      const ownerUnionId = this.config.feishu.owner_union_id?.trim();
+      const reqUnion = params.requesterUnionId?.trim();
+      if (reqUnion && reqUnion !== ownerUnionId) {
+        const reqPerm = await this.grantCollaboratorEditPermission({
+          documentId,
+          cwd: params.workspaceDir,
+          requesterUnionId: reqUnion,
+          requesterChatId: params.requesterChatId,
+        });
+        if (!reqPerm.ok && reqPerm.diagnostic) {
+          diagnostic = [diagnostic, `[requester perm warn]: ${reqPerm.diagnostic}`]
+            .filter(Boolean)
+            .join("\n");
+        }
+      }
     }
 
     return {
@@ -542,6 +562,55 @@ export class LarkCliClient {
     }
 
     return { ok: false, diagnostic: lastDiag };
+  }
+
+  /**
+   * Grants a non-owner requester (including external contacts in Route B groups) `edit` access
+   * to a task document using the Owner's `--as user` identity:
+   * 1. Try direct `unionid` collaborator grant;
+   * 2. Fallback to `openchat` collaborator grant for the shared intake group.
+   */
+  async grantCollaboratorEditPermission(params: {
+    documentId: string;
+    cwd: string;
+    requesterUnionId?: string | null;
+    requesterChatId?: string | null;
+  }): Promise<{ ok: boolean; via?: "unionid" | "openchat"; diagnostic?: string }> {
+    const attempts: Array<{ via: "unionid" | "openchat"; memberId: string }> = [];
+    if (params.requesterUnionId?.trim()) {
+      attempts.push({ via: "unionid", memberId: params.requesterUnionId.trim() });
+    }
+    if (params.requesterChatId?.trim()) {
+      attempts.push({ via: "openchat", memberId: params.requesterChatId.trim() });
+    }
+    let lastDiag = "";
+    for (const att of attempts) {
+      const res = await this.runner(
+        [
+          "drive",
+          "+member-add",
+          "--token",
+          params.documentId,
+          "--type",
+          "docx",
+          "--member-id",
+          att.memberId,
+          "--member-type",
+          att.via,
+          "--perm",
+          "edit",
+          "--as",
+          "user",
+          "--yes",
+        ],
+        params.cwd,
+      );
+      if (res.exitCode === 0) {
+        return { ok: true, via: att.via };
+      }
+      lastDiag = `${res.stdout} ${res.stderr}`.trim().slice(0, 300);
+    }
+    return { ok: false, diagnostic: lastDiag || "no requester identifier provided" };
   }
 
   private async runUpdateDoc(
@@ -701,6 +770,58 @@ export class LarkCliClient {
       invitedCount: 0,
       diagnostic: `${res.stdout} ${res.stderr}`.trim().slice(0, 300),
     };
+  }
+
+  /**
+   * Attempts to invite a requester (including an external contact) into an external topic group
+   * using commander's `--profile sa-router --as user` identity (falls back to default profile).
+   */
+  async inviteUserToChatAsUser(
+    chatId: string,
+    memberId: string,
+    memberIdType: "union_id" | "open_id",
+    cwd: string,
+  ): Promise<{ ok: boolean; diagnostic?: string }> {
+    if (!chatId || !memberId) return { ok: false, diagnostic: "missing chatId or memberId" };
+    const profileSets: string[][] = [this.profileArgs("commander"), []];
+    let lastDiag = "";
+    for (const pArgs of profileSets) {
+      const res = await this.runner(
+        [
+          ...pArgs,
+          "im",
+          "chat.members",
+          "create",
+          "--params",
+          JSON.stringify({
+            chat_id: chatId,
+            member_id_type: memberIdType,
+            succeed_type: 1,
+          }),
+          "--data",
+          JSON.stringify({ id_list: [memberId] }),
+          "--as",
+          "user",
+        ],
+        cwd,
+      );
+      if (res.exitCode === 0) {
+        try {
+          const parsed = asRecord(JSON.parse(res.stdout));
+          const data = asRecord(parsed?.data);
+          const invalid = Array.isArray(data?.invalid_id_list) ? data.invalid_id_list : [];
+          if (invalid.length === 0) {
+            return { ok: true };
+          }
+          lastDiag = `invalid_id_list=${JSON.stringify(invalid)}`;
+        } catch {
+          return { ok: true };
+        }
+      } else {
+        lastDiag = `${res.stdout} ${res.stderr}`.trim().slice(0, 300);
+      }
+    }
+    return { ok: false, diagnostic: lastDiag };
   }
 
   /**

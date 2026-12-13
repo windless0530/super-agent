@@ -1,0 +1,82 @@
+# Super Agent 多用户角色（原子 RBAC）、外部入口群与配额配置（支持热更新）
+#
+# 权限严格采用原子能力位，不定义组合名称：
+#   - workflow:research     发起/返工方案调研与文档生成
+#   - workflow:development  发起/返工代码研发与分支交付
+#   - dashboard:read        查看项目看板
+#   - dashboard:admin       管理全量任务、仲裁与用户配额
+#   - user:manage           增删改用户角色与配额
+#
+# 串联工作流（如 research_then_development）按所需原子权限集合校验：
+#   required = ["workflow:research", "workflow:development"]，缺任一项自动拦截或降级。
+
+external_intake_chats:
+  - "oc_850acfe407e55da77730fbb1ec748281"
+
+roles:
+  owner:
+    description: "系统拥有者与管理员，拥有全部原子权限且无配额限制"
+    permissions:
+      - "workflow:research"
+      - "workflow:development"
+      - "dashboard:read"
+      - "dashboard:admin"
+      - "user:manage"
+    default_quota:
+      max_daily_runs: null
+      max_monthly_runs: null
+      max_active_runs: null
+      max_reworks_per_run: null
+      max_monthly_tokens: null
+
+  developer:
+    description: "研发协作者（预留角色），具备调研与研发原子权限"
+    permissions:
+      - "workflow:research"
+      - "workflow:development"
+      - "dashboard:read"
+    default_quota:
+      max_daily_runs: 15
+      max_monthly_runs: 150
+      max_active_runs: 2
+      max_reworks_per_run: 8
+      max_monthly_tokens: 10000000
+
+  member:
+    description: "普通使用方，仅开放方案调研/题目讲解能力，无研发写代码与看板访问权限"
+    permissions:
+      - "workflow:research"
+    default_quota:
+      max_daily_runs: 10
+      max_monthly_runs: 100
+      max_active_runs: 3
+      max_reworks_per_run: 5
+      max_monthly_tokens: 5000000
+
+users:
+  - id: "usr_elio"
+    union_id: "on_8bd1b808ef076f86642923601b6acf56"
+    open_id: "ou_f70e9c988c9daaeae25115fbfc8bbfd1"
+    display_name: "Elio"
+    role: "owner"
+    status: "active"
+    is_external: false
+    worker_delivery_mode: "worker_group"
+
+  - id: "usr_tulip"
+    union_id: "on_d2d8fb3b682597c02c1a3d5c7dd4bcaa"
+    open_id: "ou_41f3bc21e6f1cd062d348775774e4334"
+    display_name: "tulip"
+    role: "member"
+    status: "active"
+    is_external: true
+    worker_delivery_mode: "worker_group"
+    allowed_intake_chats:
+      - "oc_850acfe407e55da77730fbb1ec748281"
+    # 可按需覆盖 member 默认配额；留空则继承 roles.member.default_quota
+    quota:
+      max_daily_runs: 10
+      max_monthly_runs: 100
+      max_active_runs: 3
+      max_reworks_per_run: 5
+      max_monthly_tokens: 5000000

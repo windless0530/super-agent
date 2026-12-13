@@ -28,6 +28,8 @@ test("SqliteStore creates all required tables (core + IPC + audit) in WAL mode",
       "pending_dev_setups",
       "project_stage_reviews",
       "service_runtime_state",
+      "user_usage_ledger",
+      "users",
       "workflow_runs",
       "workflow_status_transitions",
     ];

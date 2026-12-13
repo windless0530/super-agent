@@ -1,4 +1,4 @@
-import type { StageDecisionKind, WorkflowRunRow } from "../store/sqlite-store.js";
+import type { StageDecisionKind, UserRow, WorkflowRunRow } from "../store/sqlite-store.js";
 
 export const FALLBACK_BANNER_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 580 120" width="580" height="120">
   <rect width="580" height="120" fill="#ffffff"/>
@@ -48,6 +48,14 @@ export interface DashboardSummaryDTO {
   };
 }
 
+export interface DashboardRequesterDTO {
+  id: string;
+  displayName: string;
+  avatarUrl: string | null;
+  role: string;
+  isExternal: boolean;
+}
+
 export interface DashboardProjectDTO {
   runId: string;
   projectName: string;
@@ -63,6 +71,7 @@ export interface DashboardProjectDTO {
   hasThreadA: boolean;
   hasWorkerGroup: boolean;
   branchName: string | null;
+  requester: DashboardRequesterDTO | null;
   progressNodes: PipelineStepDTO[];
   actions: ProjectActionDTO[];
   canAccept: boolean;
@@ -270,11 +279,32 @@ export function computeContextualActions(status: string, phase?: string): Projec
   }
 }
 
-export function mapRunToDashboardDTO(run: WorkflowRunRow): DashboardProjectDTO {
+export function mapRunToDashboardDTO(
+  run: WorkflowRunRow,
+  usersById?: Map<string, UserRow>,
+): DashboardProjectDTO {
   const dt = new Date(run.created_at);
   const pad = (n: number) => String(n).padStart(2, "0");
   const startDate = `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
   const startTime = `${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+  const reqUser = run.requester_user_id ? usersById?.get(run.requester_user_id) : undefined;
+  const requester: DashboardRequesterDTO | null = reqUser
+    ? {
+        id: reqUser.id,
+        displayName: reqUser.display_name,
+        avatarUrl: reqUser.avatar_url,
+        role: reqUser.role,
+        isExternal: Boolean(reqUser.is_external),
+      }
+    : run.requester_user_id
+      ? {
+          id: run.requester_user_id,
+          displayName: run.requester_user_id,
+          avatarUrl: null,
+          role: "member",
+          isExternal: false,
+        }
+      : null;
 
   return {
     runId: run.run_id,
@@ -291,6 +321,7 @@ export function mapRunToDashboardDTO(run: WorkflowRunRow): DashboardProjectDTO {
     hasThreadA: Boolean(run.thread_a_chat_id || run.thread_a_root_msg_id),
     hasWorkerGroup: Boolean(run.worker_chat_id),
     branchName: run.branch_name,
+    requester,
     progressNodes: computePipelineNodes(run.status, run.phase),
     actions: computeContextualActions(run.status, run.phase),
     canAccept: run.status === "调研待验收" || run.status === "研发待验收",
@@ -1096,6 +1127,50 @@ export function renderDashboardHtml(basePath: string): string {
       flex-wrap: wrap;
       gap: 6px;
     }
+    .req-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 26px;
+      padding: 0 8px 0 4px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-secondary);
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .req-avatar {
+      width: 18px;
+      height: 18px;
+      object-fit: cover;
+      display: block;
+      flex-shrink: 0;
+    }
+    .req-avatar-fallback {
+      width: 18px;
+      height: 18px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10px;
+      font-weight: 700;
+      color: #ffffff;
+      background: var(--accent-blue);
+      flex-shrink: 0;
+    }
+    .req-avatar-fallback.ext {
+      background: #0f766e;
+    }
+    .req-role-tag {
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      padding-left: 2px;
+    }
+    .metro-dd-requester {
+      min-width: 124px;
+    }
     .art-btn {
       display: inline-flex;
       align-items: center;
@@ -1678,6 +1753,18 @@ export function renderDashboardHtml(basePath: string): string {
             <button type="button" class="metro-dd-opt" role="option" data-val="研发失败">研发失败</button>
           </div>
         </div>
+
+        <div class="metro-dd metro-dd-requester" id="dd-requester" data-value="">
+          <button type="button" class="metro-dd-btn" aria-haspopup="listbox" aria-expanded="false">
+            <span class="metro-dd-label">需求方：全部</span>
+            <svg class="metro-dd-caret" viewBox="0 0 10 6" aria-hidden="true">
+              <path d="M1 1l4 4 4-4" fill="none" stroke="#4a5568" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter"/>
+            </svg>
+          </button>
+          <div class="metro-dd-menu" id="dd-requester-menu" role="listbox">
+            <button type="button" class="metro-dd-opt selected" role="option" data-val="">需求方：全部</button>
+          </div>
+        </div>
       </div>
 
       <div class="ctrl-actions">
@@ -2007,6 +2094,50 @@ export function renderDashboardHtml(basePath: string): string {
     const elStatus = createMetroDropdown('dd-status', () => {
       loadProjects();
     });
+    const elRequesterRoot = document.getElementById('dd-requester');
+    const elRequesterMenu = document.getElementById('dd-requester-menu');
+    const elRequesterBtn = elRequesterRoot.querySelector('.metro-dd-btn');
+    const elRequesterLabel = elRequesterRoot.querySelector('.metro-dd-label');
+    let selectedRequester = '';
+    let requesterOptionsSig = '';
+
+    function setRequesterValue(nextVal, emit) {
+      selectedRequester = nextVal || '';
+      elRequesterRoot.dataset.value = selectedRequester;
+      const opts = Array.from(elRequesterMenu.querySelectorAll('.metro-dd-opt'));
+      const matched = opts.find(o => o.dataset.val === selectedRequester) || opts[0];
+      opts.forEach(o => o.classList.toggle('selected', o === matched));
+      if (matched) elRequesterLabel.textContent = matched.textContent;
+      if (emit) loadProjects();
+    }
+    elRequesterBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = !elRequesterRoot.classList.contains('open');
+      closeAllPopovers(elRequesterRoot);
+      elRequesterRoot.classList.toggle('open', willOpen);
+      elRequesterBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+    });
+    elRequesterMenu.addEventListener('click', (e) => {
+      const opt = e.target.closest('.metro-dd-opt');
+      if (!opt) return;
+      e.stopPropagation();
+      elRequesterRoot.classList.remove('open');
+      elRequesterBtn.setAttribute('aria-expanded', 'false');
+      setRequesterValue(opt.dataset.val || '', true);
+    });
+    function syncRequesterOptions(requesters) {
+      if (!Array.isArray(requesters) || requesters.length === 0) return;
+      const sig = requesters.map(r => r.id + ':' + r.displayName).join('|');
+      if (sig === requesterOptionsSig) return;
+      requesterOptionsSig = sig;
+      elRequesterMenu.innerHTML =
+        '<button type="button" class="metro-dd-opt' + (selectedRequester === '' ? ' selected' : '') + '" role="option" data-val="">需求方：全部</button>' +
+        requesters.map(r =>
+          '<button type="button" class="metro-dd-opt' + (selectedRequester === r.id ? ' selected' : '') +
+          '" role="option" data-val="' + esc(r.id) + '">' + esc(r.displayName) + (r.role === 'owner' ? '' : ' (' + esc(r.role) + ')') + '</button>'
+        ).join('');
+      setRequesterValue(selectedRequester, false);
+    }
 
     let toastTimer = null;
     function showToast(msg, kind) {
@@ -2024,6 +2155,7 @@ export function renderDashboardHtml(basePath: string): string {
       const p = new URLSearchParams(location.search);
       elQ.value = p.get('q') || '';
       elStatus.value = p.get('status') || '';
+      selectedRequester = p.get('requester') || '';
       const dateParam = p.get('date') || '';
       elDate.value = dateParam;
       syncDatePills(dateParam);
@@ -2034,6 +2166,7 @@ export function renderDashboardHtml(basePath: string): string {
       if (elQ.value.trim()) p.set('q', elQ.value.trim());
       if (elDate.value) p.set('date', elDate.value);
       if (elStatus.value) p.set('status', elStatus.value);
+      if (selectedRequester) p.set('requester', selectedRequester);
       const qs = p.toString();
       history.replaceState(null, '', location.pathname + (qs ? '?' + qs : ''));
     }
@@ -2318,6 +2451,7 @@ export function renderDashboardHtml(basePath: string): string {
       if (elQ.value.trim()) p.set('q', elQ.value.trim());
       if (elDate.value) p.set('date', elDate.value);
       if (elStatus.value) p.set('status', elStatus.value);
+      if (selectedRequester) p.set('requester', selectedRequester);
 
       let data;
       try {
@@ -2337,6 +2471,7 @@ export function renderDashboardHtml(basePath: string): string {
       }
 
       if (data.summary) renderSummary(data.summary);
+      if (data.requesters) syncRequesterOptions(data.requesters);
       document.getElementById('tel-rss').textContent = (data.memoryRssMb ?? '--') + ' MB';
       document.getElementById('tel-bots').textContent = (data.botsOnline ?? '--') + ' / ' + (data.botsTotal ?? 6);
 
@@ -2350,6 +2485,24 @@ export function renderDashboardHtml(basePath: string): string {
 
       elBody.innerHTML = items.map(item => {
         const artifacts = [];
+        if (item.requester && item.requester.displayName) {
+          const r = item.requester;
+          const initial = esc((r.displayName || '?').slice(0, 1).toUpperCase());
+          const avatarSrc = r.avatarUrl
+            ? (r.avatarUrl.startsWith('/') ? BASE + r.avatarUrl : safeHref(r.avatarUrl))
+            : '';
+          const avatarHtml = avatarSrc
+            ? '<img class="req-avatar" src="' + esc(avatarSrc) + '" alt="' + esc(r.displayName) + '" />'
+            : '<span class="req-avatar-fallback' + (r.isExternal ? ' ext' : '') + '">' + initial + '</span>';
+          const roleSuffix = r.role && r.role !== 'owner'
+            ? '<span class="req-role-tag">' + esc(r.role) + '</span>'
+            : '';
+          artifacts.push(
+            '<span class="req-chip" title="需求方：' + esc(r.displayName) + '">' +
+              avatarHtml + '<span>' + esc(r.displayName) + '</span>' + roleSuffix +
+            '</span>',
+          );
+        }
         const previewHref = safeHref(item.previewUrl);
         if (previewHref) {
           artifacts.push('<a class="art-btn preview" target="_blank" rel="noopener noreferrer" href="' + esc(previewHref) + '">体验环境</a>');
@@ -2442,6 +2595,7 @@ export function renderDashboardHtml(basePath: string): string {
       elDate.value = '';
       syncDatePills('');
       elStatus.value = '';
+      setRequesterValue('', false);
       loadProjects();
     });
 

@@ -102,7 +102,8 @@ export class DocCommentEditService {
             author_role: doc.author_role,
             comment_id: c.commentId,
             comment_text: c.text,
-            requester_open_id: c.userId || this.config.feishu.owner_open_id,
+            requester_open_id:
+              c.userId || run?.requester_open_id || this.config.feishu.owner_open_id,
           });
           if (inserted) {
             enqueued += 1;

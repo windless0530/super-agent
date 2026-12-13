@@ -33,6 +33,9 @@ skills:
 intents:
   config_file: "config/intents.yaml"
 
+users:
+  config_file: "config/users.yaml"
+
 git:
   platform: "github"
   default_namespace: "windless0530"

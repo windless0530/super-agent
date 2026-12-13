@@ -71,6 +71,21 @@ export class AgentRegistry {
     return Array.from(this.byId.values());
   }
 
+  setUsageListener(
+    listener:
+      | ((event: {
+          role: RoleName;
+          label?: string;
+          workspaceRoot: string;
+          usage: import("./types.js").TokenUsage;
+        }) => void)
+      | null,
+  ): void {
+    for (const agent of this.list()) {
+      agent.setUsageListener(listener);
+    }
+  }
+
   getSnapshot(idOrRole: string): AgentSnapshot | undefined {
     return this.get(idOrRole)?.getSnapshot();
   }

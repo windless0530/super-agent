@@ -98,6 +98,9 @@ export interface RuntimeConfig {
   intents?: {
     config_file?: string;
   };
+  users?: {
+    config_file?: string;
+  };
   git: {
     platform: "github" | "gitlab" | "gitee" | "custom";
     default_namespace: string;

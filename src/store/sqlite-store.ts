@@ -42,8 +42,38 @@ export interface WorkflowRunRow {
   spec_sha256: string | null;
   open_questions_json: string | null;
   metadata_json: string | null;
+  requester_user_id?: string | null;
+  requester_union_id?: string | null;
+  requester_open_id?: string | null;
+  rework_count?: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface UserRow {
+  id: string;
+  union_id: string;
+  open_id: string | null;
+  display_name: string;
+  avatar_url: string | null;
+  role: "owner" | "developer" | "member";
+  status: "active" | "disabled";
+  is_external: number;
+  quota_json: string | null;
+  profile_synced_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UserUsageLedgerRow {
+  id: string;
+  user_id: string;
+  run_id: string | null;
+  agent_role: string;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  created_at: string;
 }
 
 export interface ArbitrationRow {
@@ -69,6 +99,7 @@ export interface InboxEventRow {
   root_id: string | null;
   parent_id: string | null;
   sender_open_id: string;
+  sender_union_id?: string | null;
   text_content: string;
   raw_json: string;
   status: "received" | "processing" | "done" | "ignored" | "failed";
@@ -496,15 +527,55 @@ export class SqliteStore {
       );
       CREATE INDEX IF NOT EXISTS idx_control_commands_status_created
         ON control_commands(status, created_at ASC);
+
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        union_id TEXT NOT NULL UNIQUE,
+        open_id TEXT,
+        display_name TEXT NOT NULL,
+        avatar_url TEXT,
+        role TEXT NOT NULL DEFAULT 'member',
+        status TEXT NOT NULL DEFAULT 'active',
+        is_external INTEGER NOT NULL DEFAULT 0,
+        quota_json TEXT,
+        profile_synced_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_users_open_id ON users(open_id);
+
+      CREATE TABLE IF NOT EXISTS user_usage_ledger (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        run_id TEXT,
+        agent_role TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_usage_ledger_user_time
+        ON user_usage_ledger(user_id, created_at DESC);
     `);
 
-    // Idempotent column migration: add next_retry_at to outbox_messages if missing
-    const outboxCols = this.db
-      .prepare("PRAGMA table_info(outbox_messages)")
-      .all() as Array<{ name: string }>;
-    if (!outboxCols.some((c) => c.name === "next_retry_at")) {
-      this.db.exec("ALTER TABLE outbox_messages ADD COLUMN next_retry_at TEXT");
-    }
+    // Idempotent column migrations
+    const addColumnIfMissing = (table: string, col: string, defSql: string) => {
+      const cols = this.db
+        .prepare(`PRAGMA table_info(${table})`)
+        .all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === col)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${defSql}`);
+      }
+    };
+    addColumnIfMissing("outbox_messages", "next_retry_at", "TEXT");
+    addColumnIfMissing("workflow_runs", "requester_user_id", "TEXT");
+    addColumnIfMissing("workflow_runs", "requester_union_id", "TEXT");
+    addColumnIfMissing("workflow_runs", "requester_open_id", "TEXT");
+    addColumnIfMissing("workflow_runs", "rework_count", "INTEGER NOT NULL DEFAULT 0");
+    addColumnIfMissing("inbox_events", "sender_union_id", "TEXT");
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_workflow_runs_requester ON workflow_runs(requester_user_id, created_at DESC);",
+    );
 
     // Deduplicate and normalize NULL root_message_id in channel_bindings so UNIQUE constraint holds
     this.db.exec(`
@@ -555,12 +626,14 @@ export class SqliteStore {
           research_doc_url, spec_doc_url, acceptance_doc_url,
           thread_a_chat_id, thread_a_root_msg_id, worker_chat_id,
           current_round, spec_sha256, open_questions_json, metadata_json,
+          requester_user_id, requester_union_id, requester_open_id, rework_count,
           created_at, updated_at
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?,
           ?, ?, ?,
           ?, ?, ?,
+          ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?
         )`,
@@ -589,6 +662,10 @@ export class SqliteStore {
         run.spec_sha256,
         run.open_questions_json,
         run.metadata_json,
+        run.requester_user_id ?? null,
+        run.requester_union_id ?? null,
+        run.requester_open_id ?? null,
+        run.rework_count ?? 0,
         now,
         now,
       );
@@ -617,9 +694,14 @@ export class SqliteStore {
     days?: number;
     q?: string;
     status?: string;
+    requesterUserId?: string;
   }): WorkflowRunRow[] {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
+    if (filters?.requesterUserId) {
+      clauses.push("requester_user_id = ?");
+      params.push(filters.requesterUserId);
+    }
     if (filters?.date) {
       clauses.push("date(created_at, 'localtime') = ?");
       params.push(filters.date);
@@ -681,6 +763,10 @@ export class SqliteStore {
     "spec_sha256",
     "open_questions_json",
     "metadata_json",
+    "requester_user_id",
+    "requester_union_id",
+    "requester_open_id",
+    "rework_count",
     "updated_at",
   ]);
 
@@ -799,8 +885,8 @@ export class SqliteStore {
       .prepare(
         `INSERT OR IGNORE INTO inbox_events (
           event_id, source, bot_role, chat_id, message_id, root_id, parent_id,
-          sender_open_id, text_content, raw_json, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received', ?)`,
+          sender_open_id, sender_union_id, text_content, raw_json, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received', ?)`,
       )
       .run(
         evt.event_id,
@@ -811,6 +897,7 @@ export class SqliteStore {
         evt.root_id,
         evt.parent_id,
         evt.sender_open_id,
+        evt.sender_union_id ?? null,
         evt.text_content,
         evt.raw_json,
         now,
@@ -1439,6 +1526,210 @@ export class SqliteStore {
       )
       .run(new Date().toISOString());
     return Number(res.changes);
+  }
+
+  // ---- Users & Quota Usage Ledger ----
+  upsertUser(user: {
+    id: string;
+    union_id: string;
+    open_id?: string | null;
+    display_name: string;
+    avatar_url?: string | null;
+    role: "owner" | "developer" | "member";
+    status?: "active" | "disabled";
+    is_external?: boolean;
+    quota_json?: string | null;
+  }): UserRow {
+    const now = new Date().toISOString();
+    const existing = this.getUserById(user.id) ?? this.getUserByFeishuIdentity(user.open_id, user.union_id);
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE users
+           SET union_id = ?, open_id = COALESCE(?, open_id), display_name = ?,
+               avatar_url = COALESCE(?, avatar_url), role = ?, status = ?,
+               is_external = ?, quota_json = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          user.union_id,
+          user.open_id ?? null,
+          user.display_name,
+          user.avatar_url ?? null,
+          user.role,
+          user.status ?? "active",
+          user.is_external ? 1 : 0,
+          user.quota_json ?? null,
+          now,
+          existing.id,
+        );
+      return this.getUserById(existing.id)!;
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO users (
+          id, union_id, open_id, display_name, avatar_url, role, status,
+          is_external, quota_json, profile_synced_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+      )
+      .run(
+        user.id,
+        user.union_id,
+        user.open_id ?? null,
+        user.display_name,
+        user.avatar_url ?? null,
+        user.role,
+        user.status ?? "active",
+        user.is_external ? 1 : 0,
+        user.quota_json ?? null,
+        now,
+        now,
+      );
+    return this.getUserById(user.id)!;
+  }
+
+  getUserById(id: string): UserRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM users WHERE id = ?")
+      .get(id) as UserRow | undefined;
+  }
+
+  getUserByFeishuIdentity(
+    openId?: string | null,
+    unionId?: string | null,
+  ): UserRow | undefined {
+    if (unionId?.trim()) {
+      const byUnion = this.db
+        .prepare("SELECT * FROM users WHERE union_id = ?")
+        .get(unionId.trim()) as UserRow | undefined;
+      if (byUnion) return byUnion;
+    }
+    if (openId?.trim()) {
+      const byOpen = this.db
+        .prepare("SELECT * FROM users WHERE open_id = ?")
+        .get(openId.trim()) as UserRow | undefined;
+      if (byOpen) return byOpen;
+    }
+    return undefined;
+  }
+
+  listUsers(): UserRow[] {
+    return this.db
+      .prepare(
+        "SELECT * FROM users ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'developer' THEN 1 ELSE 2 END, created_at ASC",
+      )
+      .all() as unknown as UserRow[];
+  }
+
+  updateUserProfile(
+    userId: string,
+    profile: { display_name?: string; avatar_url?: string | null; open_id?: string | null },
+  ): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE users
+         SET display_name = COALESCE(?, display_name),
+             avatar_url = COALESCE(?, avatar_url),
+             open_id = COALESCE(?, open_id),
+             profile_synced_at = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        profile.display_name ?? null,
+        profile.avatar_url ?? null,
+        profile.open_id ?? null,
+        now,
+        now,
+        userId,
+      );
+  }
+
+  backfillLegacyRunRequester(owner: {
+    id: string;
+    union_id: string;
+    open_id?: string | null;
+  }): number {
+    const res = this.db
+      .prepare(
+        `UPDATE workflow_runs
+         SET requester_user_id = ?, requester_union_id = ?, requester_open_id = ?
+         WHERE requester_user_id IS NULL OR requester_user_id = ''`,
+      )
+      .run(owner.id, owner.union_id, owner.open_id ?? null);
+    return Number(res.changes);
+  }
+
+  incrementRunReworkCount(runId: string): number {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        "UPDATE workflow_runs SET rework_count = COALESCE(rework_count, 0) + 1, updated_at = ? WHERE run_id = ?",
+      )
+      .run(now, runId);
+    const row = this.db
+      .prepare("SELECT rework_count FROM workflow_runs WHERE run_id = ?")
+      .get(runId) as { rework_count?: number } | undefined;
+    return Number(row?.rework_count ?? 0);
+  }
+
+  countUserRunsSince(userId: string, sinceIso: string): number {
+    const row = this.db
+      .prepare(
+        "SELECT COUNT(*) as cnt FROM workflow_runs WHERE requester_user_id = ? AND created_at >= ?",
+      )
+      .get(userId, sinceIso) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  countUserActiveRuns(userId: string): number {
+    const row = this.db
+      .prepare(
+        "SELECT COUNT(*) as cnt FROM workflow_runs WHERE requester_user_id = ? AND status IN ('等待澄清', '调研中', '研发中')",
+      )
+      .get(userId) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  recordUserTokenUsage(entry: {
+    user_id: string;
+    run_id?: string | null;
+    agent_role: string;
+    input_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+  }): void {
+    const total = Math.max(0, Math.floor(entry.total_tokens || 0));
+    if (total === 0 && entry.input_tokens === 0 && entry.output_tokens === 0) return;
+    const id = `ulg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO user_usage_ledger (
+          id, user_id, run_id, agent_role, input_tokens, output_tokens, total_tokens, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        entry.user_id,
+        entry.run_id ?? null,
+        entry.agent_role,
+        Math.max(0, Math.floor(entry.input_tokens || 0)),
+        Math.max(0, Math.floor(entry.output_tokens || 0)),
+        total,
+        now,
+      );
+  }
+
+  sumUserTokensSince(userId: string, sinceIso: string): number {
+    const row = this.db
+      .prepare(
+        "SELECT COALESCE(SUM(total_tokens), 0) as total FROM user_usage_ledger WHERE user_id = ? AND created_at >= ?",
+      )
+      .get(userId, sinceIso) as { total?: number } | undefined;
+    return Number(row?.total ?? 0);
   }
 
   // ---- Crash Recovery Snapshot ----

@@ -12,6 +12,7 @@ import type {
 import type { LarkCliClient } from "../channels/feishu/lark-cli-client.js";
 import type { IntentCatalog } from "../config/intents.js";
 import { ALL_ROLES, type RoleName, type RuntimeConfig } from "../config/schema.js";
+import type { UserDirectory } from "../config/users.js";
 import type { Semaphore } from "../runtime/semaphore.js";
 import { resolveInsideWorkspace } from "../runtime/tool-registry.js";
 import type { HostSkillCatalog } from "../skills/host-skill-catalog.js";
@@ -61,6 +62,7 @@ export interface HttpServerDeps {
   store: SqliteStore;
   skillCatalog: HostSkillCatalog;
   intentCatalog?: IntentCatalog;
+  userDirectory?: UserDirectory;
   larkCli?: LarkCliClient;
   agentRegistry?: AgentRegistry;
   feishuChannel?: FeishuChannel;
@@ -503,6 +505,36 @@ export class SuperAgentHttpServer {
         return;
       }
 
+      // Cached User Avatar Static Route (/assets/avatars/<safe-file>)
+      const avatarMatch = routePath.match(/^\/assets\/avatars\/([a-zA-Z0-9_-]+\.(?:png|jpg|jpeg|webp))$/);
+      if (isReadMethod && avatarMatch?.[1]) {
+        const avatarPath = path.join(
+          this.deps.config.server.workspace_root,
+          "avatars",
+          avatarMatch[1],
+        );
+        if (fs.existsSync(avatarPath)) {
+          const ext = path.extname(avatarPath).toLowerCase();
+          const ct =
+            ext === ".webp"
+              ? "image/webp"
+              : ext === ".jpg" || ext === ".jpeg"
+                ? "image/jpeg"
+                : "image/png";
+          const data = fs.readFileSync(avatarPath);
+          res.writeHead(200, {
+            ...this.baseSecurityHeaders(false),
+            "content-type": ct,
+            "cache-control": "public, max-age=3600",
+          });
+          res.end(method === "HEAD" ? undefined : data);
+          return;
+        }
+        res.writeHead(404, this.baseSecurityHeaders(false));
+        res.end();
+        return;
+      }
+
       // Real-time Dashboard state push via SSE (Server-Sent Events)
       if (method === "GET" && routePath === "/api/dashboard/events") {
         res.writeHead(200, {
@@ -671,17 +703,62 @@ export class SuperAgentHttpServer {
         return;
       }
 
+      // GET /api/users (configured RBAC roles, users & live quota usage)
+      if (method === "GET" && routePath === "/api/users") {
+        const dayStart = new Date();
+        dayStart.setHours(0, 0, 0, 0);
+        const monthStart = new Date();
+        monthStart.setDate(1);
+        monthStart.setHours(0, 0, 0, 0);
+
+        const snap = this.deps.userDirectory?.getSnapshot();
+        const dbUsers = new Map(this.deps.store.listUsers().map((u) => [u.id, u]));
+        const users = (snap?.users ?? []).map((u) => {
+          const dbRow = dbUsers.get(u.id);
+          return {
+            id: u.id,
+            unionId: u.unionId,
+            openId: u.openId,
+            displayName: dbRow?.display_name || u.displayName,
+            avatarUrl: dbRow?.avatar_url ?? u.avatarUrl ?? null,
+            role: u.role,
+            status: u.status,
+            isExternal: u.isExternal,
+            workerDeliveryMode: u.workerDeliveryMode,
+            permissions: u.permissions,
+            quota: u.quota,
+            usage: {
+              dailyRuns: this.deps.store.countUserRunsSince(u.id, dayStart.toISOString()),
+              monthlyRuns: this.deps.store.countUserRunsSince(u.id, monthStart.toISOString()),
+              activeRuns: this.deps.store.countUserActiveRuns(u.id),
+              monthlyTokens: this.deps.store.sumUserTokensSince(u.id, monthStart.toISOString()),
+            },
+          };
+        });
+        this.sendJson(res, 200, {
+          externalIntakeChats: snap?.externalIntakeChats ?? [],
+          roles: snap?.roles ?? {},
+          count: users.length,
+          users,
+        });
+        return;
+      }
+
       // GET /api/dashboard/projects
       if (method === "GET" && routePath === "/api/dashboard/projects") {
         const daysRaw = urlObj.searchParams.get("days");
         const days = daysRaw ? Number(daysRaw) : undefined;
+        const requesterFilter = urlObj.searchParams.get("requester") || undefined;
         const allRuns = this.deps.store.listWorkflowRuns();
         const filteredRuns = this.deps.store.listWorkflowRuns({
           date: urlObj.searchParams.get("date") || undefined,
           days: Number.isFinite(days) ? days : undefined,
           q: urlObj.searchParams.get("q") || undefined,
           status: urlObj.searchParams.get("status") || undefined,
+          requesterUserId: requesterFilter,
         });
+        const dbUsers = this.deps.store.listUsers();
+        const usersById = new Map(dbUsers.map((u) => [u.id, u]));
         const rt = this.readWorkerTelemetry();
         const botStatuses = Object.values(rt.telemetry.bots);
         const botsOnline = botStatuses.filter((b) => b.connected).length;
@@ -698,7 +775,14 @@ export class SuperAgentHttpServer {
           totalCount: allRuns.length,
           filteredCount: filteredRuns.length,
           summary: computeDashboardSummary(allRuns),
-          projects: filteredRuns.map(mapRunToDashboardDTO),
+          requesters: dbUsers.map((u) => ({
+            id: u.id,
+            displayName: u.display_name,
+            avatarUrl: u.avatar_url,
+            role: u.role,
+            isExternal: Boolean(u.is_external),
+          })),
+          projects: filteredRuns.map((r) => mapRunToDashboardDTO(r, usersById)),
         });
         return;
       }
