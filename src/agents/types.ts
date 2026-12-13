@@ -11,7 +11,7 @@ import type {
   TokenUsage,
   ToolDefinition,
   ToolTraceEntry,
-} from "../backends/types.js";
+} from "../runtime/model-types.js";
 import type {
   ToolPermissionScope,
   ToolRegistry,

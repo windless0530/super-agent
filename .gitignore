@@ -1,8 +1,6 @@
 __pycache__/
 registry/
 tasks/
-legacy/registry/
-legacy/tasks/
 .venv/
 node_modules/
 dist/
@@ -20,8 +18,6 @@ draft_*_folder/
 # per-bot 会话级模型凭据(含 ANTHROPIC_AUTH_TOKEN,绝不入库)
 bots/*/.claude/settings.json
 bots/*/.claude/settings.local.json
-legacy/bots/*/.claude/settings.json
-legacy/bots/*/.claude/settings.local.json
 
 # 本地 harness 目录(worktree、会话设置),不入库
 .claude/

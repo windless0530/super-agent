@@ -16,9 +16,17 @@ export interface ClaudeCodeHarnessOptions {
   dangerouslySkipPermissions?: boolean;
 }
 
+const MAX_CLI_STDOUT_CHARS = 16 * 1024 * 1024;
+
+function asRecord(val: unknown): Record<string, unknown> | null {
+  return val && typeof val === "object" && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : null;
+}
+
 export function buildClaudeCodeArgs(
   ctx: HarnessExecutionContext,
-  prompt: string,
+  prompt?: string,
   opts?: { dangerouslySkipPermissions?: boolean },
 ): string[] {
   const args: string[] = [];
@@ -28,7 +36,12 @@ export function buildClaudeCodeArgs(
   if (ctx.model) {
     args.push("--model", ctx.model);
   }
-  args.push("-p", prompt, "--output-format", "json");
+  if (prompt) {
+    args.push("-p", prompt);
+  } else {
+    args.push("-p");
+  }
+  args.push("--output-format", "json");
   if (opts?.dangerouslySkipPermissions !== false) {
     args.push("--dangerously-skip-permissions");
   }
@@ -58,39 +71,51 @@ export function parseClaudeCodeJsonOutput(rawStdout: string): {
     totalTokens: 0,
   };
   const toolTrace: ToolTraceEntry[] = [];
+  const toolById = new Map<string, ToolTraceEntry>();
   let text = "";
   let harnessSessionId: string | undefined;
   let isError = false;
   let errorMessage: string | undefined;
 
-  const consumeEvent = (evt: any) => {
-    if (!evt || typeof evt !== "object") return;
+  const consumeEvent = (evtRaw: unknown) => {
+    const evt = asRecord(evtRaw);
+    if (!evt) return;
     if (evt.session_id) harnessSessionId = String(evt.session_id);
 
-    if (evt.type === "assistant" && Array.isArray(evt.message?.content)) {
-      for (const blk of evt.message.content) {
+    const msg = asRecord(evt.message);
+    if (evt.type === "assistant" && Array.isArray(msg?.content)) {
+      for (const blkRaw of msg.content) {
+        const blk = asRecord(blkRaw);
+        if (!blk) continue;
         if (blk.type === "text" && blk.text) {
           text = String(blk.text);
         } else if (blk.type === "tool_use") {
-          toolTrace.push({
+          const entry: ToolTraceEntry = {
             tool: String(blk.name || "unknown"),
             input: blk.input,
             timestamp: new Date().toISOString(),
-          });
+          };
+          toolTrace.push(entry);
+          if (typeof blk.id === "string" && blk.id) {
+            toolById.set(blk.id, entry);
+          }
         }
       }
-    } else if (evt.type === "user" && Array.isArray(evt.message?.content)) {
-      for (const blk of evt.message.content) {
-        if (blk.type === "tool_result") {
-          const last = toolTrace[toolTrace.length - 1];
-          if (last && !last.outputPreview) {
-            const rawOut =
-              typeof blk.content === "string"
-                ? blk.content
-                : JSON.stringify(blk.content ?? "");
-            last.outputPreview = rawOut.slice(0, 400);
-            last.isError = Boolean(blk.is_error);
-          }
+    } else if (evt.type === "user" && Array.isArray(msg?.content)) {
+      for (const blkRaw of msg.content) {
+        const blk = asRecord(blkRaw);
+        if (!blk || blk.type !== "tool_result") continue;
+        const toolUseId = typeof blk.tool_use_id === "string" ? blk.tool_use_id : "";
+        const target =
+          (toolUseId ? toolById.get(toolUseId) : undefined) ??
+          [...toolTrace].reverse().find((t) => !t.outputPreview);
+        if (target && !target.outputPreview) {
+          const rawOut =
+            typeof blk.content === "string"
+              ? blk.content
+              : JSON.stringify(blk.content ?? "");
+          target.outputPreview = rawOut.slice(0, 400);
+          target.isError = Boolean(blk.is_error);
         }
       }
     } else if (evt.type === "result" || "result" in evt) {
@@ -104,10 +129,11 @@ export function parseClaudeCodeJsonOutput(rawStdout: string): {
             ? evt.result
             : String(evt.error || "claude_code returned error result");
       }
-      if (evt.usage) {
-        usage.inputTokens = Number(evt.usage.input_tokens || 0);
-        usage.outputTokens = Number(evt.usage.output_tokens || 0);
-        usage.cacheReadTokens = Number(evt.usage.cache_read_input_tokens || 0);
+      const u = asRecord(evt.usage);
+      if (u) {
+        usage.inputTokens = Number(u.input_tokens || 0);
+        usage.outputTokens = Number(u.output_tokens || 0);
+        usage.cacheReadTokens = Number(u.cache_read_input_tokens || 0);
         usage.totalTokens = usage.inputTokens + usage.outputTokens;
       }
     }
@@ -185,7 +211,8 @@ export class ClaudeCodeHarness implements AgentHarness {
 
     const startedAt = Date.now();
     const prompt = renderPromptFromContext(ctx.systemPrompt, ctx.messages);
-    const args = buildClaudeCodeArgs(ctx, prompt, {
+    // Pass prompt via stdin to avoid Linux MAX_ARG_STRLEN (128 KB) E2BIG crashes on large contexts
+    const args = buildClaudeCodeArgs(ctx, undefined, {
       dangerouslySkipPermissions: this.dangerouslySkipPermissions,
     });
     const hardTimeoutMs = ctx.budgets.hardTimeoutMs || 1_800_000;
@@ -195,24 +222,38 @@ export class ClaudeCodeHarness implements AgentHarness {
       const child = this.spawnImpl(this.binaryPath, args, {
         cwd: ctx.workspaceRoot,
         detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["pipe", "pipe", "pipe"],
         env: {
           ...process.env,
           NO_COLOR: "1",
         },
       });
 
+      if (child.stdin) {
+        child.stdin.on("error", () => {
+          // ignore EPIPE if child exits before consuming stdin
+        });
+        child.stdin.end(prompt, "utf8");
+      }
+
       let stdoutText = "";
+      let stdoutTruncated = false;
       let stderrText = "";
       let timedOut = false;
       let aborted = false;
+      let cancelKillTimer: (() => void) | undefined;
+
+      const triggerKill = () => {
+        cancelKillTimer?.();
+        cancelKillTimer = killProcessGroup(child.pid);
+      };
 
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
       const resetIdle = () => {
         if (idleTimer) clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
           timedOut = true;
-          killProcessGroup(child.pid);
+          triggerKill();
         }, idleTimeoutMs);
         idleTimer.unref?.();
       };
@@ -220,19 +261,25 @@ export class ClaudeCodeHarness implements AgentHarness {
 
       const hardTimer = setTimeout(() => {
         timedOut = true;
-        killProcessGroup(child.pid);
+        triggerKill();
       }, hardTimeoutMs);
       hardTimer.unref?.();
 
       const onAbort = () => {
         aborted = true;
-        killProcessGroup(child.pid);
+        triggerKill();
       };
       ctx.signal.addEventListener("abort", onAbort, { once: true });
 
       child.stdout?.on("data", (chunk: Buffer) => {
         resetIdle();
-        stdoutText += chunk.toString("utf8");
+        const textChunk = chunk.toString("utf8");
+        if (stdoutText.length + textChunk.length <= MAX_CLI_STDOUT_CHARS) {
+          stdoutText += textChunk;
+        } else {
+          stdoutTruncated = true;
+          stdoutText = (stdoutText + textChunk).slice(-MAX_CLI_STDOUT_CHARS);
+        }
       });
 
       child.stderr?.on("data", (chunk: Buffer) => {
@@ -244,6 +291,7 @@ export class ClaudeCodeHarness implements AgentHarness {
       child.on("error", (err) => {
         clearTimeout(hardTimer);
         if (idleTimer) clearTimeout(idleTimer);
+        cancelKillTimer?.();
         ctx.signal.removeEventListener("abort", onAbort);
         reject(err);
       });
@@ -251,6 +299,7 @@ export class ClaudeCodeHarness implements AgentHarness {
       child.on("close", (code) => {
         clearTimeout(hardTimer);
         if (idleTimer) clearTimeout(idleTimer);
+        cancelKillTimer?.();
         ctx.signal.removeEventListener("abort", onAbort);
 
         if (aborted || ctx.signal.aborted) {
@@ -270,6 +319,10 @@ export class ClaudeCodeHarness implements AgentHarness {
         }
 
         const parsed = parseClaudeCodeJsonOutput(stdoutText);
+        if (stdoutTruncated && !parsed.text) {
+          reject(new Error("claude_code stdout exceeded 16MB buffer limit"));
+          return;
+        }
         for (const entry of parsed.toolTrace) {
           ctx.onToolTrace?.(entry);
         }

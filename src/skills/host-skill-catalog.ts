@@ -53,6 +53,13 @@ export class HostSkillCatalog {
     if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
       return null;
     }
+    const realTarget = fs.realpathSync(target);
+    if (
+      !realTarget.startsWith(meta.realPath + path.sep) &&
+      realTarget !== meta.realPath
+    ) {
+      throw new Error(`Symlink escape denied for skill ${name}: ${subPath}`);
+    }
 
     const buf = fs.readFileSync(target);
     const truncated = buf.byteLength > this.maxFileBytes;
@@ -161,7 +168,7 @@ function parseFrontmatter(
   let name = fallbackName;
   let description = "";
   const match = text.match(/^---\s*\n([\s\S]*?)\n---/);
-  if (match) {
+  if (match?.[1]) {
     const fm = match[1];
     const nameMatch = fm.match(/^name:\s*["']?([^\n"']+)["']?/m);
     const descMatch = fm.match(/^description:\s*["']?([^\n"']+)["']?/m);

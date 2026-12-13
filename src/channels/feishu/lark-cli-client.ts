@@ -3,9 +3,22 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { RoleName, RuntimeConfig } from "../../config/schema.js";
+import type { Semaphore } from "../../runtime/semaphore.js";
 import type { SqliteStore } from "../../store/sqlite-store.js";
 
 const execFileAsync = promisify(execFile);
+const CACHE_TTL_MS = 30 * 60 * 1000;
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+function asRecord(val: unknown): Record<string, unknown> | null {
+  return val && typeof val === "object" && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : null;
+}
 
 export type DocFormat = "xml" | "markdown";
 export type TaskDocType = "research" | "spec" | "acceptance";
@@ -88,24 +101,45 @@ async function defaultLarkCliRunner(
       maxBuffer: 8 * 1024 * 1024,
     });
     return { stdout, stderr, exitCode: 0 };
-  } catch (err: any) {
+  } catch (err: unknown) {
+    const e = asRecord(err);
     return {
-      stdout: String(err?.stdout ?? ""),
-      stderr: String(err?.stderr ?? err?.message ?? ""),
-      exitCode: Number(err?.code ?? 1),
+      stdout: String(e?.stdout ?? ""),
+      stderr: String(e?.stderr ?? (err instanceof Error ? err.message : "")),
+      exitCode: Number(e?.code ?? 1),
     };
   }
 }
 
 export class LarkCliClient {
-  private readonly monthFolderCache = new Map<string, string>();
-  private readonly feedGroupIdCache = new Map<string, string>();
+  private readonly monthFolderCache = new Map<string, CacheEntry<string>>();
+  private readonly feedGroupIdCache = new Map<string, CacheEntry<string>>();
+  private readonly runner: CliRunner;
 
   constructor(
     private readonly config: RuntimeConfig,
     private readonly store: SqliteStore,
-    private readonly runner: CliRunner = defaultLarkCliRunner,
-  ) {}
+    rawRunner: CliRunner = defaultLarkCliRunner,
+    cliSemaphore?: Semaphore,
+  ) {
+    this.runner = cliSemaphore
+      ? (args, cwd) => cliSemaphore.run(() => rawRunner(args, cwd))
+      : rawRunner;
+  }
+
+  private getCached(map: Map<string, CacheEntry<string>>, key: string): string | undefined {
+    const entry = map.get(key);
+    if (!entry) return undefined;
+    if (Date.now() > entry.expiresAt) {
+      map.delete(key);
+      return undefined;
+    }
+    return entry.value;
+  }
+
+  private setCached(map: Map<string, CacheEntry<string>>, key: string, value: string): void {
+    map.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
+  }
 
   private profileArgs(role: RoleName): string[] {
     const profile = this.config.feishu.bots[role]?.lark_cli_profile;
@@ -126,12 +160,13 @@ export class LarkCliClient {
 
     const ym = deriveTaskYearMonth(opts?.runId, opts?.now ?? new Date());
     const cacheKey = `${rootFolder}/${ym}`;
-    if (this.monthFolderCache.has(cacheKey)) {
-      return this.monthFolderCache.get(cacheKey);
+    const cachedMonth = this.getCached(this.monthFolderCache, cacheKey);
+    if (cachedMonth) {
+      return cachedMonth;
     }
 
     const tasksCacheKey = `${rootFolder}/10-任务`;
-    let tasksFolder = this.monthFolderCache.get(tasksCacheKey);
+    let tasksFolder = this.getCached(this.monthFolderCache, tasksCacheKey);
     if (!tasksFolder) {
       tasksFolder = await this.findOrCreateSubfolder(
         role,
@@ -140,7 +175,7 @@ export class LarkCliClient {
         cwd,
       );
       if (tasksFolder) {
-        this.monthFolderCache.set(tasksCacheKey, tasksFolder);
+        this.setCached(this.monthFolderCache, tasksCacheKey, tasksFolder);
       }
     }
     if (!tasksFolder) return rootFolder;
@@ -152,7 +187,7 @@ export class LarkCliClient {
       cwd,
     );
     const resolved = monthFolder || tasksFolder;
-    this.monthFolderCache.set(cacheKey, resolved);
+    this.setCached(this.monthFolderCache, cacheKey, resolved);
     return resolved;
   }
 
@@ -195,18 +230,22 @@ export class LarkCliClient {
         );
         if (listRes.exitCode !== 0) break;
         try {
-          const parsed = JSON.parse(listRes.stdout);
-          const files: any[] = parsed?.data?.files || parsed?.files || [];
-          const hit = files.find(
-            (f) => f && f.type === "folder" && String(f.name || "").trim() === name,
-          );
-          if (hit?.token) {
-            return String(hit.token);
+          const parsed = asRecord(JSON.parse(listRes.stdout));
+          const dataObj = asRecord(parsed?.data);
+          const filesRaw = dataObj?.files ?? parsed?.files;
+          const files = Array.isArray(filesRaw) ? filesRaw : [];
+          const hit = files.find((f) => {
+            const rec = asRecord(f);
+            return Boolean(rec && rec.type === "folder" && String(rec.name || "").trim() === name);
+          });
+          const hitRec = asRecord(hit);
+          if (hitRec?.token) {
+            return String(hitRec.token);
           }
-          if (!parsed?.data?.has_more || !parsed?.data?.next_page_token) {
-            return undefined;
+          if (!dataObj?.has_more || !dataObj?.next_page_token) {
+            break;
           }
-          pageToken = String(parsed.data.next_page_token);
+          pageToken = String(dataObj.next_page_token);
         } catch {
           break;
         }
@@ -578,19 +617,22 @@ export class LarkCliClient {
     );
     if (res.exitCode !== 0) return [];
     try {
-      const parsed = JSON.parse(res.stdout);
-      const items =
-        parsed?.data?.items || parsed?.items || (Array.isArray(parsed) ? parsed : []);
+      const parsedRaw: unknown = JSON.parse(res.stdout);
+      const parsed = asRecord(parsedRaw);
+      const dataObj = asRecord(parsed?.data);
+      const itemsRaw = dataObj?.items ?? parsed?.items ?? (Array.isArray(parsedRaw) ? parsedRaw : []);
+      const items = Array.isArray(itemsRaw) ? itemsRaw : [];
       return items
-        .filter((it: any) => !it.is_solved)
-        .map((it: any) => ({
+        .map((raw) => asRecord(raw))
+        .filter((it): it is Record<string, unknown> => Boolean(it && !it.is_solved))
+        .map((it): FeishuDocComment => ({
           commentId: String(it.comment_id || it.id || ""),
           userId: String(it.user_id || it.sender_id || ""),
           text: extractCommentText(it),
           isSolved: Boolean(it.is_solved),
           createTime: it.create_time ? String(it.create_time) : undefined,
         }))
-        .filter((c: FeishuDocComment) => Boolean(c.commentId && c.text));
+        .filter((c) => Boolean(c.commentId && c.text));
     } catch {
       return [];
     }
@@ -674,8 +716,9 @@ export class LarkCliClient {
   ): Promise<string | null> {
     const target = labelName.trim();
     if (!target) return null;
-    if (!forceRefresh && this.feedGroupIdCache.has(target)) {
-      return this.feedGroupIdCache.get(target)!;
+    if (!forceRefresh) {
+      const cachedId = this.getCached(this.feedGroupIdCache, target);
+      if (cachedId) return cachedId;
     }
 
     const res = await this.runner(
@@ -683,29 +726,34 @@ export class LarkCliClient {
       cwd,
     );
     if (res.exitCode !== 0) {
+      this.feedGroupIdCache.delete(target);
       return null;
     }
 
     try {
-      const parsed = JSON.parse(res.stdout);
-      const groups: any[] =
-        parsed?.data?.groups || parsed?.groups || (Array.isArray(parsed) ? parsed : []);
+      const parsedRaw: unknown = JSON.parse(res.stdout);
+      const parsed = asRecord(parsedRaw);
+      const dataObj = asRecord(parsed?.data);
+      const groupsRaw =
+        dataObj?.groups ?? parsed?.groups ?? (Array.isArray(parsedRaw) ? parsedRaw : []);
+      const groups = Array.isArray(groupsRaw) ? groupsRaw : [];
 
       const normalize = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
       const targetNorm = normalize(target);
 
       let matchedId: string | null = null;
-      for (const g of groups) {
+      for (const gRaw of groups) {
+        const g = asRecord(gRaw);
         const name = String(g?.name || "").trim();
         const gid = String(g?.group_id || g?.feed_group_id || "").trim();
         if (!name || !gid) continue;
-        this.feedGroupIdCache.set(name, gid);
+        this.setCached(this.feedGroupIdCache, name, gid);
         if (name === target || normalize(name) === targetNorm) {
           matchedId = gid;
         }
       }
       if (matchedId) {
-        this.feedGroupIdCache.set(target, matchedId);
+        this.setCached(this.feedGroupIdCache, target, matchedId);
       }
       return matchedId;
     } catch {
@@ -883,14 +931,21 @@ export class LarkCliClient {
   }
 }
 
-function extractCommentText(item: any): string {
+function extractCommentText(item: Record<string, unknown>): string {
   if (typeof item.text === "string") return item.text.trim();
-  const replies = item?.reply_list?.replies;
-  if (Array.isArray(replies) && replies.length > 0) {
-    const elements = replies[0]?.content?.elements;
-    if (Array.isArray(elements)) {
+  const replyList = asRecord(item.reply_list);
+  const replies = Array.isArray(replyList?.replies) ? replyList.replies : [];
+  if (replies.length > 0) {
+    const first = asRecord(replies[0]);
+    const content = asRecord(first?.content);
+    const elements = Array.isArray(content?.elements) ? content.elements : [];
+    if (elements.length > 0) {
       return elements
-        .map((el: any) => el?.text_run?.text || el?.text || "")
+        .map((elRaw) => {
+          const el = asRecord(elRaw);
+          const textRun = asRecord(el?.text_run);
+          return String(textRun?.text ?? el?.text ?? "");
+        })
         .join("")
         .trim();
     }
@@ -900,13 +955,22 @@ function extractCommentText(item: any): string {
 
 function extractJsonField(raw: string, keys: string[]): string | null {
   try {
-    const parsed = JSON.parse(raw);
-    const search = (obj: any): string | null => {
+    const parsed: unknown = JSON.parse(raw);
+    const search = (obj: unknown): string | null => {
       if (!obj || typeof obj !== "object") return null;
-      for (const k of keys) {
-        if (typeof obj[k] === "string" && obj[k].trim()) return obj[k].trim();
+      if (Array.isArray(obj)) {
+        for (const item of obj) {
+          const hit = search(item);
+          if (hit) return hit;
+        }
+        return null;
       }
-      for (const val of Object.values(obj)) {
+      const rec = obj as Record<string, unknown>;
+      for (const k of keys) {
+        const val = rec[k];
+        if (typeof val === "string" && val.trim()) return val.trim();
+      }
+      for (const val of Object.values(rec)) {
         const hit = search(val);
         if (hit) return hit;
       }

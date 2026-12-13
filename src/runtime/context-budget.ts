@@ -1,4 +1,4 @@
-import type { ChatMessage, ContentPart } from "../backends/types.js";
+import type { ChatMessage, ContentPart } from "./model-types.js";
 
 /**
  * Conservative token estimator (~3.2 chars/token for mixed Chinese + English + code).
@@ -66,18 +66,21 @@ export function trimConversationHistory(
 
   // Always preserve message 0 (initial task / intent contract) and pinned items.
   for (let i = 0; i < messages.length; i += 1) {
-    if (i === 0 || messages[i].pinned) {
+    const msg = messages[i];
+    if (!msg) continue;
+    if (i === 0 || msg.pinned) {
       keep.add(i);
-      used += costs[i];
+      used += costs[i] ?? 0;
     }
   }
 
   // Fill from most recent backwards.
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     if (keep.has(i)) continue;
-    if (used + costs[i] <= available) {
+    const cost = costs[i] ?? 0;
+    if (used + cost <= available) {
       keep.add(i);
-      used += costs[i];
+      used += cost;
     }
   }
 
@@ -86,8 +89,10 @@ export function trimConversationHistory(
   let omissionInserted = false;
 
   for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i];
+    if (!msg) continue;
     if (keep.has(i)) {
-      kept.push(messages[i]);
+      kept.push(msg);
     } else {
       droppedCount += 1;
       if (!omissionInserted) {

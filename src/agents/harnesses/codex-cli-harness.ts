@@ -16,9 +16,17 @@ export interface CodexCliHarnessOptions {
   extraArgs?: string[];
 }
 
+const MAX_CODEX_LINE_BUF_CHARS = 16 * 1024 * 1024;
+
+function asRecord(val: unknown): Record<string, unknown> | null {
+  return val && typeof val === "object" && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : null;
+}
+
 export function buildCodexExecArgs(
   ctx: HarnessExecutionContext,
-  prompt: string,
+  prompt?: string,
   extraArgs: readonly string[] = [],
 ): string[] {
   const args: string[] = ["exec", "--json", "-C", ctx.workspaceRoot];
@@ -37,8 +45,120 @@ export function buildCodexExecArgs(
     args.push(...extraArgs);
   }
 
-  args.push(prompt);
+  // "-" instructs codex exec to read prompt from stdin (avoids Linux E2BIG)
+  args.push(prompt || "-");
   return args;
+}
+
+interface CodexStreamAccumulator {
+  usage: TokenUsage;
+  toolTrace: ToolTraceEntry[];
+  textParts: string[];
+  rawFallbackParts: string[];
+  harnessSessionId?: string;
+  errorMessage?: string;
+  parsedJsonEvents: number;
+}
+
+function createCodexAccumulator(): CodexStreamAccumulator {
+  return {
+    usage: {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      totalTokens: 0,
+    },
+    toolTrace: [],
+    textParts: [],
+    rawFallbackParts: [],
+    parsedJsonEvents: 0,
+  };
+}
+
+function consumeCodexLine(
+  acc: CodexStreamAccumulator,
+  line: string,
+  onToolTrace?: (entry: ToolTraceEntry) => void,
+  onTextDelta?: (delta: string) => void,
+): void {
+  const l = line.trim();
+  if (!l) return;
+  if (!l.startsWith("{")) {
+    if (acc.rawFallbackParts.length < 200) {
+      acc.rawFallbackParts.push(l);
+    }
+    return;
+  }
+
+  let parsedRaw: unknown;
+  try {
+    parsedRaw = JSON.parse(l);
+  } catch {
+    return;
+  }
+  const evt = asRecord(parsedRaw);
+  if (!evt) return;
+  acc.parsedJsonEvents += 1;
+
+  if (evt.thread_id) {
+    acc.harnessSessionId = String(evt.thread_id);
+  }
+
+  const item = asRecord(evt.item);
+  if (evt.type === "item.completed" && item) {
+    if (
+      (item.type === "agent_message" || item.type === "message") &&
+      typeof item.text === "string"
+    ) {
+      acc.textParts.push(item.text);
+      onTextDelta?.(item.text);
+    } else if (item.type === "command_execution") {
+      const entry: ToolTraceEntry = {
+        tool: "command_execution",
+        input: { command: item.command },
+        outputPreview: String(item.aggregated_output ?? "").slice(0, 400),
+        isError:
+          typeof item.exit_code === "number"
+            ? item.exit_code !== 0
+            : item.status === "failed",
+        timestamp: new Date().toISOString(),
+      };
+      acc.toolTrace.push(entry);
+      onToolTrace?.(entry);
+    } else if (item.type === "mcp_tool_call") {
+      const entry: ToolTraceEntry = {
+        tool: String(item.tool || item.name || "mcp_tool_call"),
+        input: item.arguments ?? item.input,
+        outputPreview: String(item.result ?? item.output ?? "").slice(0, 400),
+        isError: Boolean(item.error || item.status === "failed"),
+        timestamp: new Date().toISOString(),
+      };
+      acc.toolTrace.push(entry);
+      onToolTrace?.(entry);
+    } else if (item.type === "file_change") {
+      const entry: ToolTraceEntry = {
+        tool: "file_change",
+        input: item.changes ?? item.path,
+        outputPreview: String(item.status ?? "applied").slice(0, 400),
+        isError: item.status === "failed",
+        timestamp: new Date().toISOString(),
+      };
+      acc.toolTrace.push(entry);
+      onToolTrace?.(entry);
+    }
+  } else if (evt.type === "turn.completed") {
+    const u = asRecord(evt.usage);
+    if (u) {
+      acc.usage.inputTokens += Number(u.input_tokens || 0);
+      acc.usage.cacheReadTokens =
+        (acc.usage.cacheReadTokens ?? 0) + Number(u.cached_input_tokens || 0);
+      acc.usage.outputTokens += Number(u.output_tokens || 0);
+      acc.usage.totalTokens = acc.usage.inputTokens + acc.usage.outputTokens;
+    }
+  } else if (evt.type === "turn.failed" || evt.type === "error") {
+    const errObj = asRecord(evt.error);
+    acc.errorMessage = String(errObj?.message || evt.message || "codex exec failed");
+  }
 }
 
 export function parseCodexExecOutput(rawStdout: string): {
@@ -48,90 +168,31 @@ export function parseCodexExecOutput(rawStdout: string): {
   usage: TokenUsage;
   errorMessage?: string;
 } {
-  const usage: TokenUsage = {
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    totalTokens: 0,
-  };
-  const toolTrace: ToolTraceEntry[] = [];
-  const textParts: string[] = [];
-  let harnessSessionId: string | undefined;
-  let errorMessage: string | undefined;
-  let parsedJsonEvents = 0;
-
+  const acc = createCodexAccumulator();
   const trimmed = rawStdout.trim();
   if (!trimmed) {
-    return { text: "", harnessSessionId, toolTrace, usage };
+    return {
+      text: "",
+      harnessSessionId: acc.harnessSessionId,
+      toolTrace: acc.toolTrace,
+      usage: acc.usage,
+    };
   }
-
   for (const line of trimmed.split("\n")) {
-    const l = line.trim();
-    if (!l.startsWith("{")) continue;
-    let evt: any;
-    try {
-      evt = JSON.parse(l);
-    } catch {
-      continue;
-    }
-    parsedJsonEvents += 1;
-
-    if (evt.thread_id) {
-      harnessSessionId = String(evt.thread_id);
-    }
-
-    if (evt.type === "item.completed" && evt.item) {
-      const item = evt.item;
-      if (
-        (item.type === "agent_message" || item.type === "message") &&
-        typeof item.text === "string"
-      ) {
-        textParts.push(item.text);
-      } else if (item.type === "command_execution") {
-        toolTrace.push({
-          tool: "command_execution",
-          input: { command: item.command },
-          outputPreview: String(item.aggregated_output ?? "").slice(0, 400),
-          isError:
-            typeof item.exit_code === "number"
-              ? item.exit_code !== 0
-              : item.status === "failed",
-          timestamp: new Date().toISOString(),
-        });
-      } else if (item.type === "mcp_tool_call") {
-        toolTrace.push({
-          tool: String(item.tool || item.name || "mcp_tool_call"),
-          input: item.arguments ?? item.input,
-          outputPreview: String(item.result ?? item.output ?? "").slice(0, 400),
-          isError: Boolean(item.error || item.status === "failed"),
-          timestamp: new Date().toISOString(),
-        });
-      } else if (item.type === "file_change") {
-        toolTrace.push({
-          tool: "file_change",
-          input: item.changes ?? item.path,
-          outputPreview: String(item.status ?? "applied").slice(0, 400),
-          isError: item.status === "failed",
-          timestamp: new Date().toISOString(),
-        });
-      }
-    } else if (evt.type === "turn.completed" && evt.usage) {
-      usage.inputTokens += Number(evt.usage.input_tokens || 0);
-      usage.cacheReadTokens =
-        (usage.cacheReadTokens ?? 0) + Number(evt.usage.cached_input_tokens || 0);
-      usage.outputTokens += Number(evt.usage.output_tokens || 0);
-      usage.totalTokens = usage.inputTokens + usage.outputTokens;
-    } else if (evt.type === "turn.failed" || evt.type === "error") {
-      errorMessage = String(evt.error?.message || evt.message || "codex exec failed");
-    }
+    consumeCodexLine(acc, line);
   }
-
   const text =
-    parsedJsonEvents > 0
-      ? textParts.join("\n").trim()
+    acc.parsedJsonEvents > 0
+      ? acc.textParts.join("\n").trim()
       : trimmed;
 
-  return { text, harnessSessionId, toolTrace, usage, errorMessage };
+  return {
+    text,
+    harnessSessionId: acc.harnessSessionId,
+    toolTrace: acc.toolTrace,
+    usage: acc.usage,
+    errorMessage: acc.errorMessage,
+  };
 }
 
 /**
@@ -167,7 +228,7 @@ export class CodexCliHarness implements AgentHarness {
 
     const startedAt = Date.now();
     const prompt = renderPromptFromContext(ctx.systemPrompt, ctx.messages);
-    const args = buildCodexExecArgs(ctx, prompt, this.extraArgs);
+    const args = buildCodexExecArgs(ctx, "-", this.extraArgs);
     const hardTimeoutMs = ctx.budgets.hardTimeoutMs || 1_800_000;
     const idleTimeoutMs = ctx.budgets.idleTimeoutMs || 300_000;
 
@@ -175,24 +236,38 @@ export class CodexCliHarness implements AgentHarness {
       const child = this.spawnImpl(this.binaryPath, args, {
         cwd: ctx.workspaceRoot,
         detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["pipe", "pipe", "pipe"],
         env: {
           ...process.env,
           NO_COLOR: "1",
         },
       });
 
-      let stdoutText = "";
+      if (child.stdin) {
+        child.stdin.on("error", () => {
+          // ignore EPIPE if child exits early
+        });
+        child.stdin.end(prompt, "utf8");
+      }
+
+      const acc = createCodexAccumulator();
+      let stdoutBuf = "";
       let stderrText = "";
       let timedOut = false;
       let aborted = false;
+      let cancelKillTimer: (() => void) | undefined;
+
+      const triggerKill = () => {
+        cancelKillTimer?.();
+        cancelKillTimer = killProcessGroup(child.pid);
+      };
 
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
       const resetIdle = () => {
         if (idleTimer) clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
           timedOut = true;
-          killProcessGroup(child.pid);
+          triggerKill();
         }, idleTimeoutMs);
         idleTimer.unref?.();
       };
@@ -200,19 +275,27 @@ export class CodexCliHarness implements AgentHarness {
 
       const hardTimer = setTimeout(() => {
         timedOut = true;
-        killProcessGroup(child.pid);
+        triggerKill();
       }, hardTimeoutMs);
       hardTimer.unref?.();
 
       const onAbort = () => {
         aborted = true;
-        killProcessGroup(child.pid);
+        triggerKill();
       };
       ctx.signal.addEventListener("abort", onAbort, { once: true });
 
       child.stdout?.on("data", (chunk: Buffer) => {
         resetIdle();
-        stdoutText += chunk.toString("utf8");
+        stdoutBuf += chunk.toString("utf8");
+        let idx: number;
+        while ((idx = stdoutBuf.indexOf("\n")) !== -1) {
+          consumeCodexLine(acc, stdoutBuf.slice(0, idx), ctx.onToolTrace, ctx.onTextDelta);
+          stdoutBuf = stdoutBuf.slice(idx + 1);
+        }
+        if (stdoutBuf.length > MAX_CODEX_LINE_BUF_CHARS) {
+          stdoutBuf = stdoutBuf.slice(-MAX_CODEX_LINE_BUF_CHARS);
+        }
       });
 
       child.stderr?.on("data", (chunk: Buffer) => {
@@ -224,6 +307,7 @@ export class CodexCliHarness implements AgentHarness {
       child.on("error", (err) => {
         clearTimeout(hardTimer);
         if (idleTimer) clearTimeout(idleTimer);
+        cancelKillTimer?.();
         ctx.signal.removeEventListener("abort", onAbort);
         reject(err);
       });
@@ -231,7 +315,12 @@ export class CodexCliHarness implements AgentHarness {
       child.on("close", (code) => {
         clearTimeout(hardTimer);
         if (idleTimer) clearTimeout(idleTimer);
+        cancelKillTimer?.();
         ctx.signal.removeEventListener("abort", onAbort);
+
+        if (stdoutBuf.trim()) {
+          consumeCodexLine(acc, stdoutBuf, ctx.onToolTrace, ctx.onTextDelta);
+        }
 
         if (aborted || ctx.signal.aborted) {
           reject(
@@ -249,20 +338,17 @@ export class CodexCliHarness implements AgentHarness {
           return;
         }
 
-        const parsed = parseCodexExecOutput(stdoutText);
-        for (const entry of parsed.toolTrace) {
-          ctx.onToolTrace?.(entry);
-        }
-        if (parsed.text) {
-          ctx.onTextDelta?.(parsed.text);
-        }
+        const text =
+          acc.parsedJsonEvents > 0
+            ? acc.textParts.join("\n").trim()
+            : acc.rawFallbackParts.join("\n").trim();
 
-        if (parsed.errorMessage && !parsed.text) {
-          reject(new Error(`codex_cli error: ${parsed.errorMessage}`));
+        if (acc.errorMessage && !text) {
+          reject(new Error(`codex_cli error: ${acc.errorMessage}`));
           return;
         }
 
-        if (code !== 0 && !parsed.text) {
+        if (code !== 0 && !text) {
           reject(
             new Error(
               `codex_cli exited with code ${code}: ${stderrText.trim().slice(0, 500)}`,
@@ -272,15 +358,15 @@ export class CodexCliHarness implements AgentHarness {
         }
 
         resolve({
-          text: parsed.text,
+          text,
           harness: "codex_cli",
           model: ctx.model || "codex-default",
           finishReason: code === 0 ? "stop" : "error",
-          toolTrace: parsed.toolTrace,
-          usage: parsed.usage,
+          toolTrace: acc.toolTrace,
+          usage: acc.usage,
           durationMs: Date.now() - startedAt,
           sessionId: ctx.sessionId,
-          harnessSessionId: parsed.harnessSessionId,
+          harnessSessionId: acc.harnessSessionId,
         });
       });
     });

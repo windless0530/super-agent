@@ -79,6 +79,8 @@ export interface RuntimeConfig {
     workspace_root: string;
     assets_dir: string;
     memory_limit_mb: number;
+    api_token_file?: string;
+    allow_replay?: boolean;
   };
   concurrency: {
     max_concurrent_workflows: number;

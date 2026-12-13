@@ -11,7 +11,11 @@ import {
   type HarnessExecutionResult,
 } from "../../src/agents/index.js";
 import { loadRuntimeConfig } from "../../src/config/loader.js";
-import { createSuperAgentApp } from "../../src/index.js";
+import {
+  createSuperAgentApp,
+  createWebApp,
+  createWorkerApp,
+} from "../../src/index.js";
 
 test("E2E HTTP Server: dashboard, SVG asset fallback, skills API, workflows, replay, decision, and arbitrations", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-e2e-"));
@@ -262,6 +266,128 @@ test("E2E Agent Control API: GET /api/agents reflects live busy/usage and POST /
     assert.equal(finalSnap.agent.failedRuns, 2);
   } finally {
     await app.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("E2E Decoupled Web/Worker mode: SQLite IPC telemetry, command dispatch, and Web restart without interrupting Worker", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-decoupled-e2e-"));
+  const dbPath = path.join(tmp, "shared.db");
+  const wsRoot = path.join(tmp, "ws");
+  fs.mkdirSync(wsRoot, { recursive: true });
+
+  const makeCfg = () => {
+    const cfg = loadRuntimeConfig();
+    cfg.server.host = "127.0.0.1";
+    cfg.server.port = 0;
+    cfg.server.db_path = dbPath;
+    cfg.server.workspace_root = wsRoot;
+    cfg.models.default_harness = "builtin_loop";
+    delete cfg.models.roles.developer.harness;
+    return cfg;
+  };
+
+  let sessionCompleted = false;
+  const holdHarness: AgentHarness = {
+    kind: "builtin_loop",
+    async execute(ctx: HarnessExecutionContext): Promise<HarnessExecutionResult> {
+      return new Promise((resolve, reject) => {
+        const onAbort = () => reject(new AgentAbortError(`aborted:${ctx.sessionId}`));
+        ctx.signal.addEventListener("abort", onAbort, { once: true });
+        setTimeout(() => {
+          ctx.signal.removeEventListener("abort", onAbort);
+          sessionCompleted = true;
+          resolve({
+            text: "WORKER_STILL_ALIVE",
+            harness: "builtin_loop",
+            model: ctx.model,
+            finishReason: "stop",
+            toolTrace: [],
+            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+            durationMs: 250,
+            sessionId: ctx.sessionId,
+          });
+        }, 400);
+      });
+    },
+  };
+
+  const worker = createWorkerApp(makeCfg(), {
+    enableFeishu: false,
+    enableCommentPolling: false,
+    harnesses: new HarnessRegistry().register(holdHarness),
+    heartbeatIntervalMs: 100,
+    commandPollIntervalMs: 50,
+  });
+  let web = createWebApp(makeCfg());
+
+  try {
+    await worker.start();
+    let bound = await web.start();
+    let baseUrl = `http://${bound.host}:${bound.port}${web.config.server.base_path}`;
+
+    // Create a run directly in shared SQLite
+    const run = worker.feishuChannel.createRunAndBindThread({
+      prompt: "解耦验证任务",
+      kind: "research",
+    });
+    worker.store.updateWorkflowRun(run.run_id, {
+      status: "调研待验收",
+      phase: "research_awaiting_acceptance",
+    });
+
+    // Start an active agent session on Worker
+    const activeRun = worker.agentRegistry.getByRole("planner").run({
+      sessionId: "worker-live-sess",
+      systemPrompt: "sys",
+      messages: [{ role: "user", content: "stay alive across web restart" }],
+      workspaceDir: wsRoot,
+    });
+
+    // Wait briefly for Worker heartbeat to publish busy state into SQLite
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Web reads live Worker telemetry via SQLite
+    const health = (await fetch(`${baseUrl}/healthz`).then((r) => r.json())) as Record<string, unknown>;
+    assert.equal(health.mode, "web");
+    assert.equal(health.workerOnline, true);
+
+    const agentsBefore = (await fetch(`${baseUrl}/api/agents`).then((r) => r.json())) as {
+      workerOnline: boolean;
+      agents: Array<{ role: string; status: string; activeSessionCount: number }>;
+    };
+    assert.equal(agentsBefore.workerOnline, true);
+    const busyPlanner = agentsBefore.agents.find((a) => a.role === "planner");
+    assert.equal(busyPlanner?.status, "busy");
+    assert.equal(busyPlanner?.activeSessionCount, 1);
+
+    // RESTART Web server completely while Worker session is running!
+    await web.stop();
+    web = createWebApp(makeCfg());
+    bound = await web.start();
+    baseUrl = `http://${bound.host}:${bound.port}${web.config.server.base_path}`;
+
+    // Worker session must survive Web restart and complete cleanly!
+    const activeRes = await activeRun;
+    assert.equal(activeRes.text, "WORKER_STILL_ALIVE");
+    assert.equal(sessionCompleted, true);
+
+    // Web sends stage decision -> Worker executes via SQLite control_commands
+    const decRes = await fetch(
+      `${baseUrl}/api/dashboard/projects/${encodeURIComponent(run.run_id)}/decision`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ decision: "approve", decidedBy: "web_owner" }),
+      },
+    );
+    assert.equal(decRes.status, 200);
+    const decJson = (await decRes.json()) as { ok: boolean; project: { status: string } };
+    assert.equal(decJson.ok, true);
+    assert.equal(decJson.project.status, "调研成功");
+  } finally {
+    await web.stop();
+    await worker.stop();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

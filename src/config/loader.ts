@@ -42,6 +42,9 @@ export function loadRuntimeConfig(
   parsed.server.db_path = expandHome(parsed.server.db_path);
   parsed.server.workspace_root = expandHome(parsed.server.workspace_root);
   parsed.server.base_path = normalizeBasePath(parsed.server.base_path || "");
+  if (parsed.server.api_token_file) {
+    parsed.server.api_token_file = expandHome(parsed.server.api_token_file);
+  }
   parsed.feishu.credentials_file = expandHome(parsed.feishu.credentials_file);
   parsed.skills.host_skill_dirs = (parsed.skills.host_skill_dirs || []).map(
     (d) => (d.startsWith(".") ? path.resolve(process.cwd(), d) : expandHome(d)),
@@ -81,24 +84,38 @@ export function loadFeishuBotCredentials(
   }
 
   const raw = fs.readFileSync(credPath, "utf8");
-  const parsed = JSON.parse(raw) as Record<string, any>;
+  const parsedRaw: unknown = JSON.parse(raw);
+  const parsed: Record<string, unknown> =
+    parsedRaw && typeof parsedRaw === "object" && !Array.isArray(parsedRaw)
+      ? (parsedRaw as Record<string, unknown>)
+      : {};
 
   // Support either { roles: { commander: { app_id, app_secret } } }
   // or { commander: { app_id, app_secret } }
   // or { apps: [ { app_id, app_secret } ] }
-  const roleMap = parsed.roles && typeof parsed.roles === "object" ? parsed.roles : parsed;
+  const roleMap: Record<string, unknown> =
+    parsed.roles && typeof parsed.roles === "object" && !Array.isArray(parsed.roles)
+      ? (parsed.roles as Record<string, unknown>)
+      : parsed;
   const byAppId = new Map<string, BotCredentials>();
 
+  const strOrUndef = (v: unknown): string | undefined =>
+    typeof v === "string" && v.length > 0 ? v : undefined;
+
   if (Array.isArray(parsed.apps)) {
-    for (const item of parsed.apps) {
-      const appId = item.app_id || item.appId || item.larkAppId;
-      const appSecret = item.app_secret || item.appSecret || item.larkAppSecret;
+    for (const itemRaw of parsed.apps) {
+      if (!itemRaw || typeof itemRaw !== "object") continue;
+      const item = itemRaw as Record<string, unknown>;
+      const appId = strOrUndef(item.app_id) || strOrUndef(item.appId) || strOrUndef(item.larkAppId);
+      const appSecret =
+        strOrUndef(item.app_secret) || strOrUndef(item.appSecret) || strOrUndef(item.larkAppSecret);
       if (appId && appSecret) {
-        byAppId.set(String(appId), {
-          app_id: String(appId),
-          app_secret: String(appSecret),
-          open_id: item.open_id || item.openId,
-          display_name: item.display_name || item.displayName || item.name,
+        byAppId.set(appId, {
+          app_id: appId,
+          app_secret: appSecret,
+          open_id: strOrUndef(item.open_id) || strOrUndef(item.openId),
+          display_name:
+            strOrUndef(item.display_name) || strOrUndef(item.displayName) || strOrUndef(item.name),
         });
       }
     }
@@ -106,17 +123,20 @@ export function loadFeishuBotCredentials(
 
   for (const role of ALL_ROLES) {
     const botCfg = config.feishu.bots[role];
-    const direct = roleMap?.[role];
-    if (direct && typeof direct === "object") {
-      const appId = direct.app_id || direct.appId || botCfg.app_id;
-      const appSecret = direct.app_secret || direct.appSecret;
+    const directRaw = roleMap[role];
+    if (directRaw && typeof directRaw === "object" && !Array.isArray(directRaw)) {
+      const direct = directRaw as Record<string, unknown>;
+      const appId = strOrUndef(direct.app_id) || strOrUndef(direct.appId) || botCfg.app_id;
+      const appSecret = strOrUndef(direct.app_secret) || strOrUndef(direct.appSecret);
       if (appId && appSecret) {
         result[role] = {
-          app_id: String(appId),
-          app_secret: String(appSecret),
-          open_id: direct.open_id || direct.openId || botCfg.open_id,
+          app_id: appId,
+          app_secret: appSecret,
+          open_id: strOrUndef(direct.open_id) || strOrUndef(direct.openId) || botCfg.open_id,
           display_name:
-            direct.display_name || direct.displayName || botCfg.display_name,
+            strOrUndef(direct.display_name) ||
+            strOrUndef(direct.displayName) ||
+            botCfg.display_name,
         };
         continue;
       }

@@ -3,8 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { DirectHttpBackend } from "../../src/backends/direct-http.js";
+import { AgentLoop } from "../../src/runtime/agent-loop.js";
 import { trimConversationHistory } from "../../src/runtime/context-budget.js";
+import { DirectHttpLLMClient } from "../../src/runtime/llm-client.js";
 import { KeyedSerialQueue, Semaphore } from "../../src/runtime/semaphore.js";
 import {
   defaultScopeForRole,
@@ -59,16 +60,16 @@ test("trimConversationHistory preserves initial contract, pinned evidence, and r
 
   const trimmed = trimConversationHistory(msgs, 5000, 100);
   assert.ok(trimmed.droppedCount > 0);
-  assert.equal(trimmed.messages[0].content, "ORIGINAL_CONTRACT: build super agent");
+  assert.equal(trimmed.messages[0]?.content, "ORIGINAL_CONTRACT: build super agent");
   assert.ok(
     trimmed.messages.some(
       (m) => typeof m.content === "string" && m.content.includes("PINNED_EVIDENCE"),
     ),
   );
-  assert.equal(trimmed.messages[trimmed.messages.length - 1].content, "LATEST_MESSAGE");
+  assert.equal(trimmed.messages[trimmed.messages.length - 1]?.content, "LATEST_MESSAGE");
 });
 
-test("DirectHttpBackend streams SSE, handles length truncation continuation, and parses base64 images", async () => {
+test("DirectHttpLLMClient + AgentLoop streams SSE, handles length truncation continuation, and parses base64 images", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sa-http-test-"));
   const settingsPath = path.join(tmpDir, "provider.json");
   fs.writeFileSync(
@@ -114,16 +115,34 @@ test("DirectHttpBackend streams SSE, handles length truncation continuation, and
   };
 
   try {
-    const backend = new DirectHttpBackend(mockFetch);
-    const res = await backend.execute({
+    const loop = new AgentLoop(new DirectHttpLLMClient(mockFetch));
+    const res = await loop.execute({
+      sessionId: "sess-sse-test",
+      agentId: "planner",
       role: "planner",
+      displayName: "planner",
+      model: "glm-5.4",
       roleConfig: {
-        backend: "direct_http",
+        harness: "builtin_loop",
         settings_file: settingsPath,
         max_turns: 4,
         context_budget_tokens: 500_000,
         model_context_window: 1_000_000,
       },
+      budgets: {
+        maxTurns: 4,
+        contextBudgetTokens: 500_000,
+        modelContextWindow: 1_000_000,
+        idleTimeoutMs: 30_000,
+        hardTimeoutMs: 60_000,
+        maxTimeoutRetries: 1,
+        maxLengthContinuations: 3,
+      },
+      toolPolicy: { allowWrite: false, allowShell: false },
+      toolRegistry: new ToolRegistry(),
+      toolScope: defaultScopeForRole("planner", tmpDir),
+      defaultSkills: [],
+      workspaceRoot: tmpDir,
       systemPrompt: "sys",
       messages: [
         {
@@ -134,6 +153,7 @@ test("DirectHttpBackend streams SSE, handles length truncation continuation, and
           ],
         },
       ],
+      signal: new AbortController().signal,
     });
     assert.equal(calls, 2);
     assert.equal(res.text, "PART_1_PART_2");
@@ -170,8 +190,8 @@ test("ToolRegistry enforces role write isolation, read-only CLI guard, and symli
     const catalog = new HostSkillCatalog([skillLinkRoot], 15_000, 65_536, ["demo-skill"]);
     const skills = catalog.listSkills();
     assert.equal(skills.length, 1);
-    assert.equal(skills[0].realPath, fs.realpathSync(path.join(skillRoot, "demo-skill")));
-    assert.deepEqual(skills[0].references, ["references/guide.md"]);
+    assert.equal(skills[0]?.realPath, fs.realpathSync(path.join(skillRoot, "demo-skill")));
+    assert.deepEqual(skills[0]?.references, ["references/guide.md"]);
     assert.ok(catalog.buildDefaultDocSkillsPrompt().includes("# Body"));
 
     const registry = new ToolRegistry(catalog);

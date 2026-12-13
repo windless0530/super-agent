@@ -153,13 +153,22 @@ export class DevelopmentOrchestrator {
         const specStartMsg =
           round === 1
             ? [
-                `收到指令，开始处理（任务 ${params.runId} · Phase 1 Spec 编写）`,
-                `- 任务标题：${params.projectName || params.runId}`,
-                `- 代码仓库：${repo.repoUrl}`,
-                `- 开发分支：\`${repo.branchName}\``,
-                `- 需求目标：${params.prompt.slice(0, 280)}`,
+                `🧭 接单编写工程 Spec｜Phase 1 第 ${round}/${maxRounds} 轮`,
+                `- **任务编号**：\`${params.runId}\``,
+                `- **任务标题**：${params.projectName || params.runId}`,
+                `- **代码仓库**：${repo.repoUrl}`,
+                `- **开发分支**：\`${repo.branchName}\``,
+                "",
+                "#### 需求目标",
+                params.prompt.slice(0, 320),
               ].join("\n")
-            : `收到第 ${round - 1} 轮 Spec 评审意见，开始第 ${round}/${maxRounds} 轮修订（任务 ${params.runId}）：\n${lastFeedback.slice(0, 400)}`;
+            : [
+                `🔄 收到第 ${round - 1} 轮 Spec 审裁意见｜启动第 ${round}/${maxRounds} 轮修订`,
+                `- **任务编号**：\`${params.runId}\``,
+                "",
+                "#### 需修订事项",
+                lastFeedback.slice(0, 500),
+              ].join("\n");
         await params.onRoleMessage?.("spec_writer", specStartMsg);
         await params.onProgress?.(specStartMsg);
 
@@ -207,9 +216,12 @@ export class DevelopmentOrchestrator {
           .join("\n")
           .slice(0, 600);
         const specSubmitMsg = [
-          `Phase 1 第 ${round} 轮的 Spec 已经提交，请评审核对：`,
-          `- 任务编号：${params.runId}（分支 \`${repo.branchName}\`）`,
-          `- Spec 核心摘要：\n${specExcerpt}`,
+          `📐 Phase 1 第 ${round}/${maxRounds} 轮 Spec 已提交，请圣裁评审`,
+          `- **任务编号**：\`${params.runId}\``,
+          `- **开发分支**：\`${repo.branchName}\``,
+          "",
+          "#### Spec 核心摘要",
+          specExcerpt,
         ].join("\n");
         await params.onRoleMessage?.("spec_writer", specSubmitMsg);
         await params.onProgress?.(specSubmitMsg);
@@ -249,14 +261,19 @@ export class DevelopmentOrchestrator {
         );
 
         const p1ReviewMsg = [
-          `Phase 1 第 ${round} 轮 Spec 评审结果：${verdict.approved ? "✅ 通过（冻结 spec-lock.md 进入研发）" : "❌ 打回修订"}`,
-          `- 评审结论：${verdict.summary.slice(0, 500)}`,
-          verdict.issues.length > 0
-            ? `- 需修正项：\n${verdict.issues.map((iss, idx) => `  ${idx + 1}. ${iss}`).join("\n")}`
-            : "",
-        ]
-          .filter(Boolean)
-          .join("\n");
+          `${verdict.approved ? "✅" : "❌"} Phase 1 第 ${round}/${maxRounds} 轮 Spec 评审${verdict.approved ? "通过（冻结 spec-lock.md 进入研发）" : "打回修订"}`,
+          `- **任务编号**：\`${params.runId}\``,
+          "",
+          "#### 评审结论",
+          verdict.summary.slice(0, 600),
+          ...(verdict.issues.length > 0
+            ? [
+                "",
+                "#### 需修正项",
+                ...verdict.issues.map((iss, idx) => `${idx + 1}. ${iss}`),
+              ]
+            : []),
+        ].join("\n");
         await params.onRoleMessage?.("dev_reviewer", p1ReviewMsg);
         await params.onProgress?.(p1ReviewMsg);
 
@@ -323,13 +340,20 @@ export class DevelopmentOrchestrator {
         const devStartMsg =
           round === 1 && stAttempt === 0
             ? [
-                `收到指令，开始处理（任务 ${params.runId} · Phase 2 编码与自测）`,
-                `- 冻结 Spec SHA-256：\`${specSha.slice(0, 16)}...\``,
-                `- 本地工作目录：\`${repo.repoDir}\``,
-                `- 开发分支：\`${repo.branchName}\``,
-                `- 预分配体验环境：${previewUrlTemplate}`,
+                `⚙️ 接单进入编码与自测｜Phase 2 第 ${round}/${maxRounds} 轮`,
+                `- **任务编号**：\`${params.runId}\``,
+                `- **冻结 Spec SHA-256**：\`${specSha.slice(0, 16)}...\``,
+                `- **开发分支**：\`${repo.branchName}\``,
+                `- **本地目录**：\`${repo.repoDir}\``,
+                `- **预分配体验环境**：${previewUrlTemplate}`,
               ].join("\n")
-            : `开始 Phase 2 第 ${round}/${maxRounds} 轮${stAttempt > 0 ? `（自测门禁返修 #${stAttempt}）` : "修订"}（任务 ${params.runId}）：\n${selfTestFeedback.slice(0, 400)}`;
+            : [
+                `🔄 Phase 2 第 ${round}/${maxRounds} 轮${stAttempt > 0 ? `自测门禁返修 #${stAttempt}` : "代码修订"}（${params.runId}）`,
+                `- **开发分支**：\`${repo.branchName}\``,
+                "",
+                "#### 本轮修复目标",
+                selfTestFeedback.slice(0, 500),
+              ].join("\n");
         await params.onRoleMessage?.("developer", devStartMsg);
         await params.onProgress?.(devStartMsg);
 
@@ -392,6 +416,7 @@ export class DevelopmentOrchestrator {
           runId: params.runId,
           protectedBranches: this.config.git.protected_branches,
           mainServerPort: this.config.server.port,
+          repoDir: repo.repoDir,
           probeUrl: this.options.probeUrl ?? defaultHttpProbe,
         });
 
@@ -413,11 +438,11 @@ export class DevelopmentOrchestrator {
 
       // Independent dev_reviewer session inspecting frozen Spec + real git diff + SelfTestHandoff
       const devSubmitMsg = [
-        `Phase 2 第 ${round} 轮的代码与自测已经提交，请评审核对：`,
-        `- 任务编号：${params.runId}`,
-        `- 分支与 Commit：\`${lastHandoff?.branch || repo.branchName}\` @ \`${lastHandoff?.commitSha || "-"}\``,
-        `- 自测用例：${(lastHandoff?.testCases || []).map((t) => `${t.name}(exit=${t.exitCode})`).join("、") || "已通过门禁"}`,
-        lastHandoff?.previewUrl ? `- 体验环境：${lastHandoff.previewUrl}` : "",
+        `🚀 Phase 2 第 ${round}/${maxRounds} 轮代码与自测已提交，请圣裁评审`,
+        `- **任务编号**：\`${params.runId}\``,
+        `- **分支与 Commit**：\`${lastHandoff?.branch || repo.branchName}\` @ \`${lastHandoff?.commitSha || "-"}\``,
+        `- **自测用例**：${(lastHandoff?.testCases || []).map((t) => `\`${t.name}\` (exit=${t.exitCode})`).join("、") || "已通过门禁"}`,
+        lastHandoff?.previewUrl ? `- **体验环境**：[打开体验环境](${lastHandoff.previewUrl})` : "",
       ]
         .filter(Boolean)
         .join("\n");
@@ -457,14 +482,19 @@ export class DevelopmentOrchestrator {
       );
 
       const p2ReviewMsg = [
-        `Phase 2 第 ${round} 轮代码评审结果：${verdict.approved ? "✅ 通过（准备推送分支与交付验收）" : "❌ 打回返工"}`,
-        `- 评审结论：${verdict.summary.slice(0, 500)}`,
-        verdict.issues.length > 0
-          ? `- 整改项：\n${verdict.issues.map((iss, idx) => `  ${idx + 1}. ${iss}`).join("\n")}`
-          : "",
-      ]
-        .filter(Boolean)
-        .join("\n");
+        `${verdict.approved ? "✅" : "❌"} Phase 2 第 ${round}/${maxRounds} 轮代码评审${verdict.approved ? "通过（准备推送分支与交付验收）" : "打回返工"}`,
+        `- **任务编号**：\`${params.runId}\``,
+        "",
+        "#### 评审结论",
+        verdict.summary.slice(0, 600),
+        ...(verdict.issues.length > 0
+          ? [
+              "",
+              "#### 整改项",
+              ...verdict.issues.map((iss, idx) => `${idx + 1}. ${iss}`),
+            ]
+          : []),
+      ].join("\n");
       await params.onRoleMessage?.("dev_reviewer", p2ReviewMsg);
       await params.onProgress?.(p2ReviewMsg);
 
@@ -545,11 +575,36 @@ export class DevelopmentOrchestrator {
   }
 }
 
+async function resolveDiffBaseRef(repoDir: string): Promise<string | null> {
+  const candidates = ["origin/main", "origin/master", "main", "master"];
+  for (const ref of candidates) {
+    try {
+      const { stdout } = await execFileAsync("git", ["merge-base", ref, "HEAD"], {
+        cwd: repoDir,
+      });
+      const baseSha = stdout.trim();
+      if (baseSha) {
+        const { stdout: headSha } = await execFileAsync("git", ["rev-parse", "HEAD"], {
+          cwd: repoDir,
+        });
+        if (baseSha !== headSha.trim()) {
+          return baseSha;
+        }
+      }
+    } catch {
+      // candidate ref does not exist; try next
+    }
+  }
+  return null;
+}
+
 async function collectRealGitDiff(repoDir: string): Promise<string> {
   try {
+    const baseSha = await resolveDiffBaseRef(repoDir);
+    const diffRange = baseSha ? `${baseSha}..HEAD` : "HEAD~1..HEAD";
     const { stdout: diffHead } = await execFileAsync(
       "git",
-      ["diff", "HEAD~1..HEAD", "--stat", "-p"],
+      ["diff", diffRange, "--stat", "-p"],
       { cwd: repoDir, maxBuffer: 4 * 1024 * 1024 },
     ).catch(() =>
       execFileAsync("git", ["show", "--stat", "HEAD"], {
@@ -560,7 +615,7 @@ async function collectRealGitDiff(repoDir: string): Promise<string> {
     const { stdout: status } = await execFileAsync("git", ["status", "-sb"], {
       cwd: repoDir,
     });
-    return `${status}\n\n${diffHead}`;
+    return `[diff range: ${diffRange}]\n${status}\n\n${diffHead}`;
   } catch (err) {
     return `[Unable to collect git diff: ${err instanceof Error ? err.message : String(err)}]`;
   }

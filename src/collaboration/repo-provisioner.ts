@@ -32,7 +32,7 @@ export function parseRepoSpec(
   const urlMatch = trimmed.match(
     /(git@[^:\s]+:[^\s]+?\.git|git@[^:\s]+:[^\s]+|https?:\/\/[^\s/]+\/[^\s/]+\/[^\s/?#]+)/i,
   );
-  if (urlMatch) {
+  if (urlMatch?.[1]) {
     const rawUrl = urlMatch[1].replace(/[.,;)]+$/, "");
     const clean = rawUrl.replace(/\.git$/, "");
     const parts = clean.split(/[/:]/).filter(Boolean);
@@ -43,7 +43,7 @@ export function parseRepoSpec(
 
   // Match owner/repo shorthand
   const shortMatch = trimmed.match(/\b([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+)\b/);
-  if (shortMatch) {
+  if (shortMatch?.[1] && shortMatch[2]) {
     const owner = shortMatch[1];
     const repo = shortMatch[2].replace(/\.git$/, "");
     const host =

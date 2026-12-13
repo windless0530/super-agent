@@ -5,7 +5,10 @@ import {
   type HarnessRegistry,
 } from "./agents/index.js";
 import { DocCommentEditService } from "./channels/feishu/doc-edit-tools.js";
-import { FeishuChannel } from "./channels/feishu/feishu-channel.js";
+import {
+  FeishuChannel,
+  type FeishuInboundEvent,
+} from "./channels/feishu/feishu-channel.js";
 import { IntentClarifier } from "./channels/feishu/intent-clarifier.js";
 import { LarkCliClient } from "./channels/feishu/lark-cli-client.js";
 import { DevDeliveryGate } from "./collaboration/dev-delivery.js";
@@ -14,12 +17,38 @@ import { RepoProvisioner } from "./collaboration/repo-provisioner.js";
 import { ResearchWorkflow } from "./collaboration/research-workflow.js";
 import { loadRuntimeConfig } from "./config/loader.js";
 import type { RuntimeConfig } from "./config/schema.js";
+import { runDetached } from "./runtime/detached.js";
 import { Semaphore } from "./runtime/semaphore.js";
-import { SuperAgentHttpServer } from "./server/http-server.js";
+import { mapRunToDashboardDTO } from "./server/dashboard.js";
+import {
+  SuperAgentHttpServer,
+  type WorkerRuntimeTelemetry,
+} from "./server/http-server.js";
 import { HostSkillCatalog } from "./skills/host-skill-catalog.js";
-import { SqliteStore } from "./store/sqlite-store.js";
+import {
+  SqliteStore,
+  type ControlCommandRow,
+  type StageDecisionKind,
+  type WorkflowKind,
+} from "./store/sqlite-store.js";
+
+export type RuntimeMode = "all" | "web" | "worker";
+
+export function resolveRuntimeMode(
+  argv: readonly string[] = process.argv,
+  env: NodeJS.ProcessEnv = process.env,
+): RuntimeMode {
+  const modeIdx = argv.indexOf("--mode");
+  const cliMode = modeIdx >= 0 ? argv[modeIdx + 1] : undefined;
+  const raw = (cliMode || env.SUPER_AGENT_MODE || "all").trim().toLowerCase();
+  if (raw === "web" || raw === "worker" || raw === "all") {
+    return raw;
+  }
+  throw new Error(`Invalid SUPER_AGENT_MODE/--mode: "${raw}" (expected web|worker|all)`);
+}
 
 export interface SuperAgentApp {
+  mode: RuntimeMode;
   config: RuntimeConfig;
   store: SqliteStore;
   harnesses: HarnessRegistry;
@@ -31,6 +60,460 @@ export interface SuperAgentApp {
   stop(): Promise<void>;
 }
 
+export interface SuperAgentWebApp {
+  mode: "web";
+  config: RuntimeConfig;
+  store: SqliteStore;
+  httpServer: SuperAgentHttpServer;
+  start(): Promise<{ host: string; port: number }>;
+  stop(): Promise<void>;
+}
+
+export interface SuperAgentWorkerApp {
+  mode: "worker";
+  config: RuntimeConfig;
+  store: SqliteStore;
+  harnesses: HarnessRegistry;
+  agentRegistry: AgentRegistry;
+  feishuChannel: FeishuChannel;
+  commentService: DocCommentEditService;
+  start(): Promise<void>;
+  stop(): Promise<void>;
+}
+
+/**
+ * Pure Web Dashboard & HTTP API process (communicates with Worker exclusively via SQLite WAL).
+ * Zero Feishu WSClients, zero Agent loops -> restarts in <0.3s without interrupting active runs.
+ */
+export function createWebApp(configOverride?: RuntimeConfig): SuperAgentWebApp {
+  const config = configOverride ?? loadRuntimeConfig();
+  const store = new SqliteStore(config.server.db_path);
+  const skillCatalog = new HostSkillCatalog(
+    config.skills.host_skill_dirs,
+    config.skills.reload_ttl_ms,
+    config.skills.max_file_bytes,
+    config.skills.default_doc_skills,
+  );
+  const larkCli = new LarkCliClient(config, store);
+  const httpServer = new SuperAgentHttpServer({
+    config,
+    store,
+    skillCatalog,
+    larkCli,
+  });
+
+  return {
+    mode: "web",
+    config,
+    store,
+    httpServer,
+    async start() {
+      const bound = await httpServer.start();
+      console.log(
+        `[SuperAgent][web] Listening on http://${bound.host}:${bound.port}${config.server.base_path || ""} (SQLite-decoupled mode)`,
+      );
+      return bound;
+    },
+    async stop() {
+      await httpServer.stop();
+      store.close();
+    },
+  };
+}
+
+function asObj(raw: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+/**
+ * Headless background execution daemon (Feishu 6-Bot WSClient, AgentRegistry, dual workflows,
+ * comment polling, outbox delivery, heartbeat publisher, and SQLite control-command consumer).
+ */
+export function createWorkerApp(
+  configOverride?: RuntimeConfig,
+  opts?: {
+    enableFeishu?: boolean;
+    enableCommentPolling?: boolean;
+    harnesses?: HarnessRegistry;
+    heartbeatIntervalMs?: number;
+    commandPollIntervalMs?: number;
+  },
+): SuperAgentWorkerApp {
+  const config = configOverride ?? loadRuntimeConfig();
+  const store = new SqliteStore(config.server.db_path);
+  const startedAtMs = Date.now();
+  const startedAtIso = new Date(startedAtMs).toISOString();
+
+  const workflowSemaphore = new Semaphore(
+    config.concurrency.max_concurrent_workflows,
+  );
+  const cliSemaphore = new Semaphore(
+    config.concurrency.max_concurrent_cli_subprocesses,
+  );
+
+  const skillCatalog = new HostSkillCatalog(
+    config.skills.host_skill_dirs,
+    config.skills.reload_ttl_ms,
+    config.skills.max_file_bytes,
+    config.skills.default_doc_skills,
+  );
+
+  const harnesses =
+    opts?.harnesses ??
+    createDefaultHarnessRegistry({
+      cliSemaphore,
+      config,
+    });
+
+  const agentRegistry = createAgentRegistryFromConfig({
+    config,
+    harnesses,
+    skillCatalog,
+  });
+
+  const repoProvisioner = new RepoProvisioner(config);
+  const deliveryGate = new DevDeliveryGate(config);
+  const researchWorkflow = new ResearchWorkflow(
+    config,
+    store,
+    agentRegistry,
+    skillCatalog,
+  );
+  const devOrchestrator = new DevelopmentOrchestrator(
+    config,
+    store,
+    agentRegistry,
+    repoProvisioner,
+    deliveryGate,
+    skillCatalog,
+  );
+  const larkCli = new LarkCliClient(config, store, undefined, cliSemaphore);
+  const clarifier = new IntentClarifier(agentRegistry);
+
+  const feishuChannel = new FeishuChannel(
+    config,
+    store,
+    workflowSemaphore,
+    agentRegistry,
+    clarifier,
+    researchWorkflow,
+    devOrchestrator,
+    repoProvisioner,
+    deliveryGate,
+    larkCli,
+  );
+
+  const commentService = new DocCommentEditService(
+    config,
+    store,
+    larkCli,
+    agentRegistry,
+    async ({ runId, fileToken, summary }) => {
+      const run = store.getWorkflowRun(runId);
+      if (!run) return;
+      const binding = store.getDocumentBinding(fileToken);
+      const stage: "research" | "development" =
+        binding?.doc_type === "research" ? "research" : "development";
+      const targetChatId =
+        feishuChannel.getStageChatId(run, stage) || run.worker_chat_id;
+      const notifyRole =
+        binding?.doc_type === "research" ? "planner" : "spec_writer";
+      if (targetChatId) {
+        feishuChannel.enqueueChat(notifyRole, targetChatId, summary, runId, 15);
+      }
+      if (run.thread_a_root_msg_id) {
+        feishuChannel.enqueueReply(
+          "commander",
+          run.thread_a_root_msg_id,
+          summary,
+          runId,
+          15,
+        );
+      }
+    },
+  );
+
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let commandTimer: ReturnType<typeof setInterval> | null = null;
+  let pollingCommands = false;
+
+  const publishTelemetry = (status: "running" | "stopped" = "running") => {
+    const mem = process.memoryUsage();
+    const payload: WorkerRuntimeTelemetry = {
+      uptimeSec: Math.round((Date.now() - startedAtMs) / 1000),
+      memory: {
+        rssMb: Math.round((mem.rss / 1024 / 1024) * 10) / 10,
+        heapUsedMb: Math.round((mem.heapUsed / 1024 / 1024) * 10) / 10,
+        limitMb: config.server.memory_limit_mb,
+      },
+      concurrency: {
+        activeWorkflows: workflowSemaphore.activeCount,
+        maxWorkflows: workflowSemaphore.limit,
+        activeCliSubprocesses: cliSemaphore.activeCount,
+        maxCliSubprocesses: cliSemaphore.limit,
+      },
+      bots: feishuChannel.getBotStatuses(),
+      defaultHarness: agentRegistry.defaultHarness,
+      agents: agentRegistry.getSnapshots(),
+    };
+    try {
+      store.upsertRuntimeState({
+        service_name: "worker",
+        pid: process.pid,
+        status,
+        started_at: startedAtIso,
+        payload_json: JSON.stringify(payload),
+      });
+    } catch {
+      // ignore if DB already closed during shutdown
+    }
+  };
+
+  const executeControlCommand = async (cmd: ControlCommandRow): Promise<void> => {
+    const p = asObj(cmd.payload_json);
+    try {
+      let statusCode = 200;
+      let body: unknown = { ok: true };
+
+      switch (cmd.command_type) {
+        case "stage_decision": {
+          const runId = String(p.runId || cmd.target_id || "");
+          const updated = await feishuChannel.applyStageDecision({
+            runId,
+            decision: String(p.decision || "") as StageDecisionKind,
+            feedback: typeof p.feedback === "string" ? p.feedback : undefined,
+            repoUrl: typeof p.repoUrl === "string" ? p.repoUrl : undefined,
+            decidedBy: String(p.decidedBy || "dashboard_owner"),
+          });
+          if (!updated) {
+            statusCode = 404;
+            body = { error: `Run not found: ${runId}` };
+          } else {
+            body = { ok: true, project: mapRunToDashboardDTO(updated) };
+          }
+          break;
+        }
+        case "agent_abort": {
+          const agentId = String(p.agentId || cmd.target_id || "");
+          const sessionId =
+            typeof p.sessionId === "string" && p.sessionId ? p.sessionId : undefined;
+          const reason =
+            typeof p.reason === "string" && p.reason ? p.reason : undefined;
+          const abortRes = agentRegistry.abort(agentId, sessionId, reason);
+          if (!abortRes.found) {
+            statusCode = 404;
+            body = { ok: false, error: `Agent not found: ${agentId}` };
+          } else if (sessionId && !abortRes.aborted) {
+            statusCode = 404;
+            body = {
+              ok: false,
+              agentId: abortRes.agentId,
+              role: abortRes.role,
+              aborted: false,
+              abortedSessionIds: [],
+              error: `Active session not found on agent ${abortRes.agentId}: ${sessionId}`,
+            };
+          } else {
+            body = {
+              ok: true,
+              agentId: abortRes.agentId,
+              role: abortRes.role,
+              aborted: abortRes.aborted,
+              abortedSessionIds: abortRes.abortedSessionIds,
+              agent: agentRegistry.getSnapshot(agentId),
+            };
+          }
+          break;
+        }
+        case "create_workflow": {
+          const run = feishuChannel.createRunAndBindThread({
+            prompt: String(p.prompt || ""),
+            projectName: typeof p.projectName === "string" ? p.projectName : undefined,
+            kind: (p.kind || "research") as WorkflowKind,
+            repoUrl: typeof p.repoUrl === "string" ? p.repoUrl : null,
+          });
+          if (p.autoStart !== false) {
+            runDetached(`cmd-launch:${run.run_id}`, () =>
+              feishuChannel.launchDispatchedRun(run.run_id),
+            );
+          }
+          statusCode = 201;
+          body = { ok: true, workflow: run };
+          break;
+        }
+        case "resolve_arbitration": {
+          const arbId = String(p.arbId || cmd.target_id || "");
+          const out = await feishuChannel.resolveArbitration(
+            arbId,
+            String(p.decision || ""),
+            String(p.decidedBy || "http_api"),
+          );
+          if (!out.ok) {
+            statusCode = 404;
+            body = { error: `Pending arbitration not found: ${arbId}` };
+          } else {
+            body = out;
+          }
+          break;
+        }
+        case "apply_comments": {
+          const fileToken = String(p.fileToken || cmd.target_id || "");
+          const res = await commentService.drainDocumentQueue(fileToken);
+          body = { ok: true, ...res };
+          break;
+        }
+        case "chat": {
+          const role = String(p.role || cmd.target_id || "commander");
+          const agent = agentRegistry.get(role);
+          if (!agent) {
+            statusCode = 404;
+            body = { error: `Agent not found: ${role}` };
+          } else {
+            const result = await agent.run({
+              label: "http-chat",
+              sessionId: typeof p.sessionId === "string" ? p.sessionId : undefined,
+              systemPrompt: String(
+                p.systemPrompt || `You are ${agent.displayName}. Reply concisely.`,
+              ),
+              messages: [{ role: "user", content: String(p.message || "") }],
+              workspaceDir: String(p.workspaceDir || config.server.workspace_root),
+            });
+            body = { ok: true, result };
+          }
+          break;
+        }
+        case "feishu_replay": {
+          const out = await feishuChannel.handleInboundEvent(
+            p as unknown as FeishuInboundEvent,
+          );
+          body = out;
+          break;
+        }
+      }
+
+      store.completeControlCommand(cmd.id, JSON.stringify({ statusCode, body }));
+      publishTelemetry("running");
+    } catch (err) {
+      store.failControlCommand(
+        cmd.id,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  };
+
+  const pollControlCommands = async () => {
+    if (pollingCommands) return;
+    pollingCommands = true;
+    try {
+      const cmds = store.claimPendingControlCommands(10);
+      for (const cmd of cmds) {
+        if (cmd.command_type === "chat") {
+          runDetached(`control-cmd:${cmd.id}`, () => executeControlCommand(cmd));
+        } else {
+          await executeControlCommand(cmd);
+        }
+      }
+    } finally {
+      pollingCommands = false;
+    }
+  };
+
+  return {
+    mode: "worker",
+    config,
+    store,
+    harnesses,
+    agentRegistry,
+    feishuChannel,
+    commentService,
+    async start() {
+      store.resetStaleProcessingCommands();
+      const recovery = store.getRecoverySnapshot();
+      console.log(
+        `[SuperAgent][worker] Crash recovery snapshot: interruptedRuns=${recovery.interruptedRuns.length}, pendingArbitrations=${recovery.pendingArbitrations.length}, queuedCommentEdits=${recovery.unfinishedCommentEdits.length}, readyOutbox=${recovery.readyOutbox.length}`,
+      );
+
+      if (opts?.enableFeishu !== false) {
+        await feishuChannel.start();
+      }
+      if (opts?.enableCommentPolling !== false) {
+        commentService.startPolling();
+        await commentService.recoverPendingQueues();
+      }
+
+      publishTelemetry("running");
+      heartbeatTimer = setInterval(
+        () => publishTelemetry("running"),
+        opts?.heartbeatIntervalMs ?? 5_000,
+      );
+      heartbeatTimer.unref?.();
+
+      commandTimer = setInterval(
+        () => runDetached("control-cmd-poll", pollControlCommands),
+        opts?.commandPollIntervalMs ?? 300,
+      );
+      commandTimer.unref?.();
+
+      console.log(`[SuperAgent][worker] Background daemon ready (pid=${process.pid})`);
+
+      if (opts?.enableFeishu !== false && recovery.interruptedRuns.length > 0) {
+        for (const run of recovery.interruptedRuns) {
+          const hasPendingArb = Boolean(store.findPendingArbitrationForRun(run.run_id));
+          const hasPendingSetup = Boolean(store.getPendingDevSetup(run.run_id));
+          if (hasPendingArb || hasPendingSetup) continue;
+          console.log(
+            `[SuperAgent][worker] Resuming interrupted workflow ${run.run_id} (${run.status})`,
+          );
+          runDetached(`resume:${run.run_id}`, () =>
+            workflowSemaphore.run(async () => {
+              if (run.status === "研发中") {
+                await feishuChannel.executeDevPhase(run.run_id);
+              } else {
+                await feishuChannel.executeResearchPhase(run.run_id);
+              }
+            }),
+          );
+        }
+      }
+    },
+    async stop() {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      if (commandTimer) {
+        clearInterval(commandTimer);
+        commandTimer = null;
+      }
+      commentService.stopPolling();
+      // Mark FeishuChannel stopped BEFORE aborting agents so shutdown aborts preserve 调研中/研发中
+      await feishuChannel.stop();
+      agentRegistry.abortAll("SuperAgent shutting down");
+      const settleDeadline = Date.now() + 8_000;
+      while (Date.now() < settleDeadline) {
+        const activeCount = agentRegistry
+          .getSnapshots()
+          .reduce((acc, a) => acc + a.activeSessionCount, 0);
+        if (activeCount === 0) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      publishTelemetry("stopped");
+      store.close();
+    },
+  };
+}
+
+/**
+ * Combined single-process mode (`all`) — retained for local dev & E2E tests.
+ */
 export function createSuperAgentApp(
   configOverride?: RuntimeConfig,
   opts?: {
@@ -85,7 +568,7 @@ export function createSuperAgentApp(
     deliveryGate,
     skillCatalog,
   );
-  const larkCli = new LarkCliClient(config, store);
+  const larkCli = new LarkCliClient(config, store, undefined, cliSemaphore);
   const clarifier = new IntentClarifier(agentRegistry);
 
   const feishuChannel = new FeishuChannel(
@@ -106,12 +589,20 @@ export function createSuperAgentApp(
     store,
     larkCli,
     agentRegistry,
-    async ({ runId, summary }) => {
+    async ({ runId, fileToken, summary }) => {
       const run = store.getWorkflowRun(runId);
-      if (run?.worker_chat_id) {
-        feishuChannel.enqueueChat("planner", run.worker_chat_id, summary, runId, 15);
+      if (!run) return;
+      const binding = store.getDocumentBinding(fileToken);
+      const stage: "research" | "development" =
+        binding?.doc_type === "research" ? "research" : "development";
+      const targetChatId =
+        feishuChannel.getStageChatId(run, stage) || run.worker_chat_id;
+      const notifyRole =
+        binding?.doc_type === "research" ? "planner" : "spec_writer";
+      if (targetChatId) {
+        feishuChannel.enqueueChat(notifyRole, targetChatId, summary, runId, 15);
       }
-      if (run?.thread_a_root_msg_id) {
+      if (run.thread_a_root_msg_id) {
         feishuChannel.enqueueReply(
           "commander",
           run.thread_a_root_msg_id,
@@ -127,6 +618,7 @@ export function createSuperAgentApp(
     config,
     store,
     skillCatalog,
+    larkCli,
     agentRegistry,
     feishuChannel,
     commentService,
@@ -135,6 +627,7 @@ export function createSuperAgentApp(
   });
 
   return {
+    mode: "all",
     config,
     store,
     harnesses,
@@ -167,22 +660,35 @@ export function createSuperAgentApp(
           const hasPendingSetup = Boolean(store.getPendingDevSetup(run.run_id));
           if (hasPendingArb || hasPendingSetup) continue;
           console.log(`[SuperAgent] Resuming interrupted workflow ${run.run_id} (${run.status})`);
-          void workflowSemaphore.run(async () => {
-            if (run.status === "研发中") {
-              await feishuChannel.executeDevPhase(run.run_id);
-            } else {
-              await feishuChannel.executeResearchPhase(run.run_id);
-            }
-          });
+          runDetached(`resume:${run.run_id}`, () =>
+            workflowSemaphore.run(async () => {
+              if (run.status === "研发中") {
+                await feishuChannel.executeDevPhase(run.run_id);
+              } else {
+                await feishuChannel.executeResearchPhase(run.run_id);
+              }
+            }),
+          );
         }
       }
       return bound;
     },
     async stop() {
-      agentRegistry.abortAll("SuperAgent shutting down");
+      // 1. Stop ingress & pollers first so no new work starts
       commentService.stopPolling();
-      await feishuChannel.stop();
       await httpServer.stop();
+      // 2. Mark FeishuChannel stopped BEFORE aborting agents so shutdown aborts preserve 调研中/研发中
+      await feishuChannel.stop();
+      agentRegistry.abortAll("SuperAgent shutting down");
+      const settleDeadline = Date.now() + 8_000;
+      while (Date.now() < settleDeadline) {
+        const activeCount = agentRegistry
+          .getSnapshots()
+          .reduce((acc, a) => acc + a.activeSessionCount, 0);
+        if (activeCount === 0) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      // 3. Close SQLite last
       store.close();
     },
   };
@@ -193,16 +699,29 @@ const isMain =
   import.meta.url.endsWith(process.argv[1].replace(/\\/g, "/"));
 
 if (isMain) {
-  const app = createSuperAgentApp();
+  const mode = resolveRuntimeMode();
+  const app =
+    mode === "web"
+      ? createWebApp()
+      : mode === "worker"
+        ? createWorkerApp()
+        : createSuperAgentApp();
+
   app.start().catch((err) => {
-    console.error("[SuperAgent] Fatal startup error:", err);
+    console.error(`[SuperAgent][${mode}] Fatal startup error:`, err);
     process.exit(1);
   });
 
-  const shutdown = () => {
-    console.log("[SuperAgent] Shutting down gracefully...");
-    void app.stop().finally(() => process.exit(0));
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[SuperAgent][${mode}] Received ${signal}, shutting down gracefully...`);
+    void app
+      .stop()
+      .catch((err) => console.error(`[SuperAgent][${mode}] Error during shutdown:`, err))
+      .finally(() => process.exit(0));
   };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
 }

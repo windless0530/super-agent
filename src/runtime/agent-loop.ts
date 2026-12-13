@@ -123,6 +123,7 @@ export class AgentLoop {
                 call.name,
                 call.input,
                 ctx.toolScope,
+                hardController.signal,
               );
             } catch (err) {
               isError = true;

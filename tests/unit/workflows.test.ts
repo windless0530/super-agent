@@ -125,7 +125,7 @@ test("ResearchWorkflow rejects zero-retrieval drafts, accepts evidence-backed dr
     assert.equal(result.consensusReached, true);
     assert.equal(result.hasBlockingOpenQuestions, true);
     assert.equal(result.openQuestions.length, 2);
-    assert.equal(extractOpenQuestions(result.finalMarkdown)[0].id, "OPEN-01");
+    assert.equal(extractOpenQuestions(result.finalMarkdown)[0]?.id, "OPEN-01");
   } finally {
     store.close();
     fs.rmSync(tmp, { recursive: true, force: true });

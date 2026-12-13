@@ -118,18 +118,30 @@ export class IntentClarifier {
 
       const match = res.text.match(/\{[\s\S]*\}/);
       if (match) {
-        const parsed = JSON.parse(match[0]);
-        const questions: ClarificationQuestion[] = Array.isArray(parsed.questions)
-          ? parsed.questions
-              .filter((q: any) => q && q.question && q.recommendedDefault)
-              .slice(0, 3)
-              .map((q: any, idx: number) => ({
-                id: String(q.id || `Q${idx + 1}`),
-                question: String(q.question),
-                recommendedDefault: String(q.recommendedDefault),
-                impact: q.impact === "medium" ? "medium" : "high",
-              }))
-          : [];
+        const parsedRaw: unknown = JSON.parse(match[0]);
+        const parsed =
+          parsedRaw && typeof parsedRaw === "object" && !Array.isArray(parsedRaw)
+            ? (parsedRaw as Record<string, unknown>)
+            : {};
+        const rawQuestions = Array.isArray(parsed.questions) ? parsed.questions : [];
+        const questions: ClarificationQuestion[] = rawQuestions
+          .filter(
+            (q): q is Record<string, unknown> =>
+              Boolean(
+                q &&
+                  typeof q === "object" &&
+                  !Array.isArray(q) &&
+                  (q as Record<string, unknown>).question &&
+                  (q as Record<string, unknown>).recommendedDefault,
+              ),
+          )
+          .slice(0, 3)
+          .map((q, idx) => ({
+            id: String(q.id || `Q${idx + 1}`),
+            question: String(q.question),
+            recommendedDefault: String(q.recommendedDefault),
+            impact: q.impact === "medium" ? "medium" : "high",
+          }));
 
         if (parsed.needsClarification && questions.length > 0) {
           return {

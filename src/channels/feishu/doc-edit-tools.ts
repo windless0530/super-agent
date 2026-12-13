@@ -1,5 +1,6 @@
 import type { AgentRegistry } from "../../agents/registry.js";
 import type { RoleName, RuntimeConfig } from "../../config/schema.js";
+import { runDetached } from "../../runtime/detached.js";
 import { KeyedSerialQueue } from "../../runtime/semaphore.js";
 import { defaultScopeForRole } from "../../runtime/tool-registry.js";
 import type {
@@ -33,7 +34,7 @@ export class DocCommentEditService {
     if (this.timer) return;
     const intervalMs = this.config.concurrency.comment_poll_interval_ms || 45_000;
     this.timer = setInterval(() => {
-      void this.pollAllBoundDocuments();
+      runDetached("comment-poll", () => this.pollAllBoundDocuments());
     }, intervalMs);
     this.timer.unref?.();
   }
@@ -60,7 +61,7 @@ export class DocCommentEditService {
     let enqueued = 0;
 
     try {
-      const docs = this.store.listDocumentBindings();
+      const docs = this.store.listActiveDocumentBindings(14);
       const botOpenIds = this.getAllBotOpenIds();
 
       for (const doc of docs) {
@@ -117,7 +118,9 @@ export class DocCommentEditService {
         }
 
         if (docHasNewTask) {
-          void this.drainDocumentQueue(doc.file_token);
+          runDetached(`drain-doc:${doc.file_token}`, () =>
+            this.drainDocumentQueue(doc.file_token),
+          );
         }
       }
     } finally {
@@ -145,6 +148,7 @@ export class DocCommentEditService {
         if (queued.length === 0) break;
 
         const task = queued[0];
+        if (!task) break;
         processed += 1;
         await this.executeSingleCommentEdit(binding, task, completedSummaries);
       }
@@ -166,10 +170,17 @@ export class DocCommentEditService {
   }
 
   async recoverPendingQueues(): Promise<void> {
+    // Reset any tasks left in 'running' state by a crash back to 'queued' so they can be re-drained
+    const resetCount = this.store.resetRunningCommentEditsToQueued();
+    if (resetCount > 0) {
+      console.log(
+        `[DocCommentEditService] Reset ${resetCount} stale running comment edit task(s) to queued`,
+      );
+    }
     const pending = this.store.listQueuedCommentEdits();
     const tokens = Array.from(new Set(pending.map((p) => p.file_token)));
     for (const token of tokens) {
-      void this.drainDocumentQueue(token);
+      runDetached(`recover-doc:${token}`, () => this.drainDocumentQueue(token));
     }
   }
 

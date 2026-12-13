@@ -15,8 +15,11 @@ import {
   type RuntimeConfig,
 } from "../../config/schema.js";
 import type { AgentRegistry } from "../../agents/registry.js";
+import { AgentAbortError } from "../../agents/types.js";
+import { runDetached } from "../../runtime/detached.js";
 import type { Semaphore } from "../../runtime/semaphore.js";
 import type {
+  ArbitrationRow,
   DashboardStatus,
   OutboxMessageRow,
   SqliteStore,
@@ -70,11 +73,160 @@ export interface FeishuBotRuntime {
   cardCallbackReady: boolean;
 }
 
+function asRecord(val: unknown): Record<string, unknown> | null {
+  return val && typeof val === "object" && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : null;
+}
+
+function assertFeishuOk(res: unknown, context: string): void {
+  const rec = asRecord(res);
+  if (rec && typeof rec.code === "number" && rec.code !== 0) {
+    throw new Error(`${context} failed: code=${rec.code} msg=${String(rec.msg ?? "")}`);
+  }
+}
+
+export function shouldRenderAsRichPost(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes("\n")) return true;
+  return /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/|^#{1,6}\s|^\s*[-*]\s)/m.test(
+    trimmed,
+  );
+}
+
+/**
+ * Normalizes Markdown text for Feishu `post` rich-text (`{"tag": "md"}`) rendering:
+ * - Maps H1 -> H4 and H2..H6 -> H5 per Feishu IM post markdown rules
+ * - Ensures blank lines around headings and compresses excessive blank lines
+ * - Closes any dangling fenced code blocks left by excerpt truncation
+ */
+export function normalizeMarkdownForFeishuPost(rawMarkdown: string): string {
+  const lines = rawMarkdown.replace(/\r\n/g, "\n").split("\n");
+  const hasH1 = lines.some((l) => /^#\s+/.test(l));
+  const out: string[] = [];
+  let inFence = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^```/.test(trimmed)) {
+      inFence = !inFence;
+      out.push(line);
+      continue;
+    }
+
+    if (!inFence) {
+      const headingMatch = line.match(/^(#{1,6})\s+(.+)$/);
+      if (headingMatch?.[1] && headingMatch[2]) {
+        const level = headingMatch[1].length;
+        const normalizedHashes = hasH1
+          ? level === 1
+            ? "####"
+            : "#####"
+          : level <= 2
+            ? "####"
+            : "#####";
+        if (out.length > 0 && out[out.length - 1]?.trim() !== "") {
+          out.push("");
+        }
+        out.push(`${normalizedHashes} ${headingMatch[2].trim()}`);
+        out.push("");
+        continue;
+      }
+    }
+
+    out.push(line);
+  }
+
+  if (inFence) {
+    out.push("```");
+  }
+
+  return out
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/**
+ * Builds a Feishu `msg_type: "post"` rich-text payload (`zh_cn.title` + `md` block).
+ * When no explicit `title` is provided on a multi-line message, promotes a concise
+ * first line (non-list/non-fence, <= 64 chars) into the native bold post title.
+ */
+export function buildFeishuPostPayload(
+  rawText: string,
+  opts?: { title?: string; rolePrefix?: string },
+): {
+  zh_cn: {
+    title?: string;
+    content: Array<Array<{ tag: "md"; text: string }>>;
+  };
+} {
+  const cleaned = rawText.replace(/\r\n/g, "\n").trim();
+  let title = opts?.title?.trim() || "";
+  let body = cleaned;
+
+  if (!title && cleaned.includes("\n")) {
+    const lines = cleaned.split("\n");
+    const firstIdx = lines.findIndex((l) => l.trim().length > 0);
+    const firstLine = firstIdx >= 0 ? (lines[firstIdx]?.trim() ?? "") : "";
+    const rest = firstIdx >= 0 ? lines.slice(firstIdx + 1).join("\n").trim() : "";
+    const looksLikeTitle =
+      firstLine.length > 0 &&
+      firstLine.length <= 64 &&
+      rest.length > 0 &&
+      !/^(?:[-*+]\s|\d+\.\s|```|>|\|)/.test(firstLine);
+
+    if (looksLikeTitle) {
+      title = firstLine
+        .replace(/^#{1,6}\s+/, "")
+        .replace(/^\*\*(.+)\*\*$/, "$1")
+        .replace(/[：:]\s*$/, "")
+        .trim();
+      body = rest;
+    }
+  }
+
+  if (opts?.rolePrefix) {
+    title = title ? `${opts.rolePrefix} ${title}` : opts.rolePrefix;
+  }
+
+  const mdText = normalizeMarkdownForFeishuPost(body || cleaned);
+  const zhCn: {
+    title?: string;
+    content: Array<Array<{ tag: "md"; text: string }>>;
+  } = {
+    content: [[{ tag: "md", text: mdText }]],
+  };
+  if (title) {
+    zhCn.title = title;
+  }
+  return { zh_cn: zhCn };
+}
+
+function mergeMetadataJson(
+  existingJson: string | null | undefined,
+  patch: Record<string, unknown>,
+): string {
+  let base: Record<string, unknown> = {};
+  if (existingJson) {
+    try {
+      const parsed = asRecord(JSON.parse(existingJson));
+      if (parsed) base = { ...parsed };
+    } catch {
+      // ignore corrupt metadata
+    }
+  }
+  return JSON.stringify({ ...base, ...patch });
+}
+
 export class FeishuChannel {
   private readonly bots = new Map<RoleName, FeishuBotRuntime>();
+  private readonly reconnectTimers = new Map<RoleName, ReturnType<typeof setTimeout>>();
+  private readonly decisionLocks = new Set<string>();
   private outboxTimer: ReturnType<typeof setInterval> | null = null;
-  private cardProbeTimer: ReturnType<typeof setInterval> | null = null;
   private drainingOutbox = false;
+  private stopped = false;
 
   constructor(
     private readonly config: RuntimeConfig,
@@ -99,7 +251,16 @@ export class FeishuChannel {
       cardCallbackReady: boolean;
     }
   > {
-    const out: Record<string, any> = {};
+    const out: Record<
+      string,
+      {
+        appId: string;
+        openId: string;
+        displayName: string;
+        connected: boolean;
+        cardCallbackReady: boolean;
+      }
+    > = {};
     for (const role of ALL_ROLES) {
       const cfg = this.config.feishu.bots[role];
       const rt = this.bots.get(role);
@@ -145,51 +306,46 @@ export class FeishuChannel {
       // Auto-discover open_id via /open-apis/bot/v3/info if not configured
       if (!creds.open_id) {
         try {
-          const info: any = await client.request({
+          const infoRaw: unknown = await client.request({
             method: "GET",
             url: "/open-apis/bot/v3/info",
           });
-          const discovered = info?.bot?.open_id || info?.data?.bot?.open_id;
-          if (discovered) {
-            creds.open_id = String(discovered);
-            this.config.feishu.bots[role].open_id = String(discovered);
+          const info = asRecord(infoRaw);
+          const botObj = asRecord(info?.bot) ?? asRecord(asRecord(info?.data)?.bot);
+          const discovered = botObj?.open_id;
+          if (typeof discovered === "string" && discovered) {
+            creds.open_id = discovered;
+            this.config.feishu.bots[role].open_id = discovered;
           }
         } catch {
           // non-fatal
         }
       }
 
-      this.startWsForBot(rt);
+      this.startWsForBot(rt, 0);
     }
 
     // Start ordered outbox delivery loop
     this.outboxTimer = setInterval(() => {
-      void this.drainOutbox();
+      runDetached("outbox-drain", () => this.drainOutbox());
     }, this.config.concurrency.outbox_poll_interval_ms || 2000);
     this.outboxTimer.unref?.();
-
-    // Silent 30s card callback self-recovery probe for commander
-    this.cardProbeTimer = setInterval(() => {
-      const cmd = this.bots.get("commander");
-      if (cmd && cmd.connected && !cmd.cardCallbackReady) {
-        this.probeCardCallbackSilently(cmd);
-      }
-    }, this.config.concurrency.card_callback_probe_interval_ms || 30_000);
-    this.cardProbeTimer.unref?.();
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
     if (this.outboxTimer) {
       clearInterval(this.outboxTimer);
       this.outboxTimer = null;
     }
-    if (this.cardProbeTimer) {
-      clearInterval(this.cardProbeTimer);
-      this.cardProbeTimer = null;
+    for (const timer of this.reconnectTimers.values()) {
+      clearTimeout(timer);
     }
+    this.reconnectTimers.clear();
     for (const rt of this.bots.values()) {
       try {
-        (rt.wsClient as any)?.close?.();
+        const ws = rt.wsClient as unknown as { close?: () => void } | undefined;
+        ws?.close?.();
       } catch {
         // ignore
       }
@@ -197,57 +353,77 @@ export class FeishuChannel {
     }
   }
 
-  private startWsForBot(rt: FeishuBotRuntime): void {
-    const handlers: Record<string, (data: any) => Promise<any>> = {
-      "im.message.receive_v1": async (data: any) => {
-        const msg = data?.message;
-        const sender = data?.sender;
+  private startWsForBot(rt: FeishuBotRuntime, attempt = 0): void {
+    if (this.stopped) return;
+    const prevTimer = this.reconnectTimers.get(rt.role);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      this.reconnectTimers.delete(rt.role);
+    }
+
+    const handlers: Record<string, (data: unknown) => Promise<unknown>> = {
+      "im.message.receive_v1": async (dataRaw: unknown) => {
+        const data = asRecord(dataRaw);
+        const msg = asRecord(data?.message);
+        const sender = asRecord(data?.sender);
+        const senderId = asRecord(sender?.sender_id);
         if (!msg?.message_id) return;
         if (sender?.sender_type === "app") return; // ignore bot messages
 
-        const text = parseFeishuMessageText(msg.message_type, msg.content);
+        const text = parseFeishuMessageText(
+          String(msg.message_type || ""),
+          String(msg.content || ""),
+        );
         const mentions = Array.isArray(msg.mentions)
-          ? msg.mentions.map((m: any) => ({
-              openId: String(m?.id?.open_id || ""),
-              name: m?.name ? String(m.name) : undefined,
-            }))
+          ? msg.mentions.map((mRaw) => {
+              const m = asRecord(mRaw);
+              const mId = asRecord(m?.id);
+              return {
+                openId: String(mId?.open_id || ""),
+                name: typeof m?.name === "string" ? m.name : undefined,
+              };
+            })
           : [];
 
         await this.handleInboundEvent({
-          eventId: String(data?.event_id || `${rt.role}:${msg.message_id}`),
+          eventId: String(data?.event_id || `${rt.role}:${String(msg.message_id)}`),
           botRole: rt.role,
           chatId: String(msg.chat_id || ""),
-          chatType: msg.chat_type ? String(msg.chat_type) : undefined,
+          chatType: typeof msg.chat_type === "string" ? msg.chat_type : undefined,
           messageId: String(msg.message_id),
           rootId: msg.root_id ? String(msg.root_id) : null,
           parentId: msg.parent_id ? String(msg.parent_id) : null,
-          senderOpenId: String(sender?.sender_id?.open_id || ""),
-          senderUnionId: sender?.sender_id?.union_id
-            ? String(sender.sender_id.union_id)
-            : undefined,
+          senderOpenId: String(senderId?.open_id || ""),
+          senderUnionId: senderId?.union_id ? String(senderId.union_id) : undefined,
           text,
           mentions,
-          raw: data,
+          raw: dataRaw,
         });
       },
     };
 
     if (rt.role === "commander") {
-      handlers["card.action.trigger"] = async (data: any) => {
+      handlers["card.action.trigger"] = async (dataRaw: unknown) => {
         rt.cardCallbackReady = true;
+        const data = asRecord(dataRaw);
+        const actionObj = asRecord(data?.action);
+        const opObj = asRecord(data?.operator);
+        const ctxObj = asRecord(data?.context);
         return this.handleCardAction({
-          actionValue: (data?.action?.value || {}) as Record<string, unknown>,
-          operatorOpenId: String(data?.operator?.open_id || ""),
-          operatorUnionId: data?.operator?.union_id
-            ? String(data.operator.union_id)
-            : undefined,
-          openMessageId: data?.context?.open_message_id,
-          openChatId: data?.context?.open_chat_id,
+          actionValue: asRecord(actionObj?.value) ?? {},
+          operatorOpenId: String(opObj?.open_id || ""),
+          operatorUnionId: opObj?.union_id ? String(opObj.union_id) : undefined,
+          openMessageId:
+            typeof ctxObj?.open_message_id === "string" ? ctxObj.open_message_id : undefined,
+          openChatId:
+            typeof ctxObj?.open_chat_id === "string" ? ctxObj.open_chat_id : undefined,
         });
       };
     }
 
-    const dispatcher = new lark.EventDispatcher({}).register(handlers);
+    const dispatcher = new lark.EventDispatcher({}).register(
+      handlers as Parameters<lark.EventDispatcher["register"]>[0],
+    );
     const wsClient = new lark.WSClient({
       appId: rt.creds.app_id,
       appSecret: rt.creds.app_secret,
@@ -266,21 +442,19 @@ export class FeishuChannel {
       })
       .catch((err: unknown) => {
         rt.connected = false;
+        const backoffMs = Math.min(60_000, 5_000 * Math.pow(2, Math.min(attempt, 4)));
         console.warn(
-          `[FeishuChannel] WSClient connect error for role=${rt.role}: ${err instanceof Error ? err.message : String(err)}`,
+          `[FeishuChannel] WSClient connect error for role=${rt.role} (attempt ${attempt + 1}, retry in ${Math.round(backoffMs / 1000)}s): ${err instanceof Error ? err.message : String(err)}`,
         );
+        if (!this.stopped) {
+          const timer = setTimeout(() => {
+            this.reconnectTimers.delete(rt.role);
+            this.startWsForBot(rt, attempt + 1);
+          }, backoffMs);
+          timer.unref?.();
+          this.reconnectTimers.set(rt.role, timer);
+        }
       });
-  }
-
-  private probeCardCallbackSilently(cmd: FeishuBotRuntime): void {
-    // Re-ensure card.action.trigger readiness without log spam
-    if (cmd.wsClient && !cmd.cardCallbackReady) {
-      try {
-        cmd.cardCallbackReady = Boolean(cmd.connected);
-      } catch {
-        // silent retry on next 30s tick
-      }
-    }
   }
 
   private isOwnerAuthorized(openId?: string, unionId?: string): boolean {
@@ -324,31 +498,56 @@ export class FeishuChannel {
       return { accepted: false, reason: "duplicate_event" };
     }
 
-    // 3. Instant native `Get` reaction ACK (before any LLM call!)
-    await this.addReactionGet(evt.botRole, evt.messageId);
-
-    // 4. Check if message belongs to an already-bound task (Thread A or Worker Group)
+    // 3. Check if message belongs to an already-bound task (Thread A or any stage Worker Group)
     const rootKey = evt.rootId || evt.messageId;
     const boundRun = this.store.findRunByChannel(evt.chatId, rootKey);
 
     if (boundRun) {
+      const isWorkerGroup = this.isWorkerGroupChat(boundRun, evt.chatId);
+      const mentions = evt.mentions ?? [];
+
       // In Worker Group: if user @mentions a specific non-commander bot, respond under that bot's persona
-      if (
-        boundRun.worker_chat_id === evt.chatId &&
-        evt.botRole !== "commander"
-      ) {
+      if (isWorkerGroup && evt.botRole !== "commander") {
         const myOpenId = this.config.feishu.bots[evt.botRole]?.open_id;
         const mentionedMe =
-          !myOpenId ||
-          (evt.mentions ?? []).some((m) => m.openId === myOpenId);
+          Boolean(myOpenId) && mentions.some((m) => m.openId === myOpenId);
         if (mentionedMe) {
-          void this.handleContextualQa(evt.botRole, boundRun, evt.text, evt.messageId);
+          await this.addReactionGet(evt.botRole, evt.messageId);
+          runDetached(`contextual-qa:${boundRun.run_id}:${evt.botRole}`, () =>
+            this.handleContextualQa(evt.botRole, boundRun, evt.text, evt.messageId),
+          );
           this.store.updateInboxStatus(evt.eventId, "done");
           return { accepted: true, runId: boundRun.run_id };
         }
         this.store.updateInboxStatus(evt.eventId, "ignored");
         return { accepted: false, reason: "other_bot_mentioned" };
       }
+
+      // In Worker Group: if user explicitly @mentions another worker bot (and NOT commander), commander yields
+      if (isWorkerGroup && evt.botRole === "commander" && mentions.length > 0) {
+        const commanderOpenId = this.config.feishu.bots.commander?.open_id;
+        const otherWorkerOpenIds = new Set(
+          ALL_ROLES.filter((r) => r !== "commander")
+            .map((r) => this.config.feishu.bots[r]?.open_id)
+            .filter((id): id is string => Boolean(id)),
+        );
+        const mentionedCommander =
+          Boolean(commanderOpenId) && mentions.some((m) => m.openId === commanderOpenId);
+        const mentionedOtherWorker = mentions.some((m) => otherWorkerOpenIds.has(m.openId));
+        if (mentionedOtherWorker && !mentionedCommander) {
+          this.store.updateInboxStatus(evt.eventId, "ignored");
+          return { accepted: false, reason: "other_bot_mentioned" };
+        }
+      }
+
+      // Non-commander bot in Thread A (not worker group) should ignore
+      if (!isWorkerGroup && evt.botRole !== "commander") {
+        this.store.updateInboxStatus(evt.eventId, "ignored");
+        return { accepted: false, reason: "thread_a_non_commander" };
+      }
+
+      // Owned by this bot -> instant native `Get` reaction ACK before any LLM call
+      await this.addReactionGet(evt.botRole, evt.messageId);
 
       const pendingArb = this.store.findPendingArbitrationForRun(boundRun.run_id);
       const pendingClar = this.store.getWaitingClarificationForRun(boundRun.run_id);
@@ -373,6 +572,9 @@ export class FeishuChannel {
       this.store.updateInboxStatus(evt.eventId, "ignored");
       return { accepted: false, reason: "unbound_non_commander" };
     }
+
+    // Commander accepted new unbound message -> instant native `Get` reaction ACK
+    await this.addReactionGet(evt.botRole, evt.messageId);
 
     // 5. Unbound thread: backfill root message history from inbox_events
     const history = evt.rootId
@@ -530,18 +732,28 @@ export class FeishuChannel {
     return fallback;
   }
 
-  private getStageChatId(
+  getStageChatId(
     run: WorkflowRunRow,
     stage: "research" | "development",
   ): string | null {
     try {
-      const meta = run.metadata_json ? JSON.parse(run.metadata_json) : {};
+      const meta = run.metadata_json ? asRecord(JSON.parse(run.metadata_json)) : null;
       const key = stage === "research" ? "research_chat_id" : "dev_chat_id";
-      if (typeof meta[key] === "string" && meta[key]) return meta[key];
+      const val = meta?.[key];
+      if (typeof val === "string" && val) return val;
     } catch {
       // ignore
     }
     return null;
+  }
+
+  private isWorkerGroupChat(run: WorkflowRunRow, chatId: string): boolean {
+    if (!chatId) return false;
+    return (
+      run.worker_chat_id === chatId ||
+      this.getStageChatId(run, "research") === chatId ||
+      this.getStageChatId(run, "development") === chatId
+    );
   }
 
   private async ensureStageWorkerGroup(
@@ -558,23 +770,17 @@ export class FeishuChannel {
     const groupName = formatWorkerGroupName(stage, run.run_id, run.project_name);
     const createdChatId = await this.createStageWorkerTopicGroup(run, stage, groupName);
     if (createdChatId) {
-      let meta: Record<string, any> = {};
-      try {
-        meta = run.metadata_json ? JSON.parse(run.metadata_json) : {};
-      } catch {
-        meta = {};
-      }
-      meta[stage === "research" ? "research_chat_id" : "dev_chat_id"] = createdChatId;
+      const key = stage === "research" ? "research_chat_id" : "dev_chat_id";
       this.store.updateWorkflowRun(runId, {
         worker_chat_id: createdChatId,
-        metadata_json: JSON.stringify(meta),
+        metadata_json: mergeMetadataJson(run.metadata_json, { [key]: createdChatId }),
       });
       this.store.bindChannel({
         id: `bind_wg_${stage}_${runId}`,
         run_id: runId,
         binding_type: "worker_group",
         chat_id: createdChatId,
-        root_message_id: null,
+        root_message_id: "",
       });
     }
 
@@ -630,13 +836,15 @@ export class FeishuChannel {
     await this.ensureStageWorkerGroup(runId, initialStage, replyToMessageId);
 
     // Run workflow asynchronously under global workflow semaphore
-    void this.workflowSemaphore.run(async () => {
-      if (run.kind === "development") {
-        await this.executeDevPhase(runId);
-      } else {
-        await this.executeResearchPhase(runId);
-      }
-    });
+    runDetached(`workflow:${runId}`, () =>
+      this.workflowSemaphore.run(async () => {
+        if (run.kind === "development") {
+          await this.executeDevPhase(runId);
+        } else {
+          await this.executeResearchPhase(runId);
+        }
+      }),
+    );
   }
 
   async executeResearchPhase(
@@ -805,10 +1013,17 @@ export class FeishuChannel {
       await this.drainOutbox();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (this.stopped || (err instanceof AgentAbortError && /shutting down/i.test(msg))) {
+        console.log(
+          `[FeishuChannel] Research workflow ${runId} interrupted by service shutdown; keeping status for resume.`,
+        );
+        return;
+      }
+      const latest = this.store.getWorkflowRun(runId) ?? run;
       this.store.updateWorkflowRun(runId, {
         status: "调研失败",
         phase: "research_failed",
-        metadata_json: JSON.stringify({ lastError: msg }),
+        metadata_json: mergeMetadataJson(latest.metadata_json, { lastError: msg }),
       });
       if (run.thread_a_root_msg_id) {
         this.enqueueReply(
@@ -986,10 +1201,17 @@ export class FeishuChannel {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (this.stopped || (err instanceof AgentAbortError && /shutting down/i.test(msg))) {
+        console.log(
+          `[FeishuChannel] Dev workflow ${runId} interrupted by service shutdown; keeping status for resume.`,
+        );
+        return;
+      }
+      const latest = this.store.getWorkflowRun(runId) ?? run;
       this.store.updateWorkflowRun(runId, {
         status: "研发失败",
         phase: "dev_failed",
-        metadata_json: JSON.stringify({ lastError: msg }),
+        metadata_json: mergeMetadataJson(latest.metadata_json, { lastError: msg }),
       });
       if (run.thread_a_root_msg_id) {
         this.enqueueReply(
@@ -1060,7 +1282,9 @@ export class FeishuChannel {
             run.run_id,
             5,
           );
-          void this.workflowSemaphore.run(() => this.executeDevPhase(run.run_id));
+          runDetached(`start-dev:${run.run_id}`, () =>
+            this.workflowSemaphore.run(() => this.executeDevPhase(run.run_id)),
+          );
           return;
         }
         return;
@@ -1116,7 +1340,9 @@ export class FeishuChannel {
           run.run_id,
           8,
         );
-        void this.workflowSemaphore.run(() => this.executeDevPhase(run.run_id));
+        runDetached(`supply-repo:${run.run_id}`, () =>
+          this.workflowSemaphore.run(() => this.executeDevPhase(run.run_id)),
+        );
         return;
       }
 
@@ -1128,8 +1354,10 @@ export class FeishuChannel {
           run.run_id,
           8,
         );
-        void this.workflowSemaphore.run(() =>
-          this.executeResearchPhase(run.run_id, route.instruction),
+        runDetached(`revise-research:${run.run_id}`, () =>
+          this.workflowSemaphore.run(() =>
+            this.executeResearchPhase(run.run_id, route.instruction),
+          ),
         );
         return;
       }
@@ -1145,7 +1373,7 @@ export class FeishuChannel {
     arbitrationId: string,
     decision: string,
     decidedBy: string,
-  ): Promise<{ ok: boolean; arbitration?: any }> {
+  ): Promise<{ ok: boolean; arbitration?: ArbitrationRow }> {
     const resolved = this.store.resolveArbitration(arbitrationId, decision, decidedBy);
     if (!resolved) return { ok: false };
     const run = this.store.getWorkflowRun(resolved.run_id);
@@ -1158,18 +1386,22 @@ export class FeishuChannel {
       });
     } else if (resolved.phase === "dev_phase1") {
       const startFromPhase = /批准|进入开发|通过/i.test(decision) ? "phase2" : "phase1";
-      void this.workflowSemaphore.run(() =>
-        this.executeDevPhase(run.run_id, null, {
-          startFromPhase,
-          humanDecisionNote: `人工仲裁决定：${decision}`,
-        }),
+      runDetached(`arb-resume:${run.run_id}`, () =>
+        this.workflowSemaphore.run(() =>
+          this.executeDevPhase(run.run_id, null, {
+            startFromPhase,
+            humanDecisionNote: `人工仲裁决定：${decision}`,
+          }),
+        ),
       );
     } else {
-      void this.workflowSemaphore.run(() =>
-        this.executeDevPhase(run.run_id, null, {
-          startFromPhase: "phase2",
-          humanDecisionNote: `人工仲裁决定：${decision}`,
-        }),
+      runDetached(`arb-resume:${run.run_id}`, () =>
+        this.workflowSemaphore.run(() =>
+          this.executeDevPhase(run.run_id, null, {
+            startFromPhase: "phase2",
+            humanDecisionNote: `人工仲裁决定：${decision}`,
+          }),
+        ),
       );
     }
 
@@ -1193,118 +1425,165 @@ export class FeishuChannel {
     decidedBy: string;
     triggerSource?: string;
   }): Promise<WorkflowRunRow | undefined> {
-    const run = this.store.getWorkflowRun(params.runId);
-    if (!run) return undefined;
-
-    const isDevStage =
-      run.status.startsWith("研发") || run.phase.startsWith("dev_");
-    const stage: "research" | "development" =
-      params.decision === "start_dev"
-        ? "development"
-        : isDevStage
-          ? "development"
-          : "research";
-
-    const audit = {
-      triggerSource: params.triggerSource || "dashboard",
-      actor: params.decidedBy,
-      reason: params.feedback || `阶段决策: ${params.decision}`,
-      metadata: { stage, decision: params.decision },
-    };
-
-    this.store.recordStageReview({
-      id: `rev_${run.run_id}_${Date.now()}`,
-      run_id: run.run_id,
-      stage,
-      decision: params.decision,
-      feedback: params.feedback ?? null,
-      decided_by: params.decidedBy,
-    });
-
-    if (params.decision === "approve" || params.decision === "override_approve") {
-      const nextStatus: DashboardStatus =
-        stage === "research" ? "调研成功" : "研发成功";
-      return this.store.updateWorkflowRun(
-        run.run_id,
-        {
-          status: nextStatus,
-          phase:
-            params.decision === "override_approve"
-              ? `${stage}_override_approved`
-              : `${stage}_approved`,
-        },
-        audit,
-      );
+    if (this.decisionLocks.has(params.runId)) {
+      return this.store.getWorkflowRun(params.runId);
     }
+    this.decisionLocks.add(params.runId);
 
-    if (params.decision === "fail") {
-      const nextStatus: DashboardStatus =
-        stage === "research" ? "调研失败" : "研发失败";
-      return this.store.updateWorkflowRun(
-        run.run_id,
-        {
-          status: nextStatus,
-          phase: `${stage}_rejected`,
-        },
-        audit,
-      );
-    }
+    try {
+      let scheduleFn: (() => void) | null = null;
 
-    if (params.decision === "start_dev") {
-      const repoHint =
-        params.repoUrl?.trim() ||
-        extractRepoHintFromText(params.feedback || "") ||
-        run.repo_url;
-      const updated = this.store.updateWorkflowRun(
-        run.run_id,
-        {
-          kind: "development",
-          status: "研发中",
-          phase: "dev_starting",
-          repo_url: repoHint,
-        },
-        audit,
-      );
-      void this.workflowSemaphore.run(() => this.executeDevPhase(run.run_id));
+      const updated = this.store.transaction(() => {
+        const run = this.store.getWorkflowRun(params.runId);
+        if (!run) return undefined;
+
+        const isDevStage =
+          run.status.startsWith("研发") || run.phase.startsWith("dev_");
+        const stage: "research" | "development" =
+          params.decision === "start_dev"
+            ? "development"
+            : isDevStage
+              ? "development"
+              : "research";
+
+        // CAS idempotency guards: prevent duplicate concurrent workflows from double-clicks
+        if (params.decision === "start_dev" && run.status === "研发中") {
+          return run;
+        }
+        if (
+          (params.decision === "rework" || params.decision === "reopen") &&
+          ((stage === "research" && run.status === "调研中") ||
+            (stage === "development" && run.status === "研发中"))
+        ) {
+          return run;
+        }
+        if (
+          (params.decision === "approve" || params.decision === "override_approve") &&
+          ((stage === "research" && run.status === "调研成功") ||
+            (stage === "development" && run.status === "研发成功"))
+        ) {
+          return run;
+        }
+
+        const audit = {
+          triggerSource: params.triggerSource || "dashboard",
+          actor: params.decidedBy,
+          reason: params.feedback || `阶段决策: ${params.decision}`,
+          metadata: { stage, decision: params.decision },
+        };
+
+        this.store.recordStageReview({
+          id: `rev_${run.run_id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          run_id: run.run_id,
+          stage,
+          decision: params.decision,
+          feedback: params.feedback ?? null,
+          decided_by: params.decidedBy,
+        });
+
+        if (params.decision === "approve" || params.decision === "override_approve") {
+          const nextStatus: DashboardStatus =
+            stage === "research" ? "调研成功" : "研发成功";
+          return this.store.updateWorkflowRun(
+            run.run_id,
+            {
+              status: nextStatus,
+              phase:
+                params.decision === "override_approve"
+                  ? `${stage}_override_approved`
+                  : `${stage}_approved`,
+            },
+            audit,
+          );
+        }
+
+        if (params.decision === "fail") {
+          const nextStatus: DashboardStatus =
+            stage === "research" ? "调研失败" : "研发失败";
+          return this.store.updateWorkflowRun(
+            run.run_id,
+            {
+              status: nextStatus,
+              phase: `${stage}_rejected`,
+            },
+            audit,
+          );
+        }
+
+        if (params.decision === "start_dev") {
+          const repoHint =
+            params.repoUrl?.trim() ||
+            extractRepoHintFromText(params.feedback || "") ||
+            run.repo_url;
+          const next = this.store.updateWorkflowRun(
+            run.run_id,
+            {
+              kind: "development",
+              status: "研发中",
+              phase: "dev_starting",
+              repo_url: repoHint,
+            },
+            audit,
+          );
+          scheduleFn = () =>
+            runDetached(`decision-start-dev:${run.run_id}`, () =>
+              this.workflowSemaphore.run(() => this.executeDevPhase(run.run_id)),
+            );
+          return next;
+        }
+
+        // rework or reopen
+        const feedback =
+          params.feedback?.trim() ||
+          (params.decision === "reopen"
+            ? "人工重开任务，请复核并继续完善"
+            : "请根据验收反馈继续完善修改");
+
+        if (stage === "research") {
+          const next = this.store.updateWorkflowRun(
+            run.run_id,
+            {
+              status: "调研中",
+              phase:
+                params.decision === "reopen" ? "research_reopened" : "research_rework",
+            },
+            audit,
+          );
+          scheduleFn = () =>
+            runDetached(`decision-research:${run.run_id}`, () =>
+              this.workflowSemaphore.run(() =>
+                this.executeResearchPhase(run.run_id, feedback),
+              ),
+            );
+          return next;
+        } else {
+          const next = this.store.updateWorkflowRun(
+            run.run_id,
+            {
+              status: "研发中",
+              phase: params.decision === "reopen" ? "dev_reopened" : "dev_rework",
+            },
+            audit,
+          );
+          scheduleFn = () =>
+            runDetached(`decision-dev:${run.run_id}`, () =>
+              this.workflowSemaphore.run(() =>
+                this.executeDevPhase(run.run_id, null, {
+                  startFromPhase: "phase2",
+                  humanDecisionNote: `验收操作（${params.decision}）：${feedback}`,
+                }),
+              ),
+            );
+          return next;
+        }
+      });
+
+      if (scheduleFn) {
+        (scheduleFn as () => void)();
+      }
       return updated;
-    }
-
-    // rework or reopen
-    const feedback =
-      params.feedback?.trim() ||
-      (params.decision === "reopen"
-        ? "人工重开任务，请复核并继续完善"
-        : "请根据验收反馈继续完善修改");
-
-    if (stage === "research") {
-      const updated = this.store.updateWorkflowRun(
-        run.run_id,
-        {
-          status: "调研中",
-          phase: params.decision === "reopen" ? "research_reopened" : "research_rework",
-        },
-        audit,
-      );
-      void this.workflowSemaphore.run(() =>
-        this.executeResearchPhase(run.run_id, feedback),
-      );
-      return updated;
-    } else {
-      const updated = this.store.updateWorkflowRun(
-        run.run_id,
-        {
-          status: "研发中",
-          phase: params.decision === "reopen" ? "dev_reopened" : "dev_rework",
-        },
-        audit,
-      );
-      void this.workflowSemaphore.run(() =>
-        this.executeDevPhase(run.run_id, null, {
-          startFromPhase: "phase2",
-          humanDecisionNote: `验收操作（${params.decision}）：${feedback}`,
-        }),
-      );
-      return updated;
+    } finally {
+      this.decisionLocks.delete(params.runId);
     }
   }
 
@@ -1535,7 +1814,7 @@ export class FeishuChannel {
     };
 
     try {
-      const resp: any = await cmd.client.im.chat.create({
+      const resp = await cmd.client.im.chat.create({
         params: { user_id_type: "open_id", set_bot_manager: true },
         data: { ...baseData, bot_id_list: botIds },
       });
@@ -1544,7 +1823,7 @@ export class FeishuChannel {
       }
       // Graceful personal-edition fallback when 230003 blocks bot-to-bot invite:
       // 1) Create true topic group with owner; 2) Try inviting stage bots via `--as user` (lark-cli)
-      const fallbackResp: any = await cmd.client.im.chat.create({
+      const fallbackResp = await cmd.client.im.chat.create({
         params: { user_id_type: "open_id", set_bot_manager: true },
         data: baseData,
       });
@@ -1553,9 +1832,9 @@ export class FeishuChannel {
         return await finalizeCreatedGroup(String(chatId), true);
       }
       return null;
-    } catch (err: any) {
+    } catch (err: unknown) {
       try {
-        const fallbackResp: any = await cmd.client.im.chat.create({
+        const fallbackResp = await cmd.client.im.chat.create({
           params: { user_id_type: "open_id", set_bot_manager: true },
           data: baseData,
         });
@@ -1566,8 +1845,10 @@ export class FeishuChannel {
       } catch {
         // log original error below
       }
+      const errRec = asRecord(err);
+      const errResp = asRecord(errRec?.response);
       console.warn(
-        `[FeishuChannel] createStageWorkerTopicGroup failed: ${JSON.stringify(err?.response?.data || err?.message || err).slice(0, 300)}`,
+        `[FeishuChannel] createStageWorkerTopicGroup failed: ${JSON.stringify(errResp?.data || (err instanceof Error ? err.message : err)).slice(0, 300)}`,
       );
       return null;
     }
@@ -1640,66 +1921,106 @@ export class FeishuChannel {
     }
 
     try {
-      const payload = JSON.parse(row.payload_json);
+      const payload = asRecord(JSON.parse(row.payload_json)) ?? {};
       if (row.target_type === "reply") {
-        const content = JSON.stringify({ text: String(payload.text || "") });
+        const text = String(payload.text || "");
+        const title = typeof payload.title === "string" ? payload.title : undefined;
+        const useRich = shouldRenderAsRichPost(text);
+        const postContent = useRich
+          ? JSON.stringify(buildFeishuPostPayload(text, { title }))
+          : "";
+        const plainContent = JSON.stringify({ text });
         try {
-          const res: any = await bot.client.im.message.reply({
+          const res = await bot.client.im.message.reply({
             path: { message_id: row.target_id },
             data: {
-              msg_type: "text",
-              content,
+              msg_type: useRich ? "post" : "text",
+              content: useRich ? postContent : plainContent,
               reply_in_thread: true,
             },
           });
-          if (res?.code && res.code !== 0) {
-            throw new Error(`Feishu reply code=${res.code} msg=${res.msg}`);
-          }
+          assertFeishuOk(res, "Feishu reply");
         } catch {
-          await bot.client.im.message.reply({
+          const fbRes = await bot.client.im.message.reply({
             path: { message_id: row.target_id },
-            data: { msg_type: "text", content },
+            data: { msg_type: "text", content: plainContent },
           });
+          assertFeishuOk(fbRes, "Feishu reply fallback");
         }
       } else if (row.target_type === "chat") {
         const text = String(payload.text || "");
+        const title = typeof payload.title === "string" ? payload.title : undefined;
+        const postContent = JSON.stringify(buildFeishuPostPayload(text, { title }));
+        const plainContent = JSON.stringify({ text });
         try {
-          const res: any = await bot.client.im.message.create({
-            params: { receive_id_type: "chat_id" },
-            data: {
-              receive_id: row.target_id,
-              msg_type: "text",
-              content: JSON.stringify({ text }),
-            },
-          });
-          if (res?.code && res.code !== 0) {
-            throw new Error(`Feishu code=${res.code} msg=${res.msg}`);
+          try {
+            const res = await bot.client.im.message.create({
+              params: { receive_id_type: "chat_id" },
+              data: {
+                receive_id: row.target_id,
+                msg_type: "post",
+                content: postContent,
+              },
+            });
+            assertFeishuOk(res, "Feishu chat post");
+          } catch (postErr) {
+            const errStr = postErr instanceof Error ? postErr.message : String(postErr);
+            // If bot is blocked from group (e.g. 230003), bubble to commander relay below;
+            // otherwise retry as plain text before failing.
+            if (errStr.includes("230003") || errStr.includes("230002")) {
+              throw postErr;
+            }
+            const textRes = await bot.client.im.message.create({
+              params: { receive_id_type: "chat_id" },
+              data: {
+                receive_id: row.target_id,
+                msg_type: "text",
+                content: plainContent,
+              },
+            });
+            assertFeishuOk(textRes, "Feishu chat text fallback");
           }
         } catch (chatErr) {
           // Graceful personal-edition relay: if a worker bot wasn't allowed into the group (230003),
-          // relay via commander (group manager) with clear role attribution so user never misses group progress!
+          // relay via commander (group manager) with clear role attribution in rich post format!
           const cmd = this.bots.get("commander");
           if (cmd && row.bot_role !== "commander") {
             const roleLabel =
               this.config.feishu.bots[row.bot_role as RoleName]?.display_name ||
               row.bot_role;
-            const relayRes: any = await cmd.client.im.message.create({
-              params: { receive_id_type: "chat_id" },
-              data: {
-                receive_id: row.target_id,
-                msg_type: "text",
-                content: JSON.stringify({ text: `【${roleLabel}】\n${text}` }),
-              },
-            });
-            if (relayRes?.code && relayRes.code !== 0) {
-              throw new Error(`Commander relay failed: code=${relayRes.code}`);
+            const relayPost = JSON.stringify(
+              buildFeishuPostPayload(text, {
+                title,
+                rolePrefix: `【${roleLabel}】`,
+              }),
+            );
+            try {
+              const relayRes = await cmd.client.im.message.create({
+                params: { receive_id_type: "chat_id" },
+                data: {
+                  receive_id: row.target_id,
+                  msg_type: "post",
+                  content: relayPost,
+                },
+              });
+              assertFeishuOk(relayRes, "Commander relay post");
+            } catch {
+              const relayTextRes = await cmd.client.im.message.create({
+                params: { receive_id_type: "chat_id" },
+                data: {
+                  receive_id: row.target_id,
+                  msg_type: "text",
+                  content: JSON.stringify({ text: `【${roleLabel}】\n${text}` }),
+                },
+              });
+              assertFeishuOk(relayTextRes, "Commander relay text fallback");
             }
           } else {
             throw chatErr;
           }
         }
       } else if (row.target_type === "chat_card") {
-        await bot.client.im.message.create({
+        const res = await bot.client.im.message.create({
           params: { receive_id_type: "chat_id" },
           data: {
             receive_id: row.target_id,
@@ -1707,10 +2028,11 @@ export class FeishuChannel {
             content: JSON.stringify(payload),
           },
         });
+        assertFeishuOk(res, "Feishu chat_card");
       } else if (row.target_type === "card") {
         const content = JSON.stringify(payload);
         try {
-          const res: any = await bot.client.im.message.reply({
+          const res = await bot.client.im.message.reply({
             path: { message_id: row.target_id },
             data: {
               msg_type: "interactive",
@@ -1718,17 +2040,16 @@ export class FeishuChannel {
               reply_in_thread: true,
             },
           });
-          if (res?.code && res.code !== 0) {
-            throw new Error(`Feishu card reply code=${res.code} msg=${res.msg}`);
-          }
+          assertFeishuOk(res, "Feishu card reply");
         } catch {
-          await bot.client.im.message.reply({
+          const fbRes = await bot.client.im.message.reply({
             path: { message_id: row.target_id },
             data: { msg_type: "interactive", content },
           });
+          assertFeishuOk(fbRes, "Feishu card reply fallback");
         }
       } else if (row.target_type === "dm_card") {
-        await bot.client.im.message.create({
+        const res = await bot.client.im.message.create({
           params: { receive_id_type: "open_id" },
           data: {
             receive_id: row.target_id,
@@ -1736,15 +2057,34 @@ export class FeishuChannel {
             content: JSON.stringify(payload),
           },
         });
+        assertFeishuOk(res, "Feishu dm_card");
       } else if (row.target_type === "dm_text") {
-        await bot.client.im.message.create({
-          params: { receive_id_type: "open_id" },
-          data: {
-            receive_id: row.target_id,
-            msg_type: "text",
-            content: JSON.stringify({ text: String(payload.text || "") }),
-          },
-        });
+        const text = String(payload.text || "");
+        const title = typeof payload.title === "string" ? payload.title : undefined;
+        const useRich = shouldRenderAsRichPost(text);
+        try {
+          const res = await bot.client.im.message.create({
+            params: { receive_id_type: "open_id" },
+            data: {
+              receive_id: row.target_id,
+              msg_type: useRich ? "post" : "text",
+              content: useRich
+                ? JSON.stringify(buildFeishuPostPayload(text, { title }))
+                : JSON.stringify({ text }),
+            },
+          });
+          assertFeishuOk(res, "Feishu dm_text");
+        } catch {
+          const fbRes = await bot.client.im.message.create({
+            params: { receive_id_type: "open_id" },
+            data: {
+              receive_id: row.target_id,
+              msg_type: "text",
+              content: JSON.stringify({ text }),
+            },
+          });
+          assertFeishuOk(fbRes, "Feishu dm_text fallback");
+        }
       } else if (row.target_type === "reaction") {
         await this.addReactionGet(row.bot_role as RoleName, row.target_id);
       }
@@ -1760,15 +2100,21 @@ export class FeishuChannel {
 
 function parseFeishuMessageText(msgType: string, rawContent: string): string {
   try {
-    const obj = JSON.parse(rawContent || "{}");
+    const obj = asRecord(JSON.parse(rawContent || "{}"));
+    if (!obj) return String(rawContent || "");
     if (msgType === "text" && typeof obj.text === "string") {
       return obj.text;
     }
     if (msgType === "post" && Array.isArray(obj.content)) {
       return obj.content
-        .map((line: any[]) =>
+        .map((line: unknown) =>
           Array.isArray(line)
-            ? line.map((el: any) => el.text || el.href || "").join("")
+            ? line
+                .map((elRaw: unknown) => {
+                  const el = asRecord(elRaw);
+                  return String(el?.text || el?.href || "");
+                })
+                .join("")
             : "",
         )
         .join("\n");
@@ -1808,7 +2154,7 @@ export function buildDispatchCard(params: {
       : params.kind === "development"
         ? "研发实现"
         : "研究→研发组合";
-  const actions: any[] = [];
+  const actions: Array<Record<string, unknown>> = [];
   if (params.workerChatId) {
     actions.push({
       tag: "button",
@@ -1873,7 +2219,7 @@ export function buildStageAcceptanceCard(params: {
     ? `${isDev ? "研发验收已处理" : "方案验收已处理"}｜${params.runId} ${params.projectName}`
     : `${isDev ? "🎉 研发交付待验收" : "📋 方案调研待验收"}｜${params.runId} ${params.projectName}`;
 
-  const elements: any[] = [
+  const elements: Array<Record<string, unknown>> = [
     {
       tag: "markdown",
       content: params.summaryLines.join("\n"),
@@ -1886,7 +2232,7 @@ export function buildStageAcceptanceCard(params: {
       content: `---\n**${params.resolvedBanner}**`,
     });
   } else {
-    const decisionButtons: any[] = [
+    const decisionButtons: Array<Record<string, unknown>> = [
       {
         tag: "button",
         text: { tag: "plain_text", content: "验收通过" },
@@ -1939,7 +2285,7 @@ export function buildStageAcceptanceCard(params: {
     elements.push({ tag: "action", actions: decisionButtons });
   }
 
-  const linkButtons: any[] = [];
+  const linkButtons: Array<Record<string, unknown>> = [];
   if (params.previewUrl) {
     linkButtons.push({
       tag: "button",

@@ -4,8 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  buildFeishuPostPayload,
   buildStageAcceptanceCard,
   formatWorkerGroupName,
+  normalizeMarkdownForFeishuPost,
+  shouldRenderAsRichPost,
 } from "../../src/channels/feishu/feishu-channel.js";
 import {
   buildIntentContract,
@@ -197,14 +200,14 @@ test("LarkCliClient detects XML/Markdown, updates same doc in-place, and retries
     assert.equal(calls.filter((c) => c.includes("+create")).length, 1);
     const updateCalls = calls.filter((c) => c.includes("+update"));
     assert.equal(updateCalls.length, 1);
-    assert.ok(updateCalls[0].includes("doxcnUNIQUE123"));
-    assert.ok(updateCalls[0].includes("user"));
+    assert.ok(updateCalls[0]?.includes("doxcnUNIQUE123"));
+    assert.ok(updateCalls[0]?.includes("user"));
     // Must have automatically granted Owner edit/full_access permission via drive +member-add
     const permCalls = calls.filter((c) => c.includes("+member-add"));
     assert.equal(permCalls.length, 1);
-    assert.ok(permCalls[0].includes("doxcnUNIQUE123"));
-    assert.ok(permCalls[0].includes("unionid"));
-    assert.ok(permCalls[0].includes("--yes"));
+    assert.ok(permCalls[0]?.includes("doxcnUNIQUE123"));
+    assert.ok(permCalls[0]?.includes("unionid"));
+    assert.ok(permCalls[0]?.includes("--yes"));
 
     // Second revision must update in-place without calling +create again
     await client.publishOrUpdateTaskDocument({
@@ -233,7 +236,7 @@ test("LarkCliClient reuses existing 10-任务 and creates missing YYYY-MM folder
     calls.push(args);
     if (args.includes("files") && args.includes("list")) {
       const paramsIdx = args.indexOf("--params");
-      const params = JSON.parse(args[paramsIdx + 1]);
+      const params = JSON.parse(args[paramsIdx + 1] ?? "{}");
       if (params.folder_token === "WlmhfoHxVlEP6pdbnpYcFZ6onee") {
         return {
           stdout: JSON.stringify({
@@ -278,8 +281,8 @@ test("LarkCliClient reuses existing 10-任务 and creates missing YYYY-MM folder
     // Reused 10-任务 (did NOT call +create-folder for 10-任务), only created 2026-12
     const createCalls = calls.filter((c) => c.includes("+create-folder"));
     assert.equal(createCalls.length, 1);
-    assert.ok(createCalls[0].includes("fld_tasks_10"));
-    assert.ok(createCalls[0].includes("2026-12"));
+    assert.ok(createCalls[0]?.includes("fld_tasks_10"));
+    assert.ok(createCalls[0]?.includes("2026-12"));
 
     // Second call hits cache with zero extra CLI calls
     const cached = await client.ensureMonthlyTaskFolder("planner", tmp, {
@@ -342,10 +345,10 @@ test("LarkCliClient resolves Feed Group tags by name and assigns research/dev ch
     assert.equal(calls.filter((c) => c.includes("+feed-group-list")).length, 1);
     const addCalls = calls.filter((c) => c.includes("batch_add_item"));
     assert.equal(addCalls.length, 2);
-    assert.ok(addCalls[0].includes('{"feed_group_id":"ofg_research_01"}'));
-    assert.ok(addCalls[0].includes('{"items":[{"feed_id":"oc_research_chat_1","feed_type":"chat"}]}'));
-    assert.ok(addCalls[1].includes('{"feed_group_id":"ofg_dev_02"}'));
-    assert.ok(addCalls[1].includes('{"items":[{"feed_id":"oc_dev_chat_1","feed_type":"chat"}]}'));
+    assert.ok(addCalls[0]?.includes('{"feed_group_id":"ofg_research_01"}'));
+    assert.ok(addCalls[0]?.includes('{"items":[{"feed_id":"oc_research_chat_1","feed_type":"chat"}]}'));
+    assert.ok(addCalls[1]?.includes('{"feed_group_id":"ofg_dev_02"}'));
+    assert.ok(addCalls[1]?.includes('{"items":[{"feed_id":"oc_dev_chat_1","feed_type":"chat"}]}'));
   } finally {
     store.close();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -393,4 +396,33 @@ test("buildStageAcceptanceCard includes manual confirm/reject buttons for resear
   const resolvedStr = JSON.stringify(resolvedCard);
   assert.ok(resolvedStr.includes("已手动确认：验收通过"));
   assert.ok(!resolvedStr.includes('"action":"stage_decision"'));
+});
+
+test("buildFeishuPostPayload converts worker group markdown into Feishu post rich text with title & headings", () => {
+  assert.equal(shouldRenderAsRichPost("收到"), false);
+  assert.equal(shouldRenderAsRichPost("**任务编号**：`SA-1`"), true);
+
+  const normalized = normalizeMarkdownForFeishuPost(
+    "# 主标题\n## 子标题\n```ts\nconst x = 1;",
+  );
+  assert.ok(normalized.includes("#### 主标题"));
+  assert.ok(normalized.includes("##### 子标题"));
+  assert.ok(normalized.endsWith("```"));
+
+  const post = buildFeishuPostPayload(
+    [
+      "📝 第 1/3 轮方案已提交，请圣裁评审",
+      "- **任务编号**：`SA-20261213-001`",
+      "",
+      "#### 方案核心摘要",
+      "# 架构总览",
+      "正文内容",
+    ].join("\n"),
+    { rolePrefix: "【SA-方案-导师】" },
+  );
+  assert.equal(post.zh_cn.title, "【SA-方案-导师】 📝 第 1/3 轮方案已提交，请圣裁评审");
+  const mdText = post.zh_cn.content[0]?.[0]?.text ?? "";
+  assert.ok(mdText.includes("**任务编号**"));
+  assert.ok(mdText.includes("##### 方案核心摘要") || mdText.includes("#### 方案核心摘要"));
+  assert.ok(mdText.includes("#### 架构总览"));
 });

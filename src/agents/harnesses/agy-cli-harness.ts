@@ -10,13 +10,23 @@ import {
   type ToolTraceEntry,
 } from "../types.js";
 
+const MAX_AGY_BUF_CHARS = 16 * 1024 * 1024;
+
+function asRecord(val: unknown): Record<string, unknown> | null {
+  return val && typeof val === "object" && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : null;
+}
+
 export interface AgyCliHarnessOptions {
   binaryPath?: string;
   spawnImpl?: typeof spawn;
 }
 
 /**
- * Antigravity CLI subprocess harness (`agy -p ... --output-format stream-json`).
+ * Antigravity CLI subprocess harness (`agy --input-format stream-json --output-format stream-json`).
+ * Always streams the prompt over stdin NDJSON (`{"event":"user","message":{"content":...}}`)
+ * to avoid argv size limits (E2BIG) and prevent prompts from leaking into process listings.
  */
 export class AgyCliHarness implements AgentHarness {
   readonly kind = "agy_cli" as const;
@@ -51,8 +61,8 @@ export class AgyCliHarness implements AgentHarness {
     const timeoutSec = Math.max(30, Math.ceil(hardTimeoutMs / 1000));
 
     const args: string[] = [
-      "-p",
-      prompt,
+      "--input-format",
+      "stream-json",
       "--output-format",
       "stream-json",
       "--dangerously-skip-permissions",
@@ -84,29 +94,48 @@ export class AgyCliHarness implements AgentHarness {
       const child = this.spawnImpl(this.binaryPath, args, {
         cwd: ctx.workspaceRoot,
         detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["pipe", "pipe", "pipe"],
         env: {
           ...process.env,
           NO_COLOR: "1",
         },
       });
 
+      if (child.stdin) {
+        child.stdin.on("error", () => {
+          // ignore EPIPE if child exits early
+        });
+        const ndjsonPayload = JSON.stringify({
+          event: "user",
+          message: { content: prompt },
+        });
+        child.stdin.end(`${ndjsonPayload}\n`, "utf8");
+      }
+
       let stdoutBuf = "";
       let stderrText = "";
       let streamedText = "";
       let finalResponse = "";
+      let resultStatus = "";
+      let resultError = "";
       let harnessSessionId: string | undefined;
       let timedOut = false;
       let aborted = false;
+      let cancelKillTimer: (() => void) | undefined;
       const toolTrace: ToolTraceEntry[] = [];
       const usage: TokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+
+      const triggerKill = () => {
+        cancelKillTimer?.();
+        cancelKillTimer = killProcessGroup(child.pid);
+      };
 
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
       const resetIdle = () => {
         if (idleTimer) clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
           timedOut = true;
-          killProcessGroup(child.pid);
+          triggerKill();
         }, idleTimeoutMs);
         idleTimer.unref?.();
       };
@@ -114,55 +143,70 @@ export class AgyCliHarness implements AgentHarness {
 
       const hardTimer = setTimeout(() => {
         timedOut = true;
-        killProcessGroup(child.pid);
+        triggerKill();
       }, hardTimeoutMs + 10_000);
       hardTimer.unref?.();
 
       const onAbort = () => {
         aborted = true;
-        killProcessGroup(child.pid);
+        triggerKill();
       };
       ctx.signal.addEventListener("abort", onAbort, { once: true });
 
       const processLine = (line: string) => {
         const trimmed = line.trim();
         if (!trimmed.startsWith("{")) return;
-        let evt: any;
+        let parsedRaw: unknown;
         try {
-          evt = JSON.parse(trimmed);
+          parsedRaw = JSON.parse(trimmed);
         } catch {
           return;
         }
+        const evt = asRecord(parsedRaw);
+        if (!evt) return;
 
         if (evt.conversation_id) {
           harnessSessionId = String(evt.conversation_id);
         }
 
-        if (evt.event === "step_update" && evt.step_update) {
-          const su = evt.step_update;
+        const su = asRecord(evt.step_update);
+        if (evt.event === "step_update" && su) {
           if (su.conversation_id) harnessSessionId = String(su.conversation_id);
           if (su.step_type === "agent_response" && su.text_delta) {
             const delta = String(su.text_delta);
-            streamedText += delta;
+            if (streamedText.length < MAX_AGY_BUF_CHARS) {
+              streamedText += delta;
+            }
             ctx.onTextDelta?.(delta);
           } else if (
             su.step_type &&
             su.step_type !== "user_input" &&
             su.step_type !== "agent_response" &&
             su.step_type !== "thought" &&
-            su.step_type !== "thinking"
+            su.step_type !== "thinking" &&
+            su.step_type !== "checkpoint"
           ) {
+            const toolInfo = asRecord(su.tool_info);
             const toolName = String(
-              su.tool_name || su.tool || su.name || su.step_type,
+              toolInfo?.name || su.tool_name || su.tool || su.name || su.step_type,
             );
             if (su.state === "DONE" || su.state === "ERROR") {
+              const toolError = asRecord(toolInfo?.error);
               const entry: ToolTraceEntry = {
                 tool: toolName,
-                input: su.input || su.arguments || su.command || su.query,
+                input:
+                  toolInfo?.parameters || su.input || su.arguments || su.command || su.query,
                 outputPreview: String(
-                  su.output || su.result || su.text_delta || su.summary || "",
+                  toolInfo?.output ||
+                    toolError?.message ||
+                    su.output ||
+                    su.result ||
+                    su.text_delta ||
+                    su.summary ||
+                    "",
                 ).slice(0, 400),
-                isError: su.state === "ERROR" || Boolean(su.error),
+                isError:
+                  su.state === "ERROR" || Boolean(su.error) || Boolean(toolInfo?.error),
                 timestamp: new Date().toISOString(),
                 durationMs:
                   typeof su.duration_seconds === "number"
@@ -173,20 +217,29 @@ export class AgyCliHarness implements AgentHarness {
               ctx.onToolTrace?.(entry);
             }
           }
-        } else if (evt.event === "result" && evt.result) {
-          const res = evt.result;
-          if (res.conversation_id) harnessSessionId = String(res.conversation_id);
-          if (typeof res.response === "string") {
-            finalResponse = res.response;
-          }
-          if (res.usage) {
-            usage.inputTokens = Number(res.usage.input_tokens || 0);
-            usage.outputTokens = Number(res.usage.output_tokens || 0);
-            usage.thinkingTokens = Number(res.usage.thinking_tokens || 0);
-            usage.cacheReadTokens = Number(res.usage.cache_read_tokens || 0);
-            usage.totalTokens = Number(
-              res.usage.total_tokens || usage.inputTokens + usage.outputTokens,
-            );
+        } else if (evt.event === "result") {
+          const res = asRecord(evt.result);
+          if (res) {
+            if (res.conversation_id) harnessSessionId = String(res.conversation_id);
+            if (typeof res.response === "string") {
+              finalResponse = res.response;
+            }
+            if (typeof res.status === "string") {
+              resultStatus = res.status;
+            }
+            if (typeof res.error === "string" && res.error.trim()) {
+              resultError = res.error.trim();
+            }
+            const u = asRecord(res.usage);
+            if (u) {
+              usage.inputTokens = Number(u.input_tokens || 0);
+              usage.outputTokens = Number(u.output_tokens || 0);
+              usage.thinkingTokens = Number(u.thinking_tokens || 0);
+              usage.cacheReadTokens = Number(u.cache_read_tokens || 0);
+              usage.totalTokens = Number(
+                u.total_tokens || usage.inputTokens + usage.outputTokens,
+              );
+            }
           }
         }
       };
@@ -199,6 +252,9 @@ export class AgyCliHarness implements AgentHarness {
           processLine(stdoutBuf.slice(0, idx));
           stdoutBuf = stdoutBuf.slice(idx + 1);
         }
+        if (stdoutBuf.length > MAX_AGY_BUF_CHARS) {
+          stdoutBuf = stdoutBuf.slice(-MAX_AGY_BUF_CHARS);
+        }
       });
 
       child.stderr?.on("data", (chunk: Buffer) => {
@@ -210,6 +266,7 @@ export class AgyCliHarness implements AgentHarness {
       child.on("error", (err) => {
         clearTimeout(hardTimer);
         if (idleTimer) clearTimeout(idleTimer);
+        cancelKillTimer?.();
         ctx.signal.removeEventListener("abort", onAbort);
         reject(err);
       });
@@ -217,6 +274,7 @@ export class AgyCliHarness implements AgentHarness {
       child.on("close", (code) => {
         clearTimeout(hardTimer);
         if (idleTimer) clearTimeout(idleTimer);
+        cancelKillTimer?.();
         ctx.signal.removeEventListener("abort", onAbort);
         if (stdoutBuf.trim()) processLine(stdoutBuf);
 
@@ -236,10 +294,11 @@ export class AgyCliHarness implements AgentHarness {
           reject(new Error(`agy_cli timed out after ${Date.now() - startedAt}ms`));
           return;
         }
-        if (code !== 0 && !text) {
+        if ((code !== 0 || resultStatus === "ERROR") && !text) {
+          const detail = resultError || stderrText.trim().slice(0, 500);
           reject(
             new Error(
-              `agy_cli exited with code ${code}: ${stderrText.trim().slice(0, 500)}`,
+              `agy_cli exited with code ${code}${resultStatus ? ` (${resultStatus})` : ""}: ${detail}`,
             ),
           );
           return;
@@ -250,7 +309,7 @@ export class AgyCliHarness implements AgentHarness {
           harness: "agy_cli",
           backend: "agy_cli",
           model: model || "agy-default",
-          finishReason: code === 0 ? "stop" : "error",
+          finishReason: code === 0 && resultStatus !== "ERROR" ? "stop" : "error",
           toolTrace,
           usage,
           durationMs: Date.now() - startedAt,

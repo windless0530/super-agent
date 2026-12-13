@@ -1,10 +1,11 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { ContentPart, ToolDefinition } from "../backends/types.js";
+import { killProcessGroup } from "../agents/harness.js";
 import type { RoleName } from "../config/schema.js";
 import type { HostSkillCatalog } from "../skills/host-skill-catalog.js";
+import type { ContentPart, ToolDefinition } from "./model-types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -23,8 +24,39 @@ export interface RegisteredTool {
   execute: (
     input: Record<string, unknown>,
     scope: ToolPermissionScope,
+    signal?: AbortSignal,
   ) => Promise<string | ContentPart[]>;
 }
+
+const READONLY_BRANCH_FLAGS = new Set([
+  "-a",
+  "--all",
+  "-r",
+  "--remotes",
+  "-v",
+  "-vv",
+  "--verbose",
+  "--list",
+  "--show-current",
+  "--merged",
+  "--no-merged",
+  "--contains",
+  "--no-contains",
+  "--sort",
+  "--format",
+]);
+
+const FORBIDDEN_FIND_FLAGS = new Set([
+  "-delete",
+  "-exec",
+  "-execdir",
+  "-ok",
+  "-okdir",
+  "-fprint",
+  "-fprint0",
+  "-fprintf",
+  "-fls",
+]);
 
 /**
  * Deterministic read-only CLI guard allowing safe, zero-side-effect local prechecks
@@ -48,19 +80,61 @@ export function isSafeReadOnlyCommand(argv: string[]): boolean {
   ) {
     return true;
   }
-  if (
-    bin === "git" &&
-    ["status", "diff", "log", "show", "rev-parse", "branch"].includes(rest[0] ?? "") &&
-    !rest.includes("-D") &&
-    !rest.includes("-d") &&
-    !rest.includes("-m")
-  ) {
+  if (bin === "git") {
+    const sub = rest[0] ?? "";
+    const subArgs = rest.slice(1);
+    // Reject file-writing or repo-retargeting git flags
+    if (
+      subArgs.some(
+        (a) =>
+          a === "--output" ||
+          a.startsWith("--output=") ||
+          a === "-c" ||
+          a === "--git-dir" ||
+          a.startsWith("--git-dir=") ||
+          a === "--work-tree" ||
+          a.startsWith("--work-tree="),
+      )
+    ) {
+      return false;
+    }
+    if (["status", "diff", "log", "show", "rev-parse"].includes(sub)) {
+      return true;
+    }
+    if (sub === "branch") {
+      // Only allow pure listing/inspection flags; reject creating/deleting/renaming branches
+      return subArgs.every((a) => {
+        if (!a.startsWith("-")) return false;
+        const flagName = a.includes("=") ? a.slice(0, a.indexOf("=")) : a;
+        return READONLY_BRANCH_FLAGS.has(flagName);
+      });
+    }
+    return false;
+  }
+  if (bin === "ls" || bin === "rg" || bin === "grep" || bin === "wc") {
     return true;
   }
-  if (bin === "ls" || bin === "rg" || bin === "grep" || bin === "find" || bin === "wc") {
-    return !rest.includes("-delete") && !rest.includes("-exec");
+  if (bin === "find") {
+    return !rest.some((a) => FORBIDDEN_FIND_FLAGS.has(a));
   }
   return false;
+}
+
+function realpathWithNearestAncestor(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  if (fs.existsSync(abs)) {
+    return fs.realpathSync(abs);
+  }
+  const missingSegments: string[] = [];
+  let cursor = abs;
+  while (!fs.existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    missingSegments.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+  const baseReal = fs.existsSync(cursor) ? fs.realpathSync(cursor) : cursor;
+  return path.join(baseReal, ...missingSegments);
 }
 
 export function resolveInsideWorkspace(workspaceDir: string, targetPath: string): string {
@@ -68,6 +142,11 @@ export function resolveInsideWorkspace(workspaceDir: string, targetPath: string)
   const resolved = path.resolve(root, targetPath);
   if (resolved !== root && !resolved.startsWith(root + path.sep)) {
     throw new Error(`Access denied outside workspace ${root}: ${targetPath}`);
+  }
+  const realRoot = realpathWithNearestAncestor(root);
+  const realTarget = realpathWithNearestAncestor(resolved);
+  if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+    throw new Error(`Access denied via symlink outside workspace ${realRoot}: ${targetPath}`);
   }
   return resolved;
 }
@@ -120,6 +199,7 @@ export class ToolRegistry {
     name: string,
     input: Record<string, unknown>,
     scope: ToolPermissionScope,
+    signal?: AbortSignal,
   ): Promise<string | ContentPart[]> {
     if (!this.isAllowedByPolicy(name)) {
       throw new Error(`Tool ${name} is denied by agent tool policy`);
@@ -134,7 +214,7 @@ export class ToolRegistry {
     if (tool.requiresShell && !scope.allowShell) {
       throw new Error(`Role ${scope.role} does not have shell permission for tool ${name}`);
     }
-    return tool.execute(input, scope);
+    return tool.execute(input, scope, signal);
   }
 
   private registerBuiltins(): void {
@@ -236,15 +316,16 @@ export class ToolRegistry {
           required: ["argv"],
         },
       },
-      execute: async (input, scope) => {
+      execute: async (input, scope, signal) => {
         const argv = Array.isArray(input.argv) ? input.argv.map(String) : [];
-        if (!isSafeReadOnlyCommand(argv)) {
+        if (!isSafeReadOnlyCommand(argv) || !argv[0]) {
           throw new Error(`Command rejected by read-only CLI guard: ${argv.join(" ")}`);
         }
         const { stdout, stderr } = await execFileAsync(argv[0], argv.slice(1), {
           cwd: scope.workspaceDir,
           timeout: 30_000,
           maxBuffer: 2 * 1024 * 1024,
+          signal,
         });
         return `${stdout}${stderr ? `\n[stderr]\n${stderr}` : ""}`.slice(0, 32_768);
       },
@@ -314,18 +395,95 @@ export class ToolRegistry {
         },
       },
       requiresShell: true,
-      execute: async (input, scope) => {
+      execute: async (input, scope, signal) => {
         const cmd = String(input.command || "");
-        const timeout = Math.min(300_000, Number(input.timeoutMs || 60_000));
-        const { stdout, stderr } = await execFileAsync("bash", ["-lc", cmd], {
-          cwd: scope.workspaceDir,
-          timeout,
-          maxBuffer: 4 * 1024 * 1024,
-        });
-        return `${stdout}${stderr ? `\n[stderr]\n${stderr}` : ""}`.slice(0, 32_768);
+        const timeout = Math.min(300_000, Math.max(1000, Number(input.timeoutMs || 60_000)));
+        return runDetachedShellCommand(cmd, scope.workspaceDir, timeout, signal);
       },
     });
   }
+}
+
+async function runDetachedShellCommand(
+  cmd: string,
+  cwd: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (signal?.aborted) {
+    throw new Error("Command aborted before execution");
+  }
+  return new Promise<string>((resolve, reject) => {
+    const child = spawn("bash", ["-lc", cmd], {
+      cwd,
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let aborted = false;
+    let cancelKill: (() => void) | undefined;
+
+    const triggerKill = () => {
+      cancelKill?.();
+      cancelKill = killProcessGroup(child.pid);
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      triggerKill();
+    }, timeoutMs);
+    timer.unref?.();
+
+    const onAbort = () => {
+      aborted = true;
+      triggerKill();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const MAX_CAPTURE = 65_536;
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stdout.length < MAX_CAPTURE) {
+        stdout += chunk.toString("utf8").slice(0, MAX_CAPTURE - stdout.length);
+      }
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderr.length < MAX_CAPTURE) {
+        stderr += chunk.toString("utf8").slice(0, MAX_CAPTURE - stderr.length);
+      }
+    });
+
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      cancelKill?.();
+      signal?.removeEventListener("abort", onAbort);
+      reject(err);
+    });
+
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      cancelKill?.();
+      signal?.removeEventListener("abort", onAbort);
+      if (aborted) {
+        reject(new Error("Command aborted"));
+        return;
+      }
+      if (timedOut) {
+        reject(new Error(`Command timed out after ${timeoutMs}ms`));
+        return;
+      }
+      if (code !== 0) {
+        reject(
+          new Error(
+            `Command exited with code ${code}: ${(stderr || stdout).trim().slice(0, 500)}`,
+          ),
+        );
+        return;
+      }
+      resolve(`${stdout}${stderr ? `\n[stderr]\n${stderr}` : ""}`.slice(0, 32_768));
+    });
+  });
 }
 
 export function defaultScopeForRole(

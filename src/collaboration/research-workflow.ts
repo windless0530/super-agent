@@ -49,10 +49,13 @@ export function extractOpenQuestions(markdown: string): OpenQuestion[] {
   const regex = /\b(OPEN-\d{2,3})\b\s*[:：-]?\s*(\[BLOCKING\])?\s*(.+)/gi;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(markdown)) !== null) {
-    const id = match[1].toUpperCase();
+    const rawId = match[1];
+    const rawText = match[3];
+    if (!rawId || !rawText) continue;
+    const id = rawId.toUpperCase();
     if (seen.has(id)) continue;
     seen.add(id);
-    const rawLine = match[3].trim();
+    const rawLine = rawText.trim();
     const blocking =
       Boolean(match[2]) || /\[BLOCKING\]/i.test(rawLine) || /阻塞/.test(rawLine);
     results.push({
@@ -66,7 +69,7 @@ export function extractOpenQuestions(markdown: string): OpenQuestion[] {
 
 export function parseReviewVerdict(rawText: string): ResearchReviewVerdict {
   const jsonMatch = rawText.match(/```json\s*([\s\S]*?)```/i) || rawText.match(/(\{[\s\S]*\})/);
-  if (jsonMatch) {
+  if (jsonMatch?.[1]) {
     try {
       const obj = JSON.parse(jsonMatch[1]);
       return {
@@ -174,19 +177,23 @@ export class ResearchWorkflow {
       const startMsg =
         round === startRound
           ? [
-              `收到指令，开始处理（任务 ${params.runId}）`,
-              `- 任务标题：${params.projectName || "技术调研方案"}`,
-              `- 任务目标：${params.prompt.slice(0, 300)}`,
-              params.humanRevisionInstruction
-                ? `- 本次修订要求：${params.humanRevisionInstruction.slice(0, 260)}`
-                : "",
-              `- 当前轮次：第 ${round}/${maxRounds} 轮深度调研与方案撰写中...`,
-            ]
-              .filter(Boolean)
-              .join("\n")
+              `🧭 接单开始调研｜第 ${round}/${maxRounds} 轮（${params.runId}）`,
+              `- **任务标题**：${params.projectName || "技术调研方案"}`,
+              `- **任务编号**：\`${params.runId}\``,
+              `- **当前状态**：第 ${round}/${maxRounds} 轮深度调研与方案撰写中...`,
+              "",
+              "#### 任务目标",
+              params.prompt.slice(0, 320),
+              ...(params.humanRevisionInstruction
+                ? ["", "#### 本次修订要求", params.humanRevisionInstruction.slice(0, 320)]
+                : []),
+            ].join("\n")
           : [
-              `收到第 ${round - 1} 轮评审反馈，开始第 ${round}/${maxRounds} 轮修订（任务 ${params.runId}）`,
-              `- 重点整改项：\n${lastFeedback.slice(0, 400)}`,
+              `🔄 收到第 ${round - 1} 轮审裁意见｜启动第 ${round}/${maxRounds} 轮修订`,
+              `- **任务编号**：\`${params.runId}\``,
+              "",
+              "#### 本轮重点整改项",
+              lastFeedback.slice(0, 500),
             ].join("\n");
 
       await params.onRoleMessage?.("planner", startMsg);
@@ -229,21 +236,18 @@ export class ResearchWorkflow {
       const hasRetrievalEvidence = plannerRes.toolTrace.length > 0;
       const roundOpenQs = extractOpenQuestions(draft);
       const uniqueTools = Array.from(new Set(plannerRes.toolTrace.map((t) => t.tool)));
-      const draftExcerpt = draft
-        .split("\n")
-        .filter((l) => l.trim().length > 0)
-        .slice(0, 12)
-        .join("\n")
-        .slice(0, 700);
+      const draftExcerpt = buildReadableExcerpt(draft, 12, 700);
 
       const submitMsg = [
-        `第 ${round} 轮的方案已经提交，请评审核对：`,
-        `- 任务编号：${params.runId}（第 ${round}/${maxRounds} 轮）`,
-        `- 检索证据：执行 ${plannerRes.toolTrace.length} 次工具调用${uniqueTools.length > 0 ? `（${uniqueTools.join(", ")}）` : "（无）"}`,
+        `📝 第 ${round}/${maxRounds} 轮方案已提交，请圣裁评审`,
+        `- **任务编号**：\`${params.runId}\``,
+        `- **检索证据**：执行 **${plannerRes.toolTrace.length}** 次工具调用${uniqueTools.length > 0 ? `（${uniqueTools.map((t) => `\`${t}\``).join("、")}）` : "（无）"}`,
         roundOpenQs.length > 0
-          ? `- 待决问题：${roundOpenQs.map((q) => `${q.id}${q.blocking ? "[BLOCKING]" : ""}`).join("、")}`
-          : "- 待决问题：无阻塞项",
-        `- 方案核心摘要：\n${draftExcerpt}`,
+          ? `- **待决问题**：${roundOpenQs.map((q) => `\`${q.id}\`${q.blocking ? " **[BLOCKING]**" : ""}`).join("、")}`
+          : "- **待决问题**：无阻塞项",
+        "",
+        "#### 方案核心摘要",
+        draftExcerpt || "_（详见完整方案正文）_",
       ].join("\n");
 
       await params.onRoleMessage?.("planner", submitMsg);
@@ -294,16 +298,20 @@ export class ResearchWorkflow {
       );
 
       const reviewMsg = [
-        `第 ${round} 轮评审结果：${verdict.approved ? "✅ 通过" : "❌ 打回修订"}`,
-        `- 任务编号：${params.runId}（第 ${round}/${maxRounds} 轮）`,
-        `- 证据审计：${verdict.evidenceAuditPassed ? `✅ 通过（核验 ${plannerRes.toolTrace.length} 条检索轨迹）` : "❌ 驳回（缺少真实检索硬证据）"}`,
-        `- 评审结论：${verdict.summary.slice(0, 500)}`,
-        verdict.issues.length > 0
-          ? `- 修改建议：\n${verdict.issues.map((iss, idx) => `  ${idx + 1}. ${iss}`).join("\n")}`
-          : "",
-      ]
-        .filter(Boolean)
-        .join("\n");
+        `${verdict.approved ? "✅" : "❌"} 第 ${round}/${maxRounds} 轮方案评审${verdict.approved ? "通过" : "打回修订"}`,
+        `- **任务编号**：\`${params.runId}\``,
+        `- **证据审计**：${verdict.evidenceAuditPassed ? `✅ 通过（核验 **${plannerRes.toolTrace.length}** 条检索轨迹）` : "❌ 驳回（缺少真实检索硬证据）"}`,
+        "",
+        "#### 评审结论",
+        verdict.summary.slice(0, 600),
+        ...(verdict.issues.length > 0
+          ? [
+              "",
+              "#### 整改建议",
+              ...verdict.issues.map((iss, idx) => `${idx + 1}. ${iss}`),
+            ]
+          : []),
+      ].join("\n");
 
       await params.onRoleMessage?.("plan_reviewer", reviewMsg);
       await params.onProgress?.(reviewMsg);
@@ -390,4 +398,26 @@ export class ResearchWorkflow {
   private saveCheckpoint(filePath: string, data: ResearchCheckpoint): void {
     fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf8");
   }
+}
+
+function buildReadableExcerpt(raw: string, maxLines: number, maxChars: number): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  // If author emitted DocxXML, strip XML tags into clean Markdown lines so Worker Group chat stays readable
+  const cleaned = /^<(?:docx|document|doc|title|h[1-6]|p|callout)\b/i.test(trimmed)
+    ? trimmed
+        .replace(/<(?:h1|title)[^>]*>([\s\S]*?)<\/(?:h1|title)>/gi, "\n#### $1\n")
+        .replace(/<h[2-6][^>]*>([\s\S]*?)<\/h[2-6]>/gi, "\n##### $1\n")
+        .replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, "\n- $1")
+        .replace(/<\/(?:p|div|tr|callout)>/gi, "\n")
+        .replace(/<[^>]+>/g, "")
+    : trimmed;
+
+  return cleaned
+    .split("\n")
+    .filter((l) => l.trim().length > 0)
+    .slice(0, maxLines)
+    .join("\n")
+    .slice(0, maxChars)
+    .trim();
 }

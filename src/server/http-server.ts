@@ -1,16 +1,21 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import type { AgentRegistry } from "../agents/registry.js";
+import type { AgentSnapshot } from "../agents/types.js";
 import type { DocCommentEditService } from "../channels/feishu/doc-edit-tools.js";
 import type {
   FeishuChannel,
   FeishuInboundEvent,
 } from "../channels/feishu/feishu-channel.js";
-import type { RoleName, RuntimeConfig } from "../config/schema.js";
+import type { LarkCliClient } from "../channels/feishu/lark-cli-client.js";
+import { ALL_ROLES, type RoleName, type RuntimeConfig } from "../config/schema.js";
 import type { Semaphore } from "../runtime/semaphore.js";
+import { resolveInsideWorkspace } from "../runtime/tool-registry.js";
 import type { HostSkillCatalog } from "../skills/host-skill-catalog.js";
 import type {
+  ControlCommandType,
   SqliteStore,
   StageDecisionKind,
   WorkflowKind,
@@ -23,22 +28,316 @@ import {
   renderDashboardHtml,
 } from "./dashboard.js";
 
+export interface WorkerRuntimeTelemetry {
+  uptimeSec: number;
+  memory: {
+    rssMb: number;
+    heapUsedMb: number;
+    limitMb: number;
+  };
+  concurrency: {
+    activeWorkflows: number;
+    maxWorkflows: number;
+    activeCliSubprocesses: number;
+    maxCliSubprocesses: number;
+  };
+  bots: Record<
+    string,
+    {
+      appId: string;
+      openId: string;
+      displayName: string;
+      connected: boolean;
+      cardCallbackReady: boolean;
+    }
+  >;
+  defaultHarness: string;
+  agents: AgentSnapshot[];
+}
+
 export interface HttpServerDeps {
   config: RuntimeConfig;
   store: SqliteStore;
   skillCatalog: HostSkillCatalog;
-  agentRegistry: AgentRegistry;
-  feishuChannel: FeishuChannel;
-  commentService: DocCommentEditService;
-  workflowSemaphore: Semaphore;
-  cliSemaphore: Semaphore;
+  larkCli?: LarkCliClient;
+  agentRegistry?: AgentRegistry;
+  feishuChannel?: FeishuChannel;
+  commentService?: DocCommentEditService;
+  workflowSemaphore?: Semaphore;
+  cliSemaphore?: Semaphore;
+}
+
+const SAFE_PREFIX_RE = /^\/[a-zA-Z0-9/_-]*$/;
+const DASHBOARD_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "frame-ancestors 'none'",
+  "base-uri 'self'",
+].join("; ");
+
+function timingSafeTokenEquals(expected: string, provided: string): boolean {
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(provided, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function isLoopbackAddress(addr?: string): boolean {
+  if (!addr) return false;
+  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+}
+
+function isProxiedRequest(req: http.IncomingMessage): boolean {
+  return Boolean(
+    req.headers["x-forwarded-for"] ||
+      req.headers["x-real-ip"] ||
+      req.headers["x-forwarded-host"] ||
+      req.headers["forwarded"],
+  );
+}
+
+function extractRequestToken(req: http.IncomingMessage): string {
+  const auth = req.headers.authorization;
+  if (typeof auth === "string" && auth.toLowerCase().startsWith("bearer ")) {
+    return auth.slice(7).trim();
+  }
+  const alt = req.headers["x-api-token"];
+  if (typeof alt === "string") {
+    return alt.trim();
+  }
+  return "";
 }
 
 export class SuperAgentHttpServer {
   private server: http.Server | null = null;
   private readonly startedAt = Date.now();
+  private readonly apiToken: string | null;
 
-  constructor(private readonly deps: HttpServerDeps) {}
+  constructor(private readonly deps: HttpServerDeps) {
+    this.apiToken = this.loadApiToken();
+  }
+
+  private loadApiToken(): string | null {
+    const envToken = process.env.SUPER_AGENT_API_TOKEN?.trim();
+    if (envToken) return envToken;
+    const tokenFile = this.deps.config.server.api_token_file;
+    if (tokenFile && fs.existsSync(tokenFile)) {
+      try {
+        const content = fs.readFileSync(tokenFile, "utf8").trim();
+        if (content) return content;
+      } catch {
+        // ignore unreadable token file
+      }
+    }
+    return null;
+  }
+
+  private baseSecurityHeaders(isHtml = false): Record<string, string> {
+    const headers: Record<string, string> = {
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+      "referrer-policy": "no-referrer",
+    };
+    if (isHtml) {
+      headers["content-security-policy"] = DASHBOARD_CSP;
+    }
+    return headers;
+  }
+
+  /**
+   * Authorizes control-plane / mutating endpoints:
+   * - If an API token is configured, requires a matching Bearer / X-API-Token header.
+   * - If no token is configured and the request is proxied or non-loopback:
+   *   - strict=true (RCE/replay/control-plane routes): fail-closed 403.
+   *   - strict=false (Dashboard UI decision actions): allowed only if no token configured.
+   */
+  private authorizeControlPlane(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    strict: boolean,
+  ): boolean {
+    if (this.apiToken) {
+      const provided = extractRequestToken(req);
+      if (!provided || !timingSafeTokenEquals(this.apiToken, provided)) {
+        this.sendJson(res, 401, {
+          ok: false,
+          error: "Unauthorized: valid Bearer token required",
+        });
+        return false;
+      }
+      return true;
+    }
+
+    if (strict && (isProxiedRequest(req) || !isLoopbackAddress(req.socket.remoteAddress))) {
+      this.sendJson(res, 403, {
+        ok: false,
+        error: "Forbidden: control-plane API requires configured API token for non-local requests",
+      });
+      return false;
+    }
+
+    return true;
+  }
+
+  private readWorkerTelemetry(): {
+    mode: "all" | "web";
+    workerOnline: boolean;
+    workerUpdatedAt: string | null;
+    telemetry: WorkerRuntimeTelemetry;
+  } {
+    const webMem = process.memoryUsage();
+    const webRssMb = Math.round((webMem.rss / 1024 / 1024) * 10) / 10;
+    const webHeapMb = Math.round((webMem.heapUsed / 1024 / 1024) * 10) / 10;
+
+    if (
+      this.deps.agentRegistry &&
+      this.deps.feishuChannel &&
+      this.deps.workflowSemaphore &&
+      this.deps.cliSemaphore
+    ) {
+      return {
+        mode: "all",
+        workerOnline: true,
+        workerUpdatedAt: new Date().toISOString(),
+        telemetry: {
+          uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
+          memory: {
+            rssMb: webRssMb,
+            heapUsedMb: webHeapMb,
+            limitMb: this.deps.config.server.memory_limit_mb,
+          },
+          concurrency: {
+            activeWorkflows: this.deps.workflowSemaphore.activeCount,
+            maxWorkflows: this.deps.workflowSemaphore.limit,
+            activeCliSubprocesses: this.deps.cliSemaphore.activeCount,
+            maxCliSubprocesses: this.deps.cliSemaphore.limit,
+          },
+          bots: this.deps.feishuChannel.getBotStatuses(),
+          defaultHarness: this.deps.agentRegistry.defaultHarness,
+          agents: this.deps.agentRegistry.getSnapshots(),
+        },
+      };
+    }
+
+    const row = this.deps.store.getRuntimeState("worker");
+    const updatedMs = row ? Date.parse(row.updated_at) : 0;
+    const workerOnline = Boolean(
+      row && row.status === "running" && Date.now() - updatedMs < 30_000,
+    );
+    if (row) {
+      try {
+        const parsed = JSON.parse(row.payload_json) as WorkerRuntimeTelemetry;
+        if (parsed && typeof parsed === "object") {
+          return {
+            mode: "web",
+            workerOnline,
+            workerUpdatedAt: row.updated_at,
+            telemetry: {
+              ...parsed,
+              bots: workerOnline
+                ? parsed.bots
+                : Object.fromEntries(
+                    Object.entries(parsed.bots || {}).map(([k, v]) => [
+                      k,
+                      { ...v, connected: false, cardCallbackReady: false },
+                    ]),
+                  ),
+            },
+          };
+        }
+      } catch {
+        // fallback to offline snapshot below
+      }
+    }
+
+    const fallbackBots: WorkerRuntimeTelemetry["bots"] = {};
+    for (const role of ALL_ROLES) {
+      const cfg = this.deps.config.feishu.bots[role];
+      fallbackBots[role] = {
+        appId: cfg.app_id,
+        openId: cfg.open_id,
+        displayName: cfg.display_name,
+        connected: false,
+        cardCallbackReady: false,
+      };
+    }
+    return {
+      mode: "web",
+      workerOnline: false,
+      workerUpdatedAt: row?.updated_at ?? null,
+      telemetry: {
+        uptimeSec: 0,
+        memory: {
+          rssMb: webRssMb,
+          heapUsedMb: webHeapMb,
+          limitMb: this.deps.config.server.memory_limit_mb,
+        },
+        concurrency: {
+          activeWorkflows: 0,
+          maxWorkflows: this.deps.config.concurrency.max_concurrent_workflows,
+          activeCliSubprocesses: 0,
+          maxCliSubprocesses: this.deps.config.concurrency.max_concurrent_cli_subprocesses,
+        },
+        bots: fallbackBots,
+        defaultHarness: this.deps.config.models.default_harness ?? "agy_cli",
+        agents: [],
+      },
+    };
+  }
+
+  private async dispatchToWorker(
+    commandType: ControlCommandType,
+    targetId: string | null,
+    payload: Record<string, unknown>,
+    timeoutMs = 8000,
+  ): Promise<
+    | { ok: true; statusCode: number; body: unknown }
+    | { ok: false; statusCode: number; error: string }
+  > {
+    const id = `cmd_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+    this.deps.store.enqueueControlCommand({
+      id,
+      command_type: commandType,
+      target_id: targetId,
+      payload_json: JSON.stringify(payload),
+    });
+
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const row = this.deps.store.getControlCommand(id);
+      if (row?.status === "done") {
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = row.result_json
+            ? (JSON.parse(row.result_json) as Record<string, unknown>)
+            : {};
+        } catch {
+          parsed = {};
+        }
+        const statusCode =
+          typeof parsed.statusCode === "number" ? parsed.statusCode : 200;
+        const body = "body" in parsed ? parsed.body : parsed;
+        return { ok: true, statusCode, body };
+      }
+      if (row?.status === "failed") {
+        return {
+          ok: false,
+          statusCode: 500,
+          error: row.error_text || "Worker command execution failed",
+        };
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+
+    return {
+      ok: false,
+      statusCode: 503,
+      error: `Worker did not respond to command ${commandType} (${id}) within ${timeoutMs}ms`,
+    };
+  }
 
   async start(): Promise<{ host: string; port: number }> {
     const server = http.createServer((req, res) => {
@@ -62,10 +361,20 @@ export class SuperAgentHttpServer {
 
   async stop(): Promise<void> {
     if (!this.server) return;
-    await new Promise<void>((resolve) => {
-      this.server!.close(() => resolve());
-    });
+    const srv = this.server;
     this.server = null;
+    srv.closeIdleConnections?.();
+    await new Promise<void>((resolve) => {
+      const forceTimer = setTimeout(() => {
+        srv.closeAllConnections?.();
+        resolve();
+      }, 2000);
+      forceTimer.unref?.();
+      srv.close(() => {
+        clearTimeout(forceTimer);
+        resolve();
+      });
+    });
   }
 
   private stripBasePath(pathname: string): { routePath: string; matchedBase: string } {
@@ -96,7 +405,10 @@ export class SuperAgentHttpServer {
       // Dashboard HTML
       if (isReadMethod && (routePath === "/" || routePath === "/dashboard")) {
         const html = renderDashboardHtml(matchedBase || this.detectHeaderBase(req));
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.writeHead(200, {
+          ...this.baseSecurityHeaders(true),
+          "content-type": "text/html; charset=utf-8",
+        });
         res.end(method === "HEAD" ? undefined : html);
         return;
       }
@@ -104,22 +416,22 @@ export class SuperAgentHttpServer {
       // Healthz
       if (isReadMethod && routePath === "/healthz") {
         const mem = process.memoryUsage();
+        const rt = this.readWorkerTelemetry();
         this.sendJson(res, 200, {
           ok: true,
+          mode: rt.mode,
+          workerOnline: rt.workerOnline,
+          workerUpdatedAt: rt.workerUpdatedAt,
           uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
           memory: {
             rssMb: Math.round((mem.rss / 1024 / 1024) * 10) / 10,
             heapUsedMb: Math.round((mem.heapUsed / 1024 / 1024) * 10) / 10,
+            workerRssMb: rt.mode === "web" ? rt.telemetry.memory.rssMb : undefined,
             limitMb: this.deps.config.server.memory_limit_mb,
           },
-          concurrency: {
-            activeWorkflows: this.deps.workflowSemaphore.activeCount,
-            maxWorkflows: this.deps.workflowSemaphore.limit,
-            activeCliSubprocesses: this.deps.cliSemaphore.activeCount,
-            maxCliSubprocesses: this.deps.cliSemaphore.limit,
-          },
-          bots: this.deps.feishuChannel.getBotStatuses(),
-          agents: this.deps.agentRegistry.getSnapshots().map((a) => ({
+          concurrency: rt.telemetry.concurrency,
+          bots: rt.telemetry.bots,
+          agents: rt.telemetry.agents.map((a) => ({
             id: a.id,
             role: a.role,
             displayName: a.displayName,
@@ -135,11 +447,12 @@ export class SuperAgentHttpServer {
 
       // GET /api/agents (read-only AgentRegistry snapshots)
       if (method === "GET" && routePath === "/api/agents") {
-        const agents = this.deps.agentRegistry.getSnapshots();
+        const rt = this.readWorkerTelemetry();
         this.sendJson(res, 200, {
-          count: agents.length,
-          defaultHarness: this.deps.agentRegistry.defaultHarness,
-          agents,
+          count: rt.telemetry.agents.length,
+          defaultHarness: rt.telemetry.defaultHarness,
+          workerOnline: rt.workerOnline,
+          agents: rt.telemetry.agents,
         });
         return;
       }
@@ -147,8 +460,9 @@ export class SuperAgentHttpServer {
       // POST /api/agents/:id/abort (abort specific sessionId or all sessions for agent)
       const agentAbortMatch = routePath.match(/^\/api\/agents\/([^/]+)\/abort$/);
       if (method === "POST" && agentAbortMatch) {
-        const agentId = decodeURIComponent(agentAbortMatch[1]);
-        const body: Record<string, any> = await readJsonBody(req).catch(() => ({}));
+        if (!this.authorizeControlPlane(req, res, true)) return;
+        const agentId = decodeURIComponent(agentAbortMatch[1] ?? "");
+        const body = await readJsonBody(req).catch((): Record<string, unknown> => ({}));
         const rawSessionId = body.sessionId ?? urlObj.searchParams.get("sessionId");
         const sessionId =
           typeof rawSessionId === "string" && rawSessionId.trim().length > 0
@@ -158,6 +472,20 @@ export class SuperAgentHttpServer {
           typeof body.reason === "string" && body.reason.trim().length > 0
             ? body.reason.trim()
             : undefined;
+
+        if (!this.deps.agentRegistry) {
+          const out = await this.dispatchToWorker("agent_abort", agentId, {
+            agentId,
+            sessionId,
+            reason,
+          });
+          if (!out.ok) {
+            this.sendJson(res, out.statusCode, { ok: false, error: out.error });
+            return;
+          }
+          this.sendJson(res, out.statusCode, out.body);
+          return;
+        }
 
         const abortRes = this.deps.agentRegistry.abort(agentId, sessionId, reason);
         if (!abortRes.found) {
@@ -192,8 +520,11 @@ export class SuperAgentHttpServer {
       // GET /api/agents/:id (single agent read-only snapshot)
       const agentGetMatch = routePath.match(/^\/api\/agents\/([^/]+)$/);
       if (method === "GET" && agentGetMatch) {
-        const agentId = decodeURIComponent(agentGetMatch[1]);
-        const snapshot = this.deps.agentRegistry.getSnapshot(agentId);
+        const agentId = decodeURIComponent(agentGetMatch[1] ?? "");
+        const rt = this.readWorkerTelemetry();
+        const snapshot = rt.telemetry.agents.find(
+          (a) => a.id === agentId || a.role === agentId,
+        );
         if (!snapshot) {
           this.sendJson(res, 404, { error: `Agent not found: ${agentId}` });
           return;
@@ -225,11 +556,17 @@ export class SuperAgentHttpServer {
           q: urlObj.searchParams.get("q") || undefined,
           status: urlObj.searchParams.get("status") || undefined,
         });
-        const botStatuses = Object.values(this.deps.feishuChannel.getBotStatuses());
+        const rt = this.readWorkerTelemetry();
+        const botStatuses = Object.values(rt.telemetry.bots);
         const botsOnline = botStatuses.filter((b) => b.connected).length;
-        const rssMb = Math.round((process.memoryUsage().rss / 1024 / 1024) * 10) / 10;
+        const webRssMb = Math.round((process.memoryUsage().rss / 1024 / 1024) * 10) / 10;
+        const rssMb =
+          rt.mode === "web" && rt.workerOnline
+            ? Math.round((webRssMb + rt.telemetry.memory.rssMb) * 10) / 10
+            : webRssMb;
         this.sendJson(res, 200, {
           memoryRssMb: rssMb,
+          workerOnline: rt.workerOnline,
           botsOnline,
           botsTotal: botStatuses.length,
           totalCount: allRuns.length,
@@ -245,13 +582,34 @@ export class SuperAgentHttpServer {
         /^\/api\/dashboard\/projects\/([^/]+)\/open-feishu$/,
       );
       if (method === "POST" && openFeishuMatch) {
-        const runId = decodeURIComponent(openFeishuMatch[1]);
+        const runId = decodeURIComponent(openFeishuMatch[1] ?? "");
         const body = await readJsonBody(req);
         const target = body.target === "group" ? "group" : "thread";
-        const resolved = await this.deps.feishuChannel.resolveFeishuDeepLink(
-          runId,
-          target,
-        );
+        let resolved: { ok: boolean; url: string; source: string; diagnostic?: string };
+        if (this.deps.feishuChannel) {
+          resolved = await this.deps.feishuChannel.resolveFeishuDeepLink(runId, target);
+        } else {
+          const run = this.deps.store.getWorkflowRun(runId);
+          if (!run) {
+            resolved = { ok: false, url: "", source: "fallback", diagnostic: `Run not found: ${runId}` };
+          } else if (this.deps.larkCli) {
+            resolved = await this.deps.larkCli.resolveFeishuAppLink({
+              target,
+              chatId: target === "group" ? run.worker_chat_id : run.thread_a_chat_id,
+              rootMessageId: target === "thread" ? run.thread_a_root_msg_id : null,
+              cwd: run.workspace_dir || this.deps.config.server.workspace_root,
+            });
+          } else {
+            const chatId = target === "group" ? run.worker_chat_id : run.thread_a_chat_id;
+            resolved = chatId
+              ? {
+                  ok: true,
+                  url: `https://applink.feishu.cn/client/chat/open?openChatId=${encodeURIComponent(chatId)}`,
+                  source: "fallback",
+                }
+              : { ok: false, url: "", source: "fallback", diagnostic: "missing chatId" };
+          }
+        }
         if (!resolved.ok || !resolved.url) {
           this.sendJson(res, 404, {
             ok: false,
@@ -266,7 +624,8 @@ export class SuperAgentHttpServer {
       // POST /api/dashboard/projects/:runId/decision
       const decisionMatch = routePath.match(/^\/api\/dashboard\/projects\/([^/]+)\/decision$/);
       if (method === "POST" && decisionMatch) {
-        const runId = decodeURIComponent(decisionMatch[1]);
+        if (!this.authorizeControlPlane(req, res, false)) return;
+        const runId = decodeURIComponent(decisionMatch[1] ?? "");
         const body = await readJsonBody(req);
         const decision = String(body.decision || "");
         const allowedDecisions: StageDecisionKind[] = [
@@ -283,13 +642,29 @@ export class SuperAgentHttpServer {
           });
           return;
         }
-        const updated = await this.deps.feishuChannel.applyStageDecision({
+        const decisionPayload = {
           runId,
           decision: decision as StageDecisionKind,
           feedback: body.feedback ? String(body.feedback) : undefined,
           repoUrl: body.repoUrl ? String(body.repoUrl) : undefined,
           decidedBy: String(body.decidedBy || "dashboard_owner"),
-        });
+        };
+
+        if (!this.deps.feishuChannel) {
+          const out = await this.dispatchToWorker(
+            "stage_decision",
+            runId,
+            decisionPayload,
+          );
+          if (!out.ok) {
+            this.sendJson(res, out.statusCode, { ok: false, error: out.error });
+            return;
+          }
+          this.sendJson(res, out.statusCode, out.body);
+          return;
+        }
+
+        const updated = await this.deps.feishuChannel.applyStageDecision(decisionPayload);
         if (!updated) {
           this.sendJson(res, 404, { error: `Run not found: ${runId}` });
           return;
@@ -300,6 +675,7 @@ export class SuperAgentHttpServer {
 
       // POST /api/chat
       if (method === "POST" && routePath === "/api/chat") {
+        if (!this.authorizeControlPlane(req, res, true)) return;
         const body = await readJsonBody(req);
         const role = String(body.role || "commander");
         const message = String(body.message || "").trim();
@@ -307,6 +683,42 @@ export class SuperAgentHttpServer {
           this.sendJson(res, 400, { error: "message is required" });
           return;
         }
+        let confinedWorkspace = this.deps.config.server.workspace_root;
+        if (typeof body.workspaceDir === "string" && body.workspaceDir.trim()) {
+          try {
+            confinedWorkspace = resolveInsideWorkspace(
+              this.deps.config.server.workspace_root,
+              body.workspaceDir.trim(),
+            );
+          } catch (err) {
+            this.sendJson(res, 403, {
+              ok: false,
+              error: err instanceof Error ? err.message : "workspaceDir outside allowed root",
+            });
+            return;
+          }
+        }
+        if (!this.deps.agentRegistry) {
+          const out = await this.dispatchToWorker(
+            "chat",
+            role,
+            {
+              role,
+              message,
+              sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
+              systemPrompt: typeof body.systemPrompt === "string" ? body.systemPrompt : undefined,
+              workspaceDir: confinedWorkspace,
+            },
+            120_000,
+          );
+          if (!out.ok) {
+            this.sendJson(res, out.statusCode, { ok: false, error: out.error });
+            return;
+          }
+          this.sendJson(res, out.statusCode, out.body);
+          return;
+        }
+
         const agent = this.deps.agentRegistry.get(role);
         if (!agent) {
           this.sendJson(res, 404, { error: `Agent not found: ${role}` });
@@ -320,10 +732,7 @@ export class SuperAgentHttpServer {
               `You are ${agent.displayName}. Reply concisely.`,
           ),
           messages: [{ role: "user", content: message }],
-          workspaceDir:
-            typeof body.workspaceDir === "string" && body.workspaceDir.trim()
-              ? body.workspaceDir.trim()
-              : this.deps.config.server.workspace_root,
+          workspaceDir: confinedWorkspace,
         });
         this.sendJson(res, 200, { ok: true, result });
         return;
@@ -335,6 +744,7 @@ export class SuperAgentHttpServer {
         return;
       }
       if (method === "POST" && routePath === "/api/workflows") {
+        if (!this.authorizeControlPlane(req, res, true)) return;
         const body = await readJsonBody(req);
         const prompt = String(body.prompt || "").trim();
         if (!prompt) {
@@ -342,6 +752,21 @@ export class SuperAgentHttpServer {
           return;
         }
         const kind = (body.kind || "research") as WorkflowKind;
+        if (!this.deps.feishuChannel) {
+          const out = await this.dispatchToWorker("create_workflow", null, {
+            prompt,
+            projectName: body.projectName ? String(body.projectName) : undefined,
+            kind,
+            repoUrl: body.repoUrl ? String(body.repoUrl) : null,
+            autoStart: body.autoStart !== false,
+          });
+          if (!out.ok) {
+            this.sendJson(res, out.statusCode, { ok: false, error: out.error });
+            return;
+          }
+          this.sendJson(res, out.statusCode, out.body);
+          return;
+        }
         const run = this.deps.feishuChannel.createRunAndBindThread({
           prompt,
           projectName: body.projectName ? String(body.projectName) : undefined,
@@ -358,7 +783,7 @@ export class SuperAgentHttpServer {
       // GET /api/workflows/:runId/transitions
       const wfTransMatch = routePath.match(/^\/api\/workflows\/([^/]+)\/transitions$/);
       if (method === "GET" && wfTransMatch) {
-        const runId = decodeURIComponent(wfTransMatch[1]);
+        const runId = decodeURIComponent(wfTransMatch[1] ?? "");
         this.sendJson(res, 200, {
           runId,
           transitions: this.deps.store.listStatusTransitions(runId, 200),
@@ -369,7 +794,7 @@ export class SuperAgentHttpServer {
       // GET /api/workflows/:runId
       const wfMatch = routePath.match(/^\/api\/workflows\/([^/]+)$/);
       if (method === "GET" && wfMatch) {
-        const runId = decodeURIComponent(wfMatch[1]);
+        const runId = decodeURIComponent(wfMatch[1] ?? "");
         const run = this.deps.store.getWorkflowRun(runId);
         if (!run) {
           this.sendJson(res, 404, { error: `Workflow not found: ${runId}` });
@@ -400,11 +825,25 @@ export class SuperAgentHttpServer {
       }
       const arbMatch = routePath.match(/^\/api\/arbitrations\/([^/]+)\/resolve$/);
       if (method === "POST" && arbMatch) {
-        const arbId = decodeURIComponent(arbMatch[1]);
+        if (!this.authorizeControlPlane(req, res, true)) return;
+        const arbId = decodeURIComponent(arbMatch[1] ?? "");
         const body = await readJsonBody(req);
         const decision = String(body.decision || "").trim();
         if (!decision) {
           this.sendJson(res, 400, { error: "decision is required" });
+          return;
+        }
+        if (!this.deps.feishuChannel) {
+          const out = await this.dispatchToWorker("resolve_arbitration", arbId, {
+            arbId,
+            decision,
+            decidedBy: String(body.decidedBy || "http_api"),
+          });
+          if (!out.ok) {
+            this.sendJson(res, out.statusCode, { ok: false, error: out.error });
+            return;
+          }
+          this.sendJson(res, out.statusCode, out.body);
           return;
         }
         const out = await this.deps.feishuChannel.resolveArbitration(
@@ -433,8 +872,9 @@ export class SuperAgentHttpServer {
         /^\/api\/feishu\/documents\/([^/]+)\/apply-comments$/,
       );
       if (method === "POST" && docApplyMatch) {
-        const fileToken = decodeURIComponent(docApplyMatch[1]);
-        const body: Record<string, any> = await readJsonBody(req).catch(() => ({}));
+        if (!this.authorizeControlPlane(req, res, true)) return;
+        const fileToken = decodeURIComponent(docApplyMatch[1] ?? "");
+        const body = await readJsonBody(req).catch((): Record<string, unknown> => ({}));
         if (body.commentText) {
           const binding = this.deps.store.getDocumentBinding(fileToken);
           if (binding) {
@@ -449,6 +889,20 @@ export class SuperAgentHttpServer {
             });
           }
         }
+        if (!this.deps.commentService) {
+          const out = await this.dispatchToWorker(
+            "apply_comments",
+            fileToken,
+            { fileToken },
+            30_000,
+          );
+          if (!out.ok) {
+            this.sendJson(res, out.statusCode, { ok: false, error: out.error });
+            return;
+          }
+          this.sendJson(res, out.statusCode, out.body);
+          return;
+        }
         const result = await this.deps.commentService.drainDocumentQueue(fileToken);
         this.sendJson(res, 200, { ok: true, ...result });
         return;
@@ -462,6 +916,16 @@ export class SuperAgentHttpServer {
 
       // POST /api/feishu/replay
       if (method === "POST" && routePath === "/api/feishu/replay") {
+        const allowReplay =
+          this.deps.config.server.allow_replay ?? process.env.NODE_ENV !== "production";
+        if (!allowReplay) {
+          this.sendJson(res, 403, {
+            ok: false,
+            error: "Forbidden: /api/feishu/replay is disabled in production",
+          });
+          return;
+        }
+        if (!this.authorizeControlPlane(req, res, true)) return;
         const body = await readJsonBody(req);
         const evt: FeishuInboundEvent = {
           eventId: String(body.eventId || `replay_${Date.now()}`),
@@ -476,6 +940,20 @@ export class SuperAgentHttpServer {
           text: String(body.text || ""),
           raw: body,
         };
+        if (!this.deps.feishuChannel) {
+          const out = await this.dispatchToWorker(
+            "feishu_replay",
+            evt.eventId,
+            evt as unknown as Record<string, unknown>,
+            30_000,
+          );
+          if (!out.ok) {
+            this.sendJson(res, out.statusCode, { ok: false, error: out.error });
+            return;
+          }
+          this.sendJson(res, out.statusCode, out.body);
+          return;
+        }
         const out = await this.deps.feishuChannel.handleInboundEvent(evt);
         this.sendJson(res, 200, out);
         return;
@@ -491,7 +969,7 @@ export class SuperAgentHttpServer {
 
   private detectHeaderBase(req: http.IncomingMessage): string {
     const prefix = req.headers["x-forwarded-prefix"];
-    if (typeof prefix === "string" && prefix.startsWith("/")) {
+    if (typeof prefix === "string" && SAFE_PREFIX_RE.test(prefix)) {
       return prefix.replace(/\/+$/, "");
     }
     return "";
@@ -506,6 +984,7 @@ export class SuperAgentHttpServer {
     );
     if (fs.existsSync(assetPath) && fs.statSync(assetPath).isFile()) {
       res.writeHead(200, {
+        ...this.baseSecurityHeaders(false),
         "content-type": "image/png",
         "cache-control": "public, max-age=300",
       });
@@ -515,6 +994,7 @@ export class SuperAgentHttpServer {
 
     const svg = fileName === "banner.png" ? FALLBACK_BANNER_SVG : FALLBACK_FAVICON_SVG;
     res.writeHead(200, {
+      ...this.baseSecurityHeaders(false),
       "content-type": "image/svg+xml; charset=utf-8",
       "cache-control": "public, max-age=300",
     });
@@ -528,6 +1008,7 @@ export class SuperAgentHttpServer {
   ): void {
     const body = JSON.stringify(payload);
     res.writeHead(status, {
+      ...this.baseSecurityHeaders(false),
       "content-type": "application/json; charset=utf-8",
       "content-length": Buffer.byteLength(body),
     });
@@ -535,7 +1016,7 @@ export class SuperAgentHttpServer {
   }
 }
 
-async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, any>> {
+async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
@@ -548,5 +1029,9 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, a
   }
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (!raw) return {};
-  return JSON.parse(raw);
+  const parsed: unknown = JSON.parse(raw);
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    return parsed as Record<string, unknown>;
+  }
+  return {};
 }

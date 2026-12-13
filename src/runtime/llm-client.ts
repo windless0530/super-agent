@@ -1,9 +1,10 @@
-import { loadProviderCredentials, type ProviderCredentials } from "../backends/direct-http.js";
-import type {
-  ChatMessage,
-  TokenUsage,
-  ToolDefinition,
-} from "../backends/types.js";
+import {
+  loadProviderCredentials,
+  type ChatMessage,
+  type ProviderCredentials,
+  type TokenUsage,
+  type ToolDefinition,
+} from "./model-types.js";
 import type { RoleModelConfig, RoleName } from "../config/schema.js";
 
 export interface LLMToolCall {
@@ -38,6 +39,12 @@ export interface LLMTurnOutcome {
  */
 export interface LLMClient {
   completeTurn(req: LLMTurnRequest): Promise<LLMTurnOutcome>;
+}
+
+function asRecord(val: unknown): Record<string, unknown> | null {
+  return val && typeof val === "object" && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : null;
 }
 
 class StreamIdleTimeoutError extends Error {
@@ -164,56 +171,69 @@ export class DirectHttpLLMClient implements LLMClient {
           const payload = line.slice(5).trim();
           if (!payload || payload === "[DONE]") continue;
 
-          let evt: any;
+          let parsedEvt: unknown;
           try {
-            evt = JSON.parse(payload);
+            parsedEvt = JSON.parse(payload);
           } catch {
             continue;
           }
+          const evt = asRecord(parsedEvt);
+          if (!evt) continue;
 
           if (creds.protocol === "anthropic") {
-            if (evt.type === "message_start" && evt.message?.usage) {
-              usage.inputTokens += Number(evt.message.usage.input_tokens || 0);
+            const msgObj = asRecord(evt.message);
+            const msgUsage = asRecord(msgObj?.usage);
+            const contentBlk = asRecord(evt.content_block);
+            const deltaObj = asRecord(evt.delta);
+            const evtUsage = asRecord(evt.usage);
+
+            if (evt.type === "message_start" && msgUsage) {
+              usage.inputTokens += Number(msgUsage.input_tokens || 0);
             } else if (
               evt.type === "content_block_start" &&
-              evt.content_block?.type === "tool_use"
+              contentBlk?.type === "tool_use"
             ) {
               anthropicToolBlocks.set(Number(evt.index ?? 0), {
-                id: String(evt.content_block.id || `tool_${Date.now()}`),
-                name: String(evt.content_block.name || ""),
+                id: String(contentBlk.id || `tool_${Date.now()}`),
+                name: String(contentBlk.name || ""),
                 jsonBuf: "",
               });
             } else if (evt.type === "content_block_delta") {
-              if (evt.delta?.type === "text_delta" && evt.delta.text) {
-                const delta = String(evt.delta.text);
+              if (deltaObj?.type === "text_delta" && deltaObj.text) {
+                const delta = String(deltaObj.text);
                 text += delta;
                 req.onTextDelta?.(delta);
               } else if (
-                evt.delta?.type === "input_json_delta" &&
-                evt.delta.partial_json
+                deltaObj?.type === "input_json_delta" &&
+                deltaObj.partial_json
               ) {
                 const blk = anthropicToolBlocks.get(Number(evt.index ?? 0));
-                if (blk) blk.jsonBuf += String(evt.delta.partial_json);
+                if (blk) blk.jsonBuf += String(deltaObj.partial_json);
               }
             } else if (evt.type === "message_delta") {
-              if (evt.usage?.output_tokens) {
-                usage.outputTokens = Number(evt.usage.output_tokens);
+              if (evtUsage?.output_tokens) {
+                usage.outputTokens = Number(evtUsage.output_tokens);
               }
-              if (evt.delta?.stop_reason === "max_tokens") {
+              if (deltaObj?.stop_reason === "max_tokens") {
                 finishReason = "length";
-              } else if (evt.delta?.stop_reason === "tool_use") {
+              } else if (deltaObj?.stop_reason === "tool_use") {
                 finishReason = "tool_use";
               }
             }
           } else {
-            const choice = evt.choices?.[0];
-            if (choice?.delta?.content) {
-              const delta = String(choice.delta.content);
+            const choices = Array.isArray(evt.choices) ? evt.choices : [];
+            const choice = asRecord(choices[0]);
+            const choiceDelta = asRecord(choice?.delta);
+            if (choiceDelta?.content) {
+              const delta = String(choiceDelta.content);
               text += delta;
               req.onTextDelta?.(delta);
             }
-            if (Array.isArray(choice?.delta?.tool_calls)) {
-              for (const tc of choice.delta.tool_calls) {
+            if (Array.isArray(choiceDelta?.tool_calls)) {
+              for (const tcRaw of choiceDelta.tool_calls) {
+                const tc = asRecord(tcRaw);
+                if (!tc) continue;
+                const fnObj = asRecord(tc.function);
                 const idx = Number(tc.index ?? 0);
                 const cur = openaiToolBlocks.get(idx) ?? {
                   id: String(tc.id || `call_${idx}`),
@@ -221,9 +241,9 @@ export class DirectHttpLLMClient implements LLMClient {
                   jsonBuf: "",
                 };
                 if (tc.id) cur.id = String(tc.id);
-                if (tc.function?.name) cur.name += String(tc.function.name);
-                if (tc.function?.arguments) {
-                  cur.jsonBuf += String(tc.function.arguments);
+                if (fnObj?.name) cur.name += String(fnObj.name);
+                if (fnObj?.arguments) {
+                  cur.jsonBuf += String(fnObj.arguments);
                 }
                 openaiToolBlocks.set(idx, cur);
               }
@@ -233,9 +253,10 @@ export class DirectHttpLLMClient implements LLMClient {
             } else if (choice?.finish_reason === "tool_calls") {
               finishReason = "tool_use";
             }
-            if (evt.usage) {
-              usage.inputTokens = Number(evt.usage.prompt_tokens || 0);
-              usage.outputTokens = Number(evt.usage.completion_tokens || 0);
+            const evtUsage = asRecord(evt.usage);
+            if (evtUsage) {
+              usage.inputTokens = Number(evtUsage.prompt_tokens || 0);
+              usage.outputTokens = Number(evtUsage.completion_tokens || 0);
             }
           }
         }
@@ -335,7 +356,7 @@ function buildOpenAIPayload(creds: ProviderCredentials, req: LLMTurnRequest) {
       ? `${creds.baseUrl}/chat/completions`
       : `${creds.baseUrl}/v1/chat/completions`;
 
-  const formattedMessages: any[] = [
+  const formattedMessages: Array<Record<string, unknown>> = [
     { role: "system", content: req.systemPrompt },
     ...req.messages.map((m) => {
       if (typeof m.content === "string") {

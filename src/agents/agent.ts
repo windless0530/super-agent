@@ -274,10 +274,13 @@ export class Agent {
     } catch (err) {
       this.totalRunsCount += 1;
       this.failedRunsCount += 1;
-      this.consecutiveFailuresCount += 1;
       this.lastRunTimestamp = new Date().toISOString();
       this.lastErrorTimestamp = this.lastRunTimestamp;
       this.lastErrorMessage = err instanceof Error ? err.message : String(err);
+      // User-initiated aborts should NOT count toward consecutive health failures / degraded state
+      if (!(err instanceof AgentAbortError)) {
+        this.consecutiveFailuresCount += 1;
+      }
       throw err;
     } finally {
       this.activeSessions.delete(sessionId);

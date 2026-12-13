@@ -9,12 +9,14 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.test.json",
     "lint": "eslint src tests",
     "test": "node --test --import tsx tests/unit/*.test.ts",
     "test:e2e": "node --test --import tsx tests/e2e/*.test.ts",
     "test:all": "node --test --import tsx tests/unit/*.test.ts tests/e2e/*.test.ts",
     "start": "node --max-old-space-size=768 dist/index.js",
+    "start:web": "node --max-old-space-size=256 dist/index.js --mode web",
+    "start:worker": "node --max-old-space-size=768 dist/index.js --mode worker",
     "dev": "node --max-old-space-size=768 --import tsx src/index.ts"
   },
   "dependencies": {

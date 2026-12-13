@@ -1,0 +1,21 @@
+[Unit]
+Description=Super Agent v2 Web Dashboard & HTTP API (SQLite-decoupled)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ubuntu/workspace/super-agent
+Environment=NODE_ENV=production
+Environment=SUPER_AGENT_MODE=web
+Environment=PATH=/home/ubuntu/.nvm/versions/node/v24.13.1/bin:/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=SUPER_AGENT_CONFIG=/home/ubuntu/workspace/super-agent/config/runtime.yaml
+ExecStart=/home/ubuntu/.nvm/versions/node/v24.13.1/bin/node --max-old-space-size=256 /home/ubuntu/workspace/super-agent/dist/index.js --mode web
+Restart=always
+RestartSec=2s
+TimeoutStopSec=5s
+MemoryHigh=256M
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target

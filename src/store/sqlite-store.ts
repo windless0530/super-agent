@@ -190,6 +190,37 @@ export interface PendingClarificationRow {
   updated_at: string;
 }
 
+export interface ServiceRuntimeStateRow {
+  service_name: string;
+  pid: number;
+  status: "running" | "stopped";
+  started_at: string;
+  updated_at: string;
+  payload_json: string;
+}
+
+export type ControlCommandType =
+  | "stage_decision"
+  | "agent_abort"
+  | "create_workflow"
+  | "resolve_arbitration"
+  | "apply_comments"
+  | "chat"
+  | "feishu_replay";
+
+export interface ControlCommandRow {
+  id: string;
+  command_type: ControlCommandType;
+  target_id: string | null;
+  payload_json: string;
+  status: "pending" | "processing" | "done" | "failed";
+  result_json: string | null;
+  error_text: string | null;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
 export class SqliteStore {
   public readonly db: DatabaseSync;
 
@@ -204,11 +235,35 @@ export class SqliteStore {
     this.migrate();
   }
 
+  private txDepth = 0;
+
   close(): void {
     this.db.close();
   }
 
   transaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      const sp = `sp_${this.txDepth}`;
+      this.txDepth += 1;
+      this.db.exec(`SAVEPOINT ${sp}`);
+      try {
+        const result = fn();
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        return result;
+      } catch (err) {
+        try {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+          this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        } catch {
+          // ignore savepoint rollback error
+        }
+        throw err;
+      } finally {
+        this.txDepth -= 1;
+      }
+    }
+
+    this.txDepth = 1;
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const result = fn();
@@ -221,6 +276,8 @@ export class SqliteStore {
         // ignore rollback error
       }
       throw err;
+    } finally {
+      this.txDepth = 0;
     }
   }
 
@@ -407,6 +464,58 @@ export class SqliteStore {
       );
       CREATE INDEX IF NOT EXISTS idx_transitions_run_time
         ON workflow_status_transitions(run_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_workflow_runs_status_created
+        ON workflow_runs(status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_channel_bindings_chat_root
+        ON channel_bindings(chat_id, root_message_id);
+      CREATE INDEX IF NOT EXISTS idx_arbitrations_run_status
+        ON arbitrations(run_id, status);
+      CREATE INDEX IF NOT EXISTS idx_document_bindings_run
+        ON document_bindings(run_id);
+
+      CREATE TABLE IF NOT EXISTS service_runtime_state (
+        service_name TEXT PRIMARY KEY,
+        pid INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS control_commands (
+        id TEXT PRIMARY KEY,
+        command_type TEXT NOT NULL,
+        target_id TEXT,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        result_json TEXT,
+        error_text TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        completed_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_control_commands_status_created
+        ON control_commands(status, created_at ASC);
+    `);
+
+    // Idempotent column migration: add next_retry_at to outbox_messages if missing
+    const outboxCols = this.db
+      .prepare("PRAGMA table_info(outbox_messages)")
+      .all() as Array<{ name: string }>;
+    if (!outboxCols.some((c) => c.name === "next_retry_at")) {
+      this.db.exec("ALTER TABLE outbox_messages ADD COLUMN next_retry_at TEXT");
+    }
+
+    // Deduplicate and normalize NULL root_message_id in channel_bindings so UNIQUE constraint holds
+    this.db.exec(`
+      DELETE FROM channel_bindings
+      WHERE root_message_id IS NULL
+        AND rowid NOT IN (
+          SELECT MIN(rowid) FROM channel_bindings
+          WHERE root_message_id IS NULL
+          GROUP BY binding_type, chat_id
+        );
+      UPDATE OR IGNORE channel_bindings SET root_message_id = '' WHERE root_message_id IS NULL;
     `);
   }
 
@@ -510,7 +619,7 @@ export class SqliteStore {
     status?: string;
   }): WorkflowRunRow[] {
     const clauses: string[] = [];
-    const params: any[] = [];
+    const params: Array<string | number> = [];
     if (filters?.date) {
       clauses.push("date(created_at, 'localtime') = ?");
       params.push(filters.date);
@@ -549,43 +658,76 @@ export class SqliteStore {
       .all(...params) as unknown as WorkflowRunRow[];
   }
 
+  private static readonly UPDATABLE_WORKFLOW_COLUMNS = new Set<string>([
+    "project_name",
+    "kind",
+    "status",
+    "phase",
+    "prompt",
+    "intent_contract",
+    "workspace_dir",
+    "repo_url",
+    "repo_dir",
+    "branch_name",
+    "preview_url",
+    "preview_port",
+    "research_doc_url",
+    "spec_doc_url",
+    "acceptance_doc_url",
+    "thread_a_chat_id",
+    "thread_a_root_msg_id",
+    "worker_chat_id",
+    "current_round",
+    "spec_sha256",
+    "open_questions_json",
+    "metadata_json",
+    "updated_at",
+  ]);
+
   updateWorkflowRun(
     runId: string,
     patch: Partial<Omit<WorkflowRunRow, "run_id" | "created_at">>,
     audit?: Partial<TransitionAuditContext>,
   ): WorkflowRunRow | undefined {
-    const keys = Object.keys(patch) as Array<keyof typeof patch>;
+    const keys = (Object.keys(patch) as Array<keyof typeof patch>).filter((k) =>
+      SqliteStore.UPDATABLE_WORKFLOW_COLUMNS.has(String(k)),
+    );
     if (keys.length === 0) return this.getWorkflowRun(runId);
 
-    const before = this.getWorkflowRun(runId);
-    if (!before) return undefined;
+    return this.transaction(() => {
+      const before = this.getWorkflowRun(runId);
+      if (!before) return undefined;
 
-    const sets = keys.map((k) => `${k} = ?`);
-    const values = keys.map((k) => patch[k] ?? null);
-    sets.push("updated_at = ?");
-    values.push(new Date().toISOString());
-    values.push(runId);
-    this.db
-      .prepare(`UPDATE workflow_runs SET ${sets.join(", ")} WHERE run_id = ?`)
-      .run(...values);
-
-    const nextStatus = patch.status ?? before.status;
-    const nextPhase = patch.phase ?? before.phase;
-    if (nextStatus !== before.status || nextPhase !== before.phase) {
-      this.recordStatusTransition({
-        run_id: runId,
-        from_status: before.status,
-        to_status: nextStatus,
-        from_phase: before.phase,
-        to_phase: nextPhase,
-        trigger_source: audit?.triggerSource ?? "workflow",
-        actor: audit?.actor ?? "system",
-        reason: audit?.reason ?? null,
-        metadata_json: audit?.metadata ? JSON.stringify(audit.metadata) : null,
+      const sets = keys.map((k) => `${k} = ?`);
+      const values: Array<string | number | null> = keys.map((k) => {
+        const v = patch[k];
+        return v === undefined ? null : v;
       });
-    }
+      sets.push("updated_at = ?");
+      values.push(new Date().toISOString());
+      values.push(runId);
+      this.db
+        .prepare(`UPDATE workflow_runs SET ${sets.join(", ")} WHERE run_id = ?`)
+        .run(...values);
 
-    return this.getWorkflowRun(runId);
+      const nextStatus = patch.status ?? before.status;
+      const nextPhase = patch.phase ?? before.phase;
+      if (nextStatus !== before.status || nextPhase !== before.phase) {
+        this.recordStatusTransition({
+          run_id: runId,
+          from_status: before.status,
+          to_status: nextStatus,
+          from_phase: before.phase,
+          to_phase: nextPhase,
+          trigger_source: audit?.triggerSource ?? "workflow",
+          actor: audit?.actor ?? "system",
+          reason: audit?.reason ?? null,
+          metadata_json: audit?.metadata ? JSON.stringify(audit.metadata) : null,
+        });
+      }
+
+      return this.getWorkflowRun(runId);
+    });
   }
 
   recordStatusTransition(
@@ -732,10 +874,12 @@ export class SqliteStore {
   }
 
   listReadyOutbox(limit = 20): OutboxMessageRow[] {
+    const nowIso = new Date().toISOString();
     return this.db
       .prepare(
         `SELECT o.* FROM outbox_messages o
          WHERE o.status = 'pending'
+           AND (o.next_retry_at IS NULL OR o.next_retry_at <= ?)
            AND (
              o.depends_on_id IS NULL
              OR EXISTS (
@@ -746,7 +890,7 @@ export class SqliteStore {
          ORDER BY o.priority ASC, o.created_at ASC
          LIMIT ?`,
       )
-      .all(limit) as unknown as OutboxMessageRow[];
+      .all(nowIso, limit) as unknown as OutboxMessageRow[];
   }
 
   listOutbox(limit = 100): OutboxMessageRow[] {
@@ -758,22 +902,57 @@ export class SqliteStore {
   markOutboxSent(id: string): void {
     this.db
       .prepare(
-        "UPDATE outbox_messages SET status = 'sent', sent_at = ?, attempts = attempts + 1 WHERE id = ?",
+        "UPDATE outbox_messages SET status = 'sent', sent_at = ?, next_retry_at = NULL, attempts = attempts + 1 WHERE id = ?",
       )
       .run(new Date().toISOString(), id);
   }
 
   markOutboxRetry(id: string, error: string, maxAttempts = 5): void {
-    const row = this.db
-      .prepare("SELECT attempts FROM outbox_messages WHERE id = ?")
-      .get(id) as { attempts: number } | undefined;
-    const nextAttempts = (row?.attempts ?? 0) + 1;
-    const nextStatus = nextAttempts >= maxAttempts ? "failed" : "pending";
-    this.db
-      .prepare(
-        "UPDATE outbox_messages SET status = ?, attempts = ?, last_error = ? WHERE id = ?",
-      )
-      .run(nextStatus, nextAttempts, error.slice(0, 1000), id);
+    const BACKOFF_SECONDS = [5, 15, 60, 300] as const;
+    this.transaction(() => {
+      const row = this.db
+        .prepare("SELECT attempts FROM outbox_messages WHERE id = ?")
+        .get(id) as { attempts: number } | undefined;
+      const nextAttempts = (row?.attempts ?? 0) + 1;
+      const isFailed = nextAttempts >= maxAttempts;
+      const nextStatus = isFailed ? "failed" : "pending";
+      const delaySec =
+        BACKOFF_SECONDS[Math.min(nextAttempts - 1, BACKOFF_SECONDS.length - 1)] ?? 300;
+      const nextRetryAt = isFailed
+        ? null
+        : new Date(Date.now() + delaySec * 1000).toISOString();
+
+      this.db
+        .prepare(
+          "UPDATE outbox_messages SET status = ?, attempts = ?, last_error = ?, next_retry_at = ? WHERE id = ?",
+        )
+        .run(nextStatus, nextAttempts, error.slice(0, 1000), nextRetryAt, id);
+
+      if (isFailed) {
+        // Cascade-fail dependent pending messages so they never deadlock forever
+        this.cascadeFailDependentOutbox(id, `Upstream dependency ${id} failed`);
+      }
+    });
+  }
+
+  private cascadeFailDependentOutbox(failedId: string, reason: string): void {
+    const queue = [failedId];
+    while (queue.length > 0) {
+      const parentId = queue.shift()!;
+      const children = this.db
+        .prepare(
+          "SELECT id FROM outbox_messages WHERE depends_on_id = ? AND status = 'pending'",
+        )
+        .all(parentId) as Array<{ id: string }>;
+      for (const child of children) {
+        this.db
+          .prepare(
+            "UPDATE outbox_messages SET status = 'failed', last_error = ?, next_retry_at = NULL WHERE id = ?",
+          )
+          .run(reason.slice(0, 1000), child.id);
+        queue.push(child.id);
+      }
+    }
   }
 
   // ---- channel_bindings ----
@@ -788,7 +967,7 @@ export class SqliteStore {
         binding.run_id,
         binding.binding_type,
         binding.chat_id,
-        binding.root_message_id,
+        binding.root_message_id ?? "",
         new Date().toISOString(),
       );
   }
@@ -859,6 +1038,27 @@ export class SqliteStore {
     return this.db
       .prepare("SELECT * FROM document_bindings ORDER BY updated_at DESC")
       .all() as unknown as DocumentBindingRow[];
+  }
+
+  /**
+   * Lists document bindings belonging to non-terminal runs or runs updated within recentDays.
+   * Prevents comment polling from growing linearly with historical archived documents.
+   */
+  listActiveDocumentBindings(recentDays = 14): DocumentBindingRow[] {
+    const cutoffIso = new Date(
+      Date.now() - Math.max(1, recentDays) * 24 * 60 * 60 * 1000,
+    ).toISOString();
+    return this.db
+      .prepare(
+        `SELECT d.* FROM document_bindings d
+         LEFT JOIN workflow_runs w ON w.run_id = d.run_id
+         WHERE w.run_id IS NULL
+            OR w.status NOT IN ('调研成功', '研发成功', '调研失败', '研发失败')
+            OR w.updated_at >= ?
+            OR d.updated_at >= ?
+         ORDER BY d.updated_at DESC`,
+      )
+      .all(cutoffIso, cutoffIso) as unknown as DocumentBindingRow[];
   }
 
   touchDocumentPollTime(fileToken: string): void {
@@ -934,6 +1134,15 @@ export class SqliteStore {
     return this.db
       .prepare("SELECT * FROM comment_edit_tasks ORDER BY created_at DESC LIMIT ?")
       .all(limit) as unknown as CommentEditTaskRow[];
+  }
+
+  resetRunningCommentEditsToQueued(): number {
+    const res = this.db
+      .prepare(
+        "UPDATE comment_edit_tasks SET status = 'queued', updated_at = ? WHERE status = 'running'",
+      )
+      .run(new Date().toISOString());
+    return Number(res.changes);
   }
 
   updateCommentEditTask(
@@ -1097,6 +1306,121 @@ export class SqliteStore {
         "UPDATE pending_clarifications SET status = ?, answers_json = ?, updated_at = ? WHERE id = ?",
       )
       .run(status, answersJson ?? null, new Date().toISOString(), id);
+  }
+
+  // ---- service_runtime_state (Worker -> Web telemetry via SQLite) ----
+  upsertRuntimeState(row: Omit<ServiceRuntimeStateRow, "updated_at">): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO service_runtime_state (service_name, pid, status, started_at, updated_at, payload_json)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(service_name) DO UPDATE SET
+           pid = excluded.pid,
+           status = excluded.status,
+           started_at = excluded.started_at,
+           updated_at = excluded.updated_at,
+           payload_json = excluded.payload_json`,
+      )
+      .run(
+        row.service_name,
+        row.pid,
+        row.status,
+        row.started_at,
+        now,
+        row.payload_json,
+      );
+  }
+
+  getRuntimeState(serviceName: string): ServiceRuntimeStateRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM service_runtime_state WHERE service_name = ?")
+      .get(serviceName) as ServiceRuntimeStateRow | undefined;
+  }
+
+  // ---- control_commands (Web -> Worker command bus via SQLite) ----
+  enqueueControlCommand(cmd: {
+    id: string;
+    command_type: ControlCommandType;
+    target_id?: string | null;
+    payload_json: string;
+  }): ControlCommandRow {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO control_commands (
+          id, command_type, target_id, payload_json, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
+      )
+      .run(
+        cmd.id,
+        cmd.command_type,
+        cmd.target_id ?? null,
+        cmd.payload_json,
+        now,
+        now,
+      );
+    return this.getControlCommand(cmd.id)!;
+  }
+
+  getControlCommand(id: string): ControlCommandRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM control_commands WHERE id = ?")
+      .get(id) as ControlCommandRow | undefined;
+  }
+
+  claimPendingControlCommands(limit = 20): ControlCommandRow[] {
+    return this.transaction(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM control_commands
+           WHERE status = 'pending'
+           ORDER BY created_at ASC
+           LIMIT ?`,
+        )
+        .all(limit) as unknown as ControlCommandRow[];
+      const now = new Date().toISOString();
+      const upd = this.db.prepare(
+        "UPDATE control_commands SET status = 'processing', updated_at = ? WHERE id = ?",
+      );
+      for (const r of rows) {
+        upd.run(now, r.id);
+        r.status = "processing";
+        r.updated_at = now;
+      }
+      return rows;
+    });
+  }
+
+  completeControlCommand(id: string, resultJson: string): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE control_commands
+         SET status = 'done', result_json = ?, error_text = NULL, updated_at = ?, completed_at = ?
+         WHERE id = ?`,
+      )
+      .run(resultJson, now, now, id);
+  }
+
+  failControlCommand(id: string, errorText: string): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE control_commands
+         SET status = 'failed', error_text = ?, updated_at = ?, completed_at = ?
+         WHERE id = ?`,
+      )
+      .run(errorText.slice(0, 2000), now, now, id);
+  }
+
+  resetStaleProcessingCommands(): number {
+    const res = this.db
+      .prepare(
+        "UPDATE control_commands SET status = 'pending', updated_at = ? WHERE status = 'processing'",
+      )
+      .run(new Date().toISOString());
+    return Number(res.changes);
   }
 
   // ---- Crash Recovery Snapshot ----

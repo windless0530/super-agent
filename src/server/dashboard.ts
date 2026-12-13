@@ -292,7 +292,11 @@ export function mapRunToDashboardDTO(run: WorkflowRunRow): DashboardProjectDTO {
 }
 
 export function renderDashboardHtml(basePath: string): string {
-  const bp = basePath === "/" ? "" : basePath.replace(/\/+$/, "");
+  const safeBase =
+    typeof basePath === "string" && /^\/[a-zA-Z0-9/_-]*$/.test(basePath)
+      ? basePath
+      : "";
+  const bp = safeBase === "/" ? "" : safeBase.replace(/\/+$/, "");
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -542,19 +546,28 @@ export function renderDashboardHtml(basePath: string): string {
     .seg-failed { background: var(--accent-red); }
 
     .dist-legend {
-      display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 8px;
-    }
-    .dist-item {
       display: flex;
       align-items: center;
-      gap: 6px;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px 14px;
+    }
+    .dist-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
       font-size: 12px;
       color: var(--ink-secondary);
       cursor: pointer;
+      white-space: nowrap;
+      padding: 2px 5px;
+      margin: -2px -5px;
+      transition: background-color 0.12s ease, color 0.12s ease;
     }
-    .dist-item:hover { color: var(--ink-primary); }
+    .dist-item:hover {
+      color: var(--ink-primary);
+      background: #eef4fb;
+    }
     .swatch {
       width: 8px;
       height: 8px;
@@ -565,7 +578,7 @@ export function renderDashboardHtml(basePath: string): string {
       font-weight: 700;
       font-variant-numeric: tabular-nums;
       color: var(--ink-primary);
-      margin-left: auto;
+      margin-left: 1px;
     }
     .tile-foot {
       font-size: 12px;
@@ -1048,11 +1061,17 @@ export function renderDashboardHtml(basePath: string): string {
       border-left: 1px solid var(--border-strong);
       background: #ffffff;
       color: var(--ink-secondary);
-      font-size: 11px;
-      font-weight: 600;
-      padding: 2px 8px;
+      padding: 0 7px;
       cursor: pointer;
-      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background-color 0.12s ease, color 0.12s ease;
+    }
+    .btn-copy svg {
+      width: 13px;
+      height: 13px;
+      display: block;
     }
     .btn-copy:hover { background: var(--accent-blue); color: #ffffff; }
     .btn-copy.copied { background: var(--accent-green); color: #ffffff; }
@@ -1402,14 +1421,18 @@ export function renderDashboardHtml(basePath: string): string {
         margin-bottom: 6px;
       }
       .dist-legend {
-        grid-template-columns: repeat(4, minmax(0, 1fr));
-        gap: 6px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 4px 10px;
       }
       .dist-item {
         gap: 4px;
         font-size: 11px;
         white-space: nowrap;
-        min-width: 0;
+        padding: 1px 3px;
+        margin: -1px -3px;
       }
       .swatch { width: 6px; height: 6px; }
       .tile-foot {
@@ -1520,22 +1543,22 @@ export function renderDashboardHtml(basePath: string): string {
           <div class="dist-seg seg-failed" id="seg-failed" style="width:0%"></div>
         </div>
         <div class="dist-legend">
-          <div class="dist-item" onclick="quickFilterStatus('已交付')" title="筛选已交付任务">
+          <div class="dist-item" data-quick-status="已交付" title="筛选已交付任务">
             <span class="swatch seg-delivered"></span><span>已交付</span><span class="dist-num" id="dist-delivered">0</span>
           </div>
-          <div class="dist-item" onclick="quickFilterStatus('待验收')" title="筛选待验收任务">
+          <div class="dist-item" data-quick-status="待验收" title="筛选待验收任务">
             <span class="swatch seg-pending"></span><span>待验收</span><span class="dist-num" id="dist-pending">0</span>
           </div>
-          <div class="dist-item" onclick="quickFilterStatus('进行中')" title="筛选进行中任务">
+          <div class="dist-item" data-quick-status="进行中" title="筛选进行中任务">
             <span class="swatch seg-active"></span><span>进行中</span><span class="dist-num" id="dist-active">0</span>
           </div>
-          <div class="dist-item" onclick="quickFilterStatus('异常')" title="筛选异常任务">
+          <div class="dist-item" data-quick-status="异常" title="筛选异常任务">
             <span class="swatch seg-failed"></span><span>异常</span><span class="dist-num" id="dist-failed">0</span>
           </div>
         </div>
       </div>
 
-      <div class="metro-tile tile-pending clickable" onclick="quickFilterStatus('待验收')">
+      <div class="metro-tile tile-pending clickable" data-quick-status="待验收">
         <div class="tile-head">
           <span class="tile-title">待人工验收</span>
           <span class="tile-hint tile-hint-en">Gate</span>
@@ -1547,7 +1570,7 @@ export function renderDashboardHtml(basePath: string): string {
         </div>
       </div>
 
-      <div class="metro-tile tile-active clickable" onclick="quickFilterStatus('进行中')">
+      <div class="metro-tile tile-active clickable" data-quick-status="进行中">
         <div class="tile-head">
           <span class="tile-title">活跃执行中</span>
           <span class="tile-hint tile-hint-en">Running</span>
@@ -1560,7 +1583,7 @@ export function renderDashboardHtml(basePath: string): string {
         </div>
       </div>
 
-      <div class="metro-tile tile-archived clickable" onclick="quickFilterStatus('已归档')">
+      <div class="metro-tile tile-archived clickable" data-quick-status="已归档">
         <div class="tile-head">
           <span class="tile-title">已归档结论</span>
           <span class="tile-hint tile-hint-en">Closed</span>
@@ -1721,25 +1744,35 @@ export function renderDashboardHtml(basePath: string): string {
     }
 
     // Flat Metro quick-date buttons: 全部、今天、昨天（MM-DD）、MM-DD、MM-DD、MM-DD
-    const datePillItems = [
-      { val: 'all', label: '全部' },
-      { val: formatLocalDateOffset(0), label: '今天' },
-      { val: formatLocalDateOffset(1), label: '昨天（' + formatLocalDateOffset(1).slice(5) + '）' },
-      { val: formatLocalDateOffset(2), label: formatLocalDateOffset(2).slice(5) },
-      { val: formatLocalDateOffset(3), label: formatLocalDateOffset(3).slice(5) },
-      { val: formatLocalDateOffset(4), label: formatLocalDateOffset(4).slice(5) },
-    ];
     const elDatePills = document.getElementById('date-pills');
-    elDatePills.innerHTML = datePillItems.map((it, i) =>
-      '<button type="button" class="date-pill-btn' + (i === 0 ? ' active' : '') +
-      '" data-val="' + it.val + '">' + it.label + '</button>'
-    ).join('');
-    const datePillBtns = Array.from(elDatePills.querySelectorAll('.date-pill-btn'));
+    let lastRenderedToday = '';
+
+    function renderDatePills(activeDateVal) {
+      const todayKey = formatLocalDateOffset(0);
+      lastRenderedToday = todayKey;
+      const items = [
+        { val: 'all', label: '全部' },
+        { val: todayKey, label: '今天' },
+        { val: formatLocalDateOffset(1), label: '昨天（' + formatLocalDateOffset(1).slice(5) + '）' },
+        { val: formatLocalDateOffset(2), label: formatLocalDateOffset(2).slice(5) },
+        { val: formatLocalDateOffset(3), label: formatLocalDateOffset(3).slice(5) },
+        { val: formatLocalDateOffset(4), label: formatLocalDateOffset(4).slice(5) },
+      ];
+      const targetVal = activeDateVal || 'all';
+      elDatePills.innerHTML = items.map((it) =>
+        '<button type="button" class="date-pill-btn' + (it.val === targetVal ? ' active' : '') +
+        '" data-val="' + it.val + '">' + it.label + '</button>'
+      ).join('');
+    }
 
     function syncDatePills(dateVal) {
       const targetVal = dateVal || 'all';
-      datePillBtns.forEach(b => b.classList.toggle('active', b.dataset.val === targetVal));
+      elDatePills.querySelectorAll('.date-pill-btn').forEach(b =>
+        b.classList.toggle('active', b.dataset.val === targetVal)
+      );
     }
+
+    renderDatePills('');
 
     function createMetroDropdown(rootId, onChange) {
       const root = document.getElementById(rootId);
@@ -1957,13 +1990,13 @@ export function renderDashboardHtml(basePath: string): string {
       syncDatePills(dateVal);
       loadProjects();
     });
-    datePillBtns.forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const v = btn.dataset.val;
-        elDate.value = v === 'all' ? '' : v;
-        syncDatePills(elDate.value);
-        loadProjects();
-      });
+    elDatePills.addEventListener('click', (e) => {
+      const btn = e.target.closest('.date-pill-btn');
+      if (!btn) return;
+      const v = btn.dataset.val;
+      elDate.value = v === 'all' ? '' : v;
+      syncDatePills(elDate.value);
+      loadProjects();
     });
     const elStatus = createMetroDropdown('dd-status', () => {
       loadProjects();
@@ -1999,40 +2032,93 @@ export function renderDashboardHtml(basePath: string): string {
       history.replaceState(null, '', location.pathname + (qs ? '?' + qs : ''));
     }
 
-    window.quickFilterStatus = function(statusVal) {
+    function safeHref(raw) {
+      if (!raw || typeof raw !== 'string') return '';
+      try {
+        const u = new URL(raw, location.origin);
+        if (u.protocol === 'http:' || u.protocol === 'https:') {
+          return u.href;
+        }
+      } catch {}
+      return '';
+    }
+
+    function safeDeepLink(raw) {
+      if (!raw || typeof raw !== 'string') return '';
+      try {
+        const u = new URL(raw, location.origin);
+        if (
+          u.protocol === 'http:' ||
+          u.protocol === 'https:' ||
+          u.protocol === 'feishu:' ||
+          u.protocol === 'lark:'
+        ) {
+          return u.href;
+        }
+      } catch {}
+      return '';
+    }
+
+    function getAuthHeaders() {
+      const h = { 'content-type': 'application/json' };
+      try {
+        const tok = localStorage.getItem('sa_api_token');
+        if (tok) h['authorization'] = 'Bearer ' + tok;
+      } catch {}
+      return h;
+    }
+
+    function quickFilterStatus(statusVal) {
       elStatus.value = elStatus.value === statusVal ? '' : statusVal;
       loadProjects();
-    };
+    }
 
-    window.copyRunId = async function(runId, btn) {
+    document.querySelector('.summary-grid')?.addEventListener('click', (e) => {
+      const target = e.target.closest('[data-quick-status]');
+      if (!target) return;
+      const st = target.dataset.quickStatus;
+      if (st) quickFilterStatus(st);
+    });
+
+    const COPY_ICON_SVG =
+      '<svg viewBox="0 0 14 14" aria-hidden="true">' +
+        '<path d="M5 4.5V1.5h7.5V9h-3" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" stroke-linejoin="miter"/>' +
+        '<rect x="1.5" y="4.5" width="7.5" height="7.5" fill="none" stroke="currentColor" stroke-width="1.35"/>' +
+      '</svg>';
+    const COPIED_ICON_SVG =
+      '<svg viewBox="0 0 14 14" aria-hidden="true">' +
+        '<path d="M2.5 7.2L5.5 10.2L11.5 3.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square" stroke-linejoin="miter"/>' +
+      '</svg>';
+
+    async function copyRunId(runId, btn) {
       try {
         await navigator.clipboard.writeText(runId);
-        const orig = btn.textContent;
-        btn.textContent = '已复制';
+        btn.innerHTML = COPIED_ICON_SVG;
         btn.classList.add('copied');
         showToast('已复制编号 ' + runId, 'ok');
-        setTimeout(() => { btn.textContent = orig; btn.classList.remove('copied'); }, 1500);
+        setTimeout(() => { btn.innerHTML = COPY_ICON_SVG; btn.classList.remove('copied'); }, 1500);
       } catch {
         showToast('复制失败，请手动选中复制', 'err');
       }
-    };
+    }
 
-    window.openFeishu = async function(runId, target, btn) {
+    async function openFeishu(runId, target, btn) {
       const orig = btn.textContent;
       btn.disabled = true;
       btn.textContent = '定位中...';
       try {
         const res = await fetch(BASE + '/api/dashboard/projects/' + encodeURIComponent(runId) + '/open-feishu', {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: getAuthHeaders(),
           body: JSON.stringify({ target })
         });
         const data = await res.json();
-        if (!res.ok || !data.url) {
+        const safeUrl = safeDeepLink(data.url);
+        if (!res.ok || !safeUrl) {
           showToast(data.error || data.diagnostic || '无法定位飞书会话', 'err');
           return;
         }
-        window.open(data.url, '_blank', 'noopener');
+        window.open(safeUrl, '_blank', 'noopener,noreferrer');
         showToast(data.source === 'lark_cli' ? '已通过 lark-cli 定位并打开飞书' : '已打开飞书会话', 'ok');
       } catch (e) {
         showToast('调用 lark-cli 定位失败', 'err');
@@ -2040,7 +2126,7 @@ export function renderDashboardHtml(basePath: string): string {
         btn.disabled = false;
         btn.textContent = orig;
       }
-    };
+    }
 
     // Metro modal workflow
     const modal = document.getElementById('modal');
@@ -2078,10 +2164,17 @@ export function renderDashboardHtml(basePath: string): string {
       }
       modal.classList.remove('open');
       pendingAction = null;
+      if (act.inputMode === 'api_token') {
+        try { localStorage.setItem('sa_api_token', val); } catch {}
+        if (act.retryDecision) {
+          await submitDecision(act.retryDecision.runId, act.retryDecision.decision, act.retryDecision.extra);
+        }
+        return;
+      }
       await submitDecision(act.runId, act.decision, act.inputMode === 'repo' ? { repoUrl: val, feedback: val } : { feedback: val });
     });
 
-    window.triggerAction = function(runId, decision, label, needsInput, confirmText) {
+    function triggerAction(runId, decision, label, needsInput, confirmText) {
       if (needsInput === 'feedback') {
         openModal({
           runId,
@@ -2120,15 +2213,27 @@ export function renderDashboardHtml(basePath: string): string {
         return;
       }
       void submitDecision(runId, decision, {});
-    };
+    }
 
     async function submitDecision(runId, decision, extra) {
       try {
         const res = await fetch(BASE + '/api/dashboard/projects/' + encodeURIComponent(runId) + '/decision', {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: getAuthHeaders(),
           body: JSON.stringify({ decision, ...extra })
         });
+        if (res.status === 401) {
+          openModal({
+            title: '需要访问令牌（API Token）',
+            desc: '当前服务端启用了控制面鉴权，请输入 ~/.config/super-agent/api-token 中的令牌（将保存在本浏览器本地）：',
+            placeholder: '粘贴 Bearer Token...',
+            showInput: true,
+            requireInput: true,
+            inputMode: 'api_token',
+            retryDecision: { runId, decision, extra },
+          });
+          return;
+        }
         const data = await res.json();
         if (!res.ok) {
           showToast(data.error || ('操作失败 HTTP ' + res.status), 'err');
@@ -2140,6 +2245,26 @@ export function renderDashboardHtml(basePath: string): string {
         showToast('网络请求失败', 'err');
       }
     }
+
+    elBody.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-act]');
+      if (!btn) return;
+      const act = btn.dataset.act;
+      const runId = btn.dataset.runId || '';
+      if (act === 'copy') {
+        void copyRunId(runId, btn);
+      } else if (act === 'feishu') {
+        void openFeishu(runId, btn.dataset.target || 'thread', btn);
+      } else if (act === 'decision') {
+        triggerAction(
+          runId,
+          btn.dataset.decision || '',
+          btn.dataset.label || '',
+          btn.dataset.needsInput || '',
+          btn.dataset.confirmText || '',
+        );
+      }
+    });
 
     function renderSummary(s) {
       const total = s.total || 0;
@@ -2169,15 +2294,37 @@ export function renderDashboardHtml(basePath: string): string {
       document.getElementById('bd-failed').textContent = s.failed;
     }
 
+    let activeLoadController = null;
+
     async function loadProjects() {
       syncUrl();
+      if (activeLoadController) {
+        activeLoadController.abort();
+      }
+      const controller = new AbortController();
+      activeLoadController = controller;
+
       const p = new URLSearchParams();
       if (elQ.value.trim()) p.set('q', elQ.value.trim());
       if (elDate.value) p.set('date', elDate.value);
       if (elStatus.value) p.set('status', elStatus.value);
 
-      const res = await fetch(BASE + '/api/dashboard/projects' + (p.toString() ? '?' + p.toString() : ''));
-      const data = await res.json();
+      let data;
+      try {
+        const res = await fetch(
+          BASE + '/api/dashboard/projects' + (p.toString() ? '?' + p.toString() : ''),
+          { signal: controller.signal },
+        );
+        if (!res.ok) return;
+        data = await res.json();
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        return;
+      } finally {
+        if (activeLoadController === controller) {
+          activeLoadController = null;
+        }
+      }
 
       if (data.summary) renderSummary(data.summary);
       document.getElementById('tel-rss').textContent = (data.memoryRssMb ?? '--') + ' MB';
@@ -2193,23 +2340,27 @@ export function renderDashboardHtml(basePath: string): string {
 
       elBody.innerHTML = items.map(item => {
         const artifacts = [];
-        if (item.previewUrl) {
-          artifacts.push('<a class="art-btn preview" target="_blank" rel="noopener" href="' + esc(item.previewUrl) + '">体验环境</a>');
+        const previewHref = safeHref(item.previewUrl);
+        if (previewHref) {
+          artifacts.push('<a class="art-btn preview" target="_blank" rel="noopener noreferrer" href="' + esc(previewHref) + '">体验环境</a>');
         }
-        if (item.specDocUrl) {
-          artifacts.push('<a class="art-btn" target="_blank" rel="noopener" href="' + esc(item.specDocUrl) + '">Spec</a>');
+        const specHref = safeHref(item.specDocUrl);
+        if (specHref) {
+          artifacts.push('<a class="art-btn" target="_blank" rel="noopener noreferrer" href="' + esc(specHref) + '">Spec</a>');
         }
-        if (item.researchDocUrl) {
-          artifacts.push('<a class="art-btn" target="_blank" rel="noopener" href="' + esc(item.researchDocUrl) + '">方案</a>');
+        const researchHref = safeHref(item.researchDocUrl);
+        if (researchHref) {
+          artifacts.push('<a class="art-btn" target="_blank" rel="noopener noreferrer" href="' + esc(researchHref) + '">方案</a>');
         }
-        if (item.acceptanceDocUrl) {
-          artifacts.push('<a class="art-btn" target="_blank" rel="noopener" href="' + esc(item.acceptanceDocUrl) + '">验收报告</a>');
+        const acceptanceHref = safeHref(item.acceptanceDocUrl);
+        if (acceptanceHref) {
+          artifacts.push('<a class="art-btn" target="_blank" rel="noopener noreferrer" href="' + esc(acceptanceHref) + '">验收报告</a>');
         }
         if (item.hasThreadA) {
-          artifacts.push('<button type="button" class="art-btn feishu" onclick="openFeishu(\\'' + esc(item.runId) + '\\',\\'thread\\',this)">追问先知</button>');
+          artifacts.push('<button type="button" class="art-btn feishu" data-act="feishu" data-run-id="' + esc(item.runId) + '" data-target="thread">追问先知</button>');
         }
         if (item.hasWorkerGroup) {
-          artifacts.push('<button type="button" class="art-btn feishu" onclick="openFeishu(\\'' + esc(item.runId) + '\\',\\'group\\',this)">跟进群</button>');
+          artifacts.push('<button type="button" class="art-btn feishu" data-act="feishu" data-run-id="' + esc(item.runId) + '" data-target="group">跟进群</button>');
         }
 
         const pipeNodes = item.progressNodes || [];
@@ -2245,15 +2396,19 @@ export function renderDashboardHtml(basePath: string): string {
         }).join('');
 
         const actionsHtml = (item.actions || []).map(a =>
-          '<button type="button" class="act-btn ' + esc(a.tone) + '" onclick="triggerAction(\\'' +
-          esc(item.runId) + '\\',\\'' + esc(a.decision) + '\\',\\'' + esc(a.label) + '\\',\\'' +
-          esc(a.needsInput || '') + '\\',\\'' + esc(a.confirmText || '') + '\\')">' + esc(a.label) + '</button>'
+          '<button type="button" class="act-btn ' + esc(a.tone) +
+          '" data-act="decision" data-run-id="' + esc(item.runId) +
+          '" data-decision="' + esc(a.decision) +
+          '" data-label="' + esc(a.label) +
+          '" data-needs-input="' + esc(a.needsInput || '') +
+          '" data-confirm-text="' + esc(a.confirmText || '') +
+          '">' + esc(a.label) + '</button>'
         ).join('');
 
         return '<tr>' +
           '<td>' +
             '<div class="proj-top">' +
-              '<span class="run-id-group"><span class="run-id-text">' + esc(item.runId) + '</span><button type="button" class="btn-copy" onclick="copyRunId(\\'' + esc(item.runId) + '\\',this)">复制</button></span>' +
+              '<span class="run-id-group"><span class="run-id-text">' + esc(item.runId) + '</span><button type="button" class="btn-copy" data-act="copy" data-run-id="' + esc(item.runId) + '" title="复制编号" aria-label="复制编号">' + COPY_ICON_SVG + '</button></span>' +
               '<span class="proj-name" title="' + esc(item.projectName) + '">' + esc(item.projectName) + '</span>' +
             '</div>' +
             (artifacts.length > 0 ? '<div class="artifact-row">' + artifacts.join('') + '</div>' : '') +
@@ -2297,10 +2452,25 @@ export function renderDashboardHtml(basePath: string): string {
     }
 
     updateLiveClock();
-    setInterval(updateLiveClock, 1000);
+    setInterval(() => {
+      updateLiveClock();
+      const todayKey = formatLocalDateOffset(0);
+      if (todayKey !== lastRenderedToday) {
+        renderDatePills(elDate.value);
+      }
+    }, 1000);
     initFromUrl();
     loadProjects();
-    setInterval(loadProjects, 15000);
+    setInterval(() => {
+      if (!document.hidden) void loadProjects();
+    }, 15000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        const todayKey = formatLocalDateOffset(0);
+        if (todayKey !== lastRenderedToday) renderDatePills(elDate.value);
+        void loadProjects();
+      }
+    });
   </script>
 </body>
 </html>`;

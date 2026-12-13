@@ -10,7 +10,7 @@ function makeTempDb(): { dir: string; dbPath: string } {
   return { dir, dbPath: path.join(dir, "test.db") };
 }
 
-test("SqliteStore creates all required tables (11 core + workflow_status_transitions audit) in WAL mode", () => {
+test("SqliteStore creates all required tables (core + IPC + audit) in WAL mode", () => {
   const { dir, dbPath } = makeTempDb();
   const store = new SqliteStore(dbPath);
   try {
@@ -20,12 +20,14 @@ test("SqliteStore creates all required tables (11 core + workflow_status_transit
       "channel_bindings",
       "comment_edit_tasks",
       "comment_handled",
+      "control_commands",
       "document_bindings",
       "inbox_events",
       "outbox_messages",
       "pending_clarifications",
       "pending_dev_setups",
       "project_stage_reviews",
+      "service_runtime_state",
       "workflow_runs",
       "workflow_status_transitions",
     ];
@@ -105,12 +107,12 @@ test("SqliteStore atomic transitionStageWithOutbox + depends_on ordering + rollb
     // Only ob_1 should be ready until ob_1 is marked sent
     const readyBefore = store.listReadyOutbox(10);
     assert.equal(readyBefore.length, 1);
-    assert.equal(readyBefore[0].id, "ob_1");
+    assert.equal(readyBefore[0]?.id, "ob_1");
 
     store.markOutboxSent("ob_1");
     const readyAfter = store.listReadyOutbox(10);
     assert.equal(readyAfter.length, 1);
-    assert.equal(readyAfter[0].id, "ob_2");
+    assert.equal(readyAfter[0]?.id, "ob_2");
 
     // Failed transaction rolls back workflow_runs update AND transition audit log
     assert.throws(() => {
@@ -124,10 +126,10 @@ test("SqliteStore atomic transitionStageWithOutbox + depends_on ordering + rollb
     // Verify immutable transition audit trail recorded create + atomic stage transition only (not rolled back one)
     const transitions = store.listStatusTransitions(runId);
     assert.equal(transitions.length, 2);
-    assert.equal(transitions[0].from_status, null);
-    assert.equal(transitions[0].to_status, "调研中");
-    assert.equal(transitions[1].from_status, "调研中");
-    assert.equal(transitions[1].to_status, "调研待验收");
+    assert.equal(transitions[0]?.from_status, null);
+    assert.equal(transitions[0]?.to_status, "调研中");
+    assert.equal(transitions[1]?.from_status, "调研中");
+    assert.equal(transitions[1]?.to_status, "调研待验收");
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -188,11 +190,11 @@ test("SqliteStore crash recovery restores interrupted runs, pending arbitrations
     store = new SqliteStore(dbPath);
     const snap = store.getRecoverySnapshot();
     assert.equal(snap.interruptedRuns.length, 1);
-    assert.equal(snap.interruptedRuns[0].run_id, runId);
+    assert.equal(snap.interruptedRuns[0]?.run_id, runId);
     assert.equal(snap.pendingArbitrations.length, 1);
-    assert.equal(snap.pendingArbitrations[0].id, "arb_1");
+    assert.equal(snap.pendingArbitrations[0]?.id, "arb_1");
     assert.equal(snap.unfinishedCommentEdits.length, 1);
-    assert.equal(snap.unfinishedCommentEdits[0].status, "queued");
+    assert.equal(snap.unfinishedCommentEdits[0]?.status, "queued");
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });

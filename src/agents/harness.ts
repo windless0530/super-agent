@@ -53,8 +53,8 @@ export function renderPromptFromContext(
   return parts.join("\n\n");
 }
 
-export function killProcessGroup(pid: number | undefined): void {
-  if (!pid) return;
+export function killProcessGroup(pid: number | undefined): () => void {
+  if (!pid) return () => {};
   try {
     process.kill(-pid, "SIGTERM");
   } catch {
@@ -64,7 +64,7 @@ export function killProcessGroup(pid: number | undefined): void {
       // already exited
     }
   }
-  setTimeout(() => {
+  const timer = setTimeout(() => {
     try {
       process.kill(-pid, "SIGKILL");
     } catch {
@@ -74,5 +74,7 @@ export function killProcessGroup(pid: number | undefined): void {
         // already exited
       }
     }
-  }, 3000).unref?.();
+  }, 3000);
+  timer.unref?.();
+  return () => clearTimeout(timer);
 }

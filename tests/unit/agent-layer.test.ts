@@ -116,6 +116,7 @@ test("BuiltinLoopHarness runs in-process AgentLoop + LLMClient with session-isol
       }
       if (turnIndex === 2) {
         const lastMsg = req.messages[req.messages.length - 1];
+        assert.ok(lastMsg);
         const serialized = JSON.stringify(lastMsg.content);
         assert.ok(serialized.includes("AGENT_FACT_42"));
         return {
@@ -155,8 +156,8 @@ test("BuiltinLoopHarness runs in-process AgentLoop + LLMClient with session-isol
     assert.equal(res.text, "HALF_1_HALF_2");
     assert.equal(res.continuations, 1);
     assert.equal(res.toolTrace.length, 1);
-    assert.equal(res.toolTrace[0].tool, "read_workspace_file");
-    assert.ok(res.toolTrace[0].outputPreview?.includes("AGENT_FACT_42"));
+    assert.equal(res.toolTrace[0]?.tool, "read_workspace_file");
+    assert.ok(res.toolTrace[0]?.outputPreview?.includes("AGENT_FACT_42"));
     assert.equal(res.usage.totalTokens, 230);
 
     const snap = planner.getSnapshot();
@@ -252,10 +253,12 @@ test("Agent isolates concurrent sessions (sessionId, ToolRegistry, workspaceRoot
 
   // Strict per-session isolation
   assert.equal(captured.length, 2);
-  assert.notEqual(captured[0].sessionId, captured[1].sessionId);
-  assert.notEqual(captured[0].workspaceRoot, captured[1].workspaceRoot);
-  assert.notStrictEqual(captured[0].toolRegistry, captured[1].toolRegistry);
-  assert.notStrictEqual(captured[0].signal, captured[1].signal);
+  const [c0, c1] = captured;
+  assert.ok(c0 && c1);
+  assert.notEqual(c0.sessionId, c1.sessionId);
+  assert.notEqual(c0.workspaceRoot, c1.workspaceRoot);
+  assert.notStrictEqual(c0.toolRegistry, c1.toolRegistry);
+  assert.notStrictEqual(c0.signal, c1.signal);
 
   // Abort ONLY sess-A -> sess-B must remain running & unaffected
   assert.equal(agent.abort("sess-A", "cancel A"), true);
@@ -417,16 +420,17 @@ test("ClaudeCodeHarness builds -p --output-format json args, parses JSON/event o
   );
   assert.equal(parsedArr.text, "Done reading");
   assert.equal(parsedArr.toolTrace.length, 1);
-  assert.equal(parsedArr.toolTrace[0].tool, "Read");
-  assert.equal(parsedArr.toolTrace[0].outputPreview, "file body");
+  assert.equal(parsedArr.toolTrace[0]?.tool, "Read");
+  assert.equal(parsedArr.toolTrace[0]?.outputPreview, "file body");
 
-  // Create a real mock executable script to exercise subprocess spawn + JSON stdout + abort
+  // Create a real mock executable script to exercise subprocess spawn + stdin prompt + JSON stdout + abort
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sa-claude-harness-"));
   const fakeBin = path.join(tmpDir, "fake-claude.sh");
   fs.writeFileSync(
     fakeBin,
     `#!/usr/bin/env bash
-if [[ "$*" == *"SLEEP_FOREVER"* ]]; then
+INPUT_DATA="$(cat)"
+if [[ "$* $INPUT_DATA" == *"SLEEP_FOREVER"* ]]; then
   sleep 30
   exit 0
 fi
@@ -522,7 +526,7 @@ test("CodexCliHarness builds codex exec args, parses JSONL events, and aborts su
   assert.equal(parsed.harnessSessionId, "thr_abc");
   assert.equal(parsed.text, "CODEX_RESULT_READY");
   assert.equal(parsed.toolTrace.length, 1);
-  assert.equal(parsed.toolTrace[0].tool, "command_execution");
+  assert.equal(parsed.toolTrace[0]?.tool, "command_execution");
   assert.equal(parsed.usage.totalTokens, 280);
   assert.equal(parsed.usage.cacheReadTokens, 50);
 
