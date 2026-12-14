@@ -25,9 +25,33 @@ test("E2E HTTP Server: dashboard, SVG asset fallback, skills API, workflows, rep
   config.server.db_path = path.join(tmp, "e2e.db");
   config.server.workspace_root = tmp;
 
+  const { HarnessRegistry } = await import("../../src/agents/index.js");
+  const mockExec = async (ctx: { model: string; sessionId: string }) => ({
+    text: JSON.stringify({
+      action: "greeting",
+      replyHint: "你好！我是 SA-先知，有什么可以帮你？",
+      workflowKind: "research",
+      title: "问候",
+      intentId: "default",
+      needsClarification: false,
+      questions: [],
+    }),
+    harness: "agy_cli" as const,
+    model: ctx.model,
+    finishReason: "stop" as const,
+    toolTrace: [],
+    usage: { inputTokens: 5, outputTokens: 10, totalTokens: 15 },
+    durationMs: 5,
+    sessionId: ctx.sessionId,
+  });
+  const mockHarnesses = new HarnessRegistry()
+    .register({ kind: "agy_cli", execute: mockExec })
+    .register({ kind: "claude_code", execute: mockExec });
+
   const app = createSuperAgentApp(config, {
     enableFeishu: false,
     enableCommentPolling: false,
+    harnesses: mockHarnesses,
   });
 
   const { host, port } = await app.start();

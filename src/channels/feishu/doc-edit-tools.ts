@@ -11,9 +11,6 @@ import type {
 import { buildFeishuDocStyleGuidance } from "./feishu-doc-style.js";
 import type { LarkCliClient } from "./lark-cli-client.js";
 
-const PURE_ACK_COMMENT_RE =
-  /^(?:收到|好的|ok|okay|lgtm|赞|不错|同意|可以|辛苦了|谢谢|thx|thanks|👍|👌)[!！。\s~]*$/i;
-
 export class DocCommentEditService {
   private readonly docQueue = new KeyedSerialQueue();
   private polling = false;
@@ -83,18 +80,6 @@ export class DocCommentEditService {
           if (botOpenIds.has(c.userId)) continue;
           if (this.store.isCommentHandled(doc.file_token, c.commentId)) continue;
 
-          if (PURE_ACK_COMMENT_RE.test(c.text)) {
-            await this.larkCli.replyToComment(
-              role,
-              doc.file_token,
-              c.commentId,
-              "👌 收到确认。",
-              cwd,
-            );
-            this.store.markCommentHandled(doc.file_token, c.commentId, "ack");
-            continue;
-          }
-
           const { inserted } = this.store.enqueueCommentEditTask({
             id: `ce_${doc.file_token}_${c.commentId}`,
             file_token: doc.file_token,
@@ -108,13 +93,6 @@ export class DocCommentEditService {
           if (inserted) {
             enqueued += 1;
             docHasNewTask = true;
-            await this.larkCli.replyToComment(
-              role,
-              doc.file_token,
-              c.commentId,
-              "📝 已采纳修改意见，已加入文档串行改稿队列，完成后将在此回复摘要。",
-              cwd,
-            );
             this.store.markCommentHandled(doc.file_token, c.commentId, "queued_edit");
           }
         }
@@ -213,8 +191,12 @@ export class DocCommentEditService {
         workspaceDir: cwd,
         systemPrompt: [
           `你是文档 ${binding.title}（token=${binding.file_token}）的责任作者（${role}）。`,
-          "你当前处于【受控单文档评论改稿模式】：只能修改这一篇绑定文档与该任务工作区。",
-          "请根据用户评论意见输出修订后的完整文档正文（保持飞书原生 XML 格式），并在最后附一行 `SUMMARY: <一句话修改摘要>`。",
+          "你当前处于【受控单文档评论处理模式】：只能查看/修改这一篇绑定文档与该任务工作区。",
+          "请先语义判断用户这条评论的真实意图：",
+          "1. **无需修改文档**（例如纯礼貌确认/赞许“收到、好的、写得不错、LGTM、👍”，或仅提出简单疑问而未要求改稿）：",
+          "   直接只输出一行 `NO_CHANGE: <给评论者的简短友好回复或解答>`，严禁输出文档正文！",
+          "2. **需要修订文档**（指出错误、要求补充、调整结构、润色、补图或改写）：",
+          "   输出修订后的完整文档正文（保持飞书原生 XML 格式），并在最后附一行 `SUMMARY: <一句话修改摘要>`。",
           "",
           buildFeishuDocStyleGuidance("comment_edit", binding.title),
         ].join("\n"),
@@ -223,17 +205,32 @@ export class DocCommentEditService {
             role: "user",
             content: [
               `=== 当前在线文档内容 ===\n${currentDoc.slice(0, 60_000)}`,
-              `=== 用户评论修改意见 (comment_id=${task.comment_id}) ===\n${task.comment_text}`,
+              `=== 用户评论内容 (comment_id=${task.comment_id}) ===\n${task.comment_text}`,
             ].join("\n\n"),
           },
         ],
       });
 
-      const summaryMatch = editRes.text.match(/SUMMARY:\s*(.+)$/im);
+      const trimmedOut = editRes.text.trim();
+      const noChangeMatch = trimmedOut.match(/^NO_CHANGE:\s*([\s\S]+)$/i);
+      if (noChangeMatch) {
+        const ackReply = noChangeMatch[1]?.trim() || "👌 收到确认。";
+        await this.larkCli.replyToComment(
+          role,
+          binding.file_token,
+          task.comment_id,
+          ackReply,
+          cwd,
+        );
+        this.store.updateCommentEditTask(task.id, "done", `NO_CHANGE: ${ackReply.slice(0, 120)}`);
+        return;
+      }
+
+      const summaryMatch = trimmedOut.match(/SUMMARY:\s*(.+)$/im);
       const summary =
         summaryMatch?.[1]?.trim() ||
         `已根据评论「${task.comment_text.slice(0, 30)}」完成在线文档更新`;
-      const updatedBody = editRes.text.replace(/\n*SUMMARY:\s*.+$/im, "").trim();
+      const updatedBody = trimmedOut.replace(/\n*SUMMARY:\s*.+$/im, "").trim();
 
       if (updatedBody) {
         await this.larkCli.publishOrUpdateTaskDocument({

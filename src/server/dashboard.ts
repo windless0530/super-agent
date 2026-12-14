@@ -224,12 +224,6 @@ export function computeContextualActions(status: string, phase?: string): Projec
         ...(!awaitingRework
           ? [{ decision: "rework" as const, label: "打回返工", tone: "warn" as const }]
           : []),
-        {
-          decision: "fail",
-          label: "驳回",
-          tone: "danger",
-          confirmText: "确认将当前调研方案标记为驳回/失败？",
-        },
       ];
     case "研发待验收":
       return [
@@ -237,12 +231,6 @@ export function computeContextualActions(status: string, phase?: string): Projec
         ...(!awaitingRework
           ? [{ decision: "rework" as const, label: "打回返工", tone: "warn" as const }]
           : []),
-        {
-          decision: "fail",
-          label: "驳回",
-          tone: "danger",
-          confirmText: "确认将当前研发交付标记为驳回/失败？",
-        },
       ];
     case "调研成功":
       return [

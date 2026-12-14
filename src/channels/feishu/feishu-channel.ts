@@ -41,15 +41,14 @@ import type {
 import {
   buildIntentContract,
   IntentClarifier,
-  isExplicitSkipClarification,
+  type ArbitrationOutcomeKind,
   type ClarificationQuestion,
+  type UnifiedBoundThreadResult,
 } from "./intent-clarifier.js";
 import {
   buildEffectivePromptFromHistory,
   deriveProjectName,
   GREETING_REPLY_HINT,
-  isPureGreetingMessage,
-  routeBoundThreadMessage,
   sanitizeSummarizedTitle,
   stripUrlsAndMentions,
 } from "./intent-router.js";
@@ -253,9 +252,10 @@ export function buildFeishuPostPayload(
 export interface TrackedInteractiveCard {
   messageId: string;
   role: RoleName;
-  kind: "stage_acceptance" | "arbitration";
+  kind: "stage_acceptance" | "arbitration" | "clarification";
   stage?: "research" | "development";
   arbitrationId?: string;
+  clarificationId?: string;
   resolved?: boolean;
   createdAt: string;
 }
@@ -287,7 +287,11 @@ function readTrackedCards(metadataJson: string | null | undefined): TrackedInter
           messageId: rec.messageId,
           role: (typeof rec.role === "string" ? rec.role : "commander") as RoleName,
           kind:
-            rec.kind === "arbitration" ? "arbitration" : "stage_acceptance",
+            rec.kind === "arbitration"
+              ? "arbitration"
+              : rec.kind === "clarification"
+                ? "clarification"
+                : "stage_acceptance",
           stage:
             rec.stage === "development"
               ? "development"
@@ -296,6 +300,8 @@ function readTrackedCards(metadataJson: string | null | undefined): TrackedInter
                 : undefined,
           arbitrationId:
             typeof rec.arbitrationId === "string" ? rec.arbitrationId : undefined,
+          clarificationId:
+            typeof rec.clarificationId === "string" ? rec.clarificationId : undefined,
           resolved: Boolean(rec.resolved),
           createdAt:
             typeof rec.createdAt === "string"
@@ -313,9 +319,22 @@ function readTrackedCards(metadataJson: string | null | undefined): TrackedInter
 function inferCardTrackingMeta(
   row: OutboxMessageRow,
   payload: Record<string, unknown>,
-): { kind: "stage_acceptance" | "arbitration"; stage?: "research" | "development"; arbitrationId?: string } {
+): {
+  kind: "stage_acceptance" | "arbitration" | "clarification";
+  stage?: "research" | "development";
+  arbitrationId?: string;
+  clarificationId?: string;
+} {
   const payloadStr = JSON.stringify(payload);
-  const arbKeyMatch = row.idempotency_key.match(/^arb_card:(.+)$/);
+  const clarKeyMatch = row.idempotency_key.match(/^clar_card:(.+)$/);
+  if (clarKeyMatch?.[1] || payloadStr.includes('"resolve_clarification"')) {
+    const clarMatch = payloadStr.match(/"clarificationId"\s*:\s*"([^"]+)"/);
+    return {
+      kind: "clarification",
+      clarificationId: clarKeyMatch?.[1] || clarMatch?.[1],
+    };
+  }
+  const arbKeyMatch = row.idempotency_key.match(/^arb_(?:grp_)?card:(.+)$/);
   if (arbKeyMatch?.[1] || payloadStr.includes('"resolve_arbitration"')) {
     const arbMatch = payloadStr.match(/"arbitrationId"\s*:\s*"([^"]+)"/);
     return {
@@ -697,6 +716,72 @@ export class FeishuChannel {
         } catch (err) {
           console.warn(
             `[FeishuChannel] Failed to sync arbitration card ${card.messageId} for ${run.run_id}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }),
+    );
+
+    this.markTrackedCardsResolved(run.run_id, resolvedIds);
+  }
+
+  /**
+   * Resolves the deduplicated open_ids to @-mention in every human-decision card:
+   * Always includes the Owner (admin) first, plus the task requester if distinct from Owner.
+   */
+  resolveHumanDecisionMentionOpenIds(run: WorkflowRunRow): string[] {
+    const ownerOpenId =
+      this.userDirectory?.getOwnerUser()?.openId ||
+      this.config.feishu.owner_open_id ||
+      "";
+    const requester = this.resolveRunRequester(run);
+    const requesterOpenId = run.requester_open_id || requester?.openId || "";
+    const ids: string[] = [];
+    if (ownerOpenId) ids.push(ownerOpenId);
+    if (requesterOpenId && requesterOpenId !== ownerOpenId) {
+      ids.push(requesterOpenId);
+    }
+    return ids;
+  }
+
+  private async syncInteractiveCardsForClarification(
+    run: WorkflowRunRow,
+    clarificationId: string,
+    round: number,
+    questions: ClarificationQuestion[],
+    banner: string,
+    opts?: { excludeMessageId?: string },
+  ): Promise<void> {
+    const cards = readTrackedCards(run.metadata_json);
+    const matching = cards.filter(
+      (c) =>
+        c.kind === "clarification" &&
+        !c.resolved &&
+        (!c.clarificationId || c.clarificationId === clarificationId),
+    );
+    if (matching.length === 0) return;
+
+    const resolvedCard = buildClarificationCard({
+      runId: run.run_id,
+      projectName: run.project_name,
+      clarificationId,
+      round,
+      questions,
+      resolvedBanner: banner,
+    });
+    const resolvedIds = new Set<string>();
+
+    await Promise.allSettled(
+      matching.map(async (card) => {
+        if (opts?.excludeMessageId && card.messageId === opts.excludeMessageId) {
+          resolvedIds.add(card.messageId);
+          return;
+        }
+        try {
+          const patched = await this.patchFeishuCard(card.role, card.messageId, resolvedCard);
+          if (patched) resolvedIds.add(card.messageId);
+        } catch (err) {
+          console.warn(
+            `[FeishuChannel] Failed to sync clarification card ${card.messageId} for ${run.run_id}: ${err instanceof Error ? err.message : String(err)}`,
           );
         }
       }),
@@ -1235,10 +1320,12 @@ export class FeishuChannel {
       // Owned by this bot -> instant native `Get` reaction ACK before any LLM call
       await this.addReactionGet(evt.botRole, evt.messageId);
 
-      // Shared Stage 1 — Pluggable Multimodal Intake (images, PDFs, text/doc files)
-      // Identical intake pipeline for bound-thread rework/clarification AND new tasks.
-      const boundIntake = await this.ingestInboundMultimodal(evt, []);
-      const boundText = boundIntake.enrichedText || evt.text;
+      // Download inbound attachments (if any) without separate LLM call
+      const boundAttachmentRefs = await this.collectInboundAttachmentRefs(evt, []);
+      const boundDownloadedPaths =
+        boundAttachmentRefs.length > 0
+          ? await this.downloadInboundAttachments(boundAttachmentRefs)
+          : [];
       const boundMeta = this.readRunMetadataRecord(boundRun);
       const awaitingReworkInput = Boolean(boundMeta.awaiting_rework_input);
       const reworkStage =
@@ -1251,25 +1338,38 @@ export class FeishuChannel {
       const pendingArb = this.store.findPendingArbitrationForRun(boundRun.run_id);
       const pendingClar = this.store.getWaitingClarificationForRun(boundRun.run_id);
       const pendingSetup = this.store.getPendingDevSetup(boundRun.run_id);
+      const pendingClarQuestions = pendingClar
+        ? (JSON.parse(pendingClar.questions_json) as ClarificationQuestion[])
+        : [];
 
-      const boundRoute = routeBoundThreadMessage({
-        rawText: boundText,
+      // Unified Single-Call SA-先知 Bound-Thread Semantic Router:
+      // ONE commander LLM call handles OCR + semantic action routing + slot extraction + inline QA answer.
+      const boundDecision = await this.clarifier.analyzeBoundThreadMessage({
+        rawText: evt.text,
         run: boundRun,
-        pendingArbitrationId: pendingArb?.id,
-        pendingClarificationId: pendingClar?.id,
+        localPaths: boundDownloadedPaths,
+        pendingArbitration: pendingArb
+          ? { id: pendingArb.id, phase: pendingArb.phase, summary: pendingArb.summary }
+          : null,
+        pendingClarification: pendingClar
+          ? { id: pendingClar.id, round: pendingClar.round, questions: pendingClarQuestions }
+          : null,
         hasPendingDevSetup: Boolean(pendingSetup),
         awaitingReworkInput,
         reworkStage,
-        hasAttachments: boundIntake.localPaths.length > 0,
+        workspaceDir: boundRun.workspace_dir || this.config.server.workspace_root,
+        label: `bound-route:${boundRun.run_id}:${evt.messageId}`,
       });
 
       this.store.updateInboxStatus(evt.eventId, "processing");
       await this.dispatchBoundRoute(
         boundRun,
-        boundRoute,
-        { ...evt, text: boundText },
-        boundIntake,
-        actorUser,
+        boundDecision,
+        { ...evt, text: boundDecision.enrichedText || evt.text },
+        {
+          pendingArbitrationId: pendingArb?.id,
+          actorUser,
+        },
       );
       this.store.updateInboxStatus(evt.eventId, "done");
       return { accepted: true, runId: boundRun.run_id };
@@ -1300,18 +1400,11 @@ export class FeishuChannel {
       return { accepted: false, reason: "group_not_mentioned" };
     }
 
-    // 5. Unbound thread: backfill root message history & inspect inbound attachment refs (0 LLM)
+    // 5. Unbound thread: backfill root message history & inspect inbound attachment refs
     const history = evt.rootId
       ? this.store.getThreadInboxHistory(evt.chatId, evt.rootId)
       : [];
     const attachmentRefs = await this.collectInboundAttachmentRefs(evt, history);
-
-    // Zero-LLM fast-path for pure-text greetings (never consumes LLM tokens or user quota)
-    if (attachmentRefs.length === 0 && isPureGreetingMessage(evt.text, history)) {
-      this.enqueueReply("commander", evt.messageId, GREETING_REPLY_HINT, null, 10);
-      this.store.updateInboxStatus(evt.eventId, "done");
-      return { accepted: true };
-    }
 
     // Fast Quota pre-check BEFORE unified commander LLM call so over-quota users get <1s feedback
     const earlyQuotaCheck = this.checkUserQuotaForNewRun(actorUser);
@@ -1330,7 +1423,7 @@ export class FeishuChannel {
     const basePrompt = buildEffectivePromptFromHistory(evt.text, history);
 
     // 6. Unified Single-Call SA-先知 Intake (New Task):
-    //    ONE commander turn performs: Multimodal Vision/OCR + Semantic WorkflowKind + Whitelist Intent + <=20-char Title + Clarity Assessment
+    //    Strictly ONE commander turn performs: Multimodal Vision/OCR + Greeting/WorkflowKind + Whitelist Intent + <=20-char Title + RepoHint + Clarity Assessment
     const assessment = await this.clarifier.analyzeNewRequest({
       rawText: evt.text,
       effectivePrompt: basePrompt,
@@ -1393,13 +1486,14 @@ export class FeishuChannel {
         ? assessment.title
         : await this.summarizeProjectTitle(enrichedPrompt);
 
-    // 7. Create workflow run and bind Thread A (recording requester identity)
+    // 7. Create workflow run and bind Thread A (recording requester identity & LLM-extracted repoHint)
     const run = this.createRunAndBindThread({
       prompt: enrichedPrompt,
       projectName: summarizedTitle,
       kind: effectiveKind,
       chatId: evt.chatId,
       rootMessageId: rootKey,
+      repoUrl: assessment.repoHint ?? null,
       requester: {
         userId: actorUser.id,
         unionId: actorUser.unionId,
@@ -1443,12 +1537,26 @@ export class FeishuChannel {
         status: "等待澄清",
         phase: "clarification_round_1",
       });
-      const msg = this.clarifier.formatClarificationMessage(
-        run.run_id,
-        1,
-        assessment.questions,
-      );
-      this.enqueueReply("commander", evt.messageId, msg, run.run_id, 5);
+      const clarCard = buildClarificationCard({
+        runId: run.run_id,
+        projectName: run.project_name,
+        clarificationId: clarId,
+        round: 1,
+        questions: assessment.questions,
+        mentionOpenIds: this.resolveHumanDecisionMentionOpenIds(run),
+      });
+      this.store.enqueueOutbox({
+        id: `ob_clar_${clarId}`,
+        idempotency_key: `clar_card:${clarId}`,
+        run_id: run.run_id,
+        bot_role: "commander",
+        target_type: "card",
+        target_id: evt.messageId,
+        payload_json: JSON.stringify(clarCard),
+        priority: 5,
+        depends_on_id: null,
+      });
+      await this.drainOutbox();
       return { accepted: true, runId: run.run_id };
     }
 
@@ -1842,6 +1950,7 @@ export class FeishuChannel {
     const tag = `${opts.mode}-${opts.stage}:${runId}`;
     runDetached(tag, () =>
       this.workflowSemaphore.run(async () => {
+        if (this.stopped) return;
         if (opts.stage === "development") {
           await this.executeDevPhase(
             runId,
@@ -2058,6 +2167,7 @@ export class FeishuChannel {
     runId: string,
     humanRevisionInstruction?: string,
   ): Promise<void> {
+    if (this.stopped) return;
     const run = this.store.getWorkflowRun(runId);
     if (!run) return;
 
@@ -2141,6 +2251,7 @@ export class FeishuChannel {
       const latestRun = this.store.getWorkflowRun(runId) ?? run;
       const dashboardUrl = `${this.config.server.public_url}/?q=${encodeURIComponent(run.run_id)}`;
       const cardCaps = this.getCardCapabilitiesForRun(latestRun);
+      const decisionMentions = this.resolveHumanDecisionMentionOpenIds(latestRun);
       const acceptanceCard = buildStageAcceptanceCard({
         stage: "research",
         runId: run.run_id,
@@ -2155,12 +2266,13 @@ export class FeishuChannel {
           docUrl
             ? `📄 **方案文档**：[打开飞书方案文档](${docUrl})`
             : `📁 **本地产物**：\`${run.workspace_dir}/research/final-plan.md\``,
-          "💡 请点击下方按钮手动确认验收或驳回（也可在文档内评论自动改稿）。",
+          "💡 请点击下方按钮手动确认验收通过或打回返工（也可在文档内评论自动改稿）。",
         ],
         docUrl: docUrl || undefined,
         dashboardUrl,
         allowStartDev: cardCaps.allowStartDev,
         allowDashboard: cardCaps.allowDashboard,
+        mentionOpenIds: decisionMentions,
       });
 
       if (researchChatId) {
@@ -2185,6 +2297,7 @@ export class FeishuChannel {
               dashboardUrl,
               allowStartDev: true,
               allowDashboard: true,
+              mentionOpenIds: decisionMentions,
             })
           : acceptanceCard;
         this.store.enqueueOutbox({
@@ -2293,6 +2406,7 @@ export class FeishuChannel {
     researchMarkdown?: string | null,
     opts?: { startFromPhase?: "phase1" | "phase2"; humanDecisionNote?: string },
   ): Promise<void> {
+    if (this.stopped) return;
     const run = this.store.getWorkflowRun(runId);
     if (!run) return;
 
@@ -2318,32 +2432,91 @@ export class FeishuChannel {
           }
         },
         onArbitrationCreated: async (arbId, phase, summary) => {
-          const card = buildArbitrationCard(run.run_id, arbId, phase, summary);
-          if (run.thread_a_root_msg_id) {
+          const latestArbRun = this.store.getWorkflowRun(runId) ?? run;
+          const card = buildArbitrationCard(
+            run.run_id,
+            arbId,
+            phase,
+            summary,
+            undefined,
+            this.resolveHumanDecisionMentionOpenIds(latestArbRun),
+          );
+          if (latestArbRun.thread_a_root_msg_id) {
             this.store.enqueueOutbox({
               id: `ob_arb_${arbId}`,
               idempotency_key: `arb_card:${arbId}`,
               run_id: runId,
               bot_role: "commander",
               target_type: "card",
-              target_id: run.thread_a_root_msg_id,
+              target_id: latestArbRun.thread_a_root_msg_id,
+              payload_json: JSON.stringify(card),
+              priority: 5,
+              depends_on_id: null,
+            });
+          } else if (latestArbRun.requester_open_id || this.config.feishu.owner_open_id) {
+            this.store.enqueueOutbox({
+              id: `ob_arb_dm_${arbId}`,
+              idempotency_key: `arb_card:${arbId}`,
+              run_id: runId,
+              bot_role: "commander",
+              target_type: "dm_card",
+              target_id: latestArbRun.requester_open_id || this.config.feishu.owner_open_id,
               payload_json: JSON.stringify(card),
               priority: 5,
               depends_on_id: null,
             });
           }
+          if (devChatId) {
+            this.store.enqueueOutbox({
+              id: `ob_arb_grp_${arbId}`,
+              idempotency_key: `arb_grp_card:${arbId}`,
+              run_id: runId,
+              bot_role: "commander",
+              target_type: "chat_card",
+              target_id: devChatId,
+              payload_json: JSON.stringify(card),
+              priority: 6,
+              depends_on_id: null,
+            });
+          }
+          await this.drainOutbox();
         },
       });
 
       if (res.status === "needs_repo_setup") {
-        if (run.thread_a_root_msg_id) {
-          this.enqueueReply(
-            "commander",
-            run.thread_a_root_msg_id,
-            `📦 **研发前需要确认代码仓库（${runId}）**\n${res.setupReason}\n请直接在本话题回复目标仓库地址（如 \`windless0530/my-repo\` 或完整 Git URL），收到后自动继续。`,
-            runId,
-            8,
-          );
+        const latestSetupRun = this.store.getWorkflowRun(runId) ?? run;
+        const repoCard = buildRepoSetupCard({
+          runId: latestSetupRun.run_id,
+          projectName: latestSetupRun.project_name,
+          setupReason: res.setupReason || "尚未指定目标 Git 代码仓库地址。",
+          mentionOpenIds: this.resolveHumanDecisionMentionOpenIds(latestSetupRun),
+        });
+        if (latestSetupRun.thread_a_root_msg_id) {
+          this.store.enqueueOutbox({
+            id: `ob_repo_setup_${runId}_${Date.now()}`,
+            idempotency_key: `repo_setup_card:${runId}:${Date.now()}`,
+            run_id: runId,
+            bot_role: "commander",
+            target_type: "card",
+            target_id: latestSetupRun.thread_a_root_msg_id,
+            payload_json: JSON.stringify(repoCard),
+            priority: 8,
+            depends_on_id: null,
+          });
+          await this.drainOutbox();
+        } else if (latestSetupRun.requester_open_id || this.config.feishu.owner_open_id) {
+          this.store.enqueueOutbox({
+            id: `ob_repo_setup_dm_${runId}_${Date.now()}`,
+            idempotency_key: `repo_setup_dm_card:${runId}:${Date.now()}`,
+            run_id: runId,
+            bot_role: "commander",
+            target_type: "dm_card",
+            target_id: latestSetupRun.requester_open_id || this.config.feishu.owner_open_id,
+            payload_json: JSON.stringify(repoCard),
+            priority: 8,
+            depends_on_id: null,
+          });
+          await this.drainOutbox();
         }
         return;
       }
@@ -2410,13 +2583,14 @@ export class FeishuChannel {
           projectName: latestDevRun.project_name,
           summaryLines: [
             summaryText,
-            "💡 请点击下方按钮手动确认验收通过、打回返工或驳回。",
+            "💡 请点击下方按钮手动确认验收通过或打回返工。",
           ],
           docUrl: accUrl || undefined,
           previewUrl: res.delivery.previewUrl,
           dashboardUrl,
           allowStartDev: devCardCaps.allowStartDev,
           allowDashboard: devCardCaps.allowDashboard,
+          mentionOpenIds: this.resolveHumanDecisionMentionOpenIds(latestDevRun),
         });
 
         if (devChatId) {
@@ -2490,103 +2664,108 @@ export class FeishuChannel {
   // =========================================================================
   private async dispatchBoundRoute(
     run: WorkflowRunRow,
-    route: ReturnType<typeof routeBoundThreadMessage>,
+    route: UnifiedBoundThreadResult,
     evt: FeishuInboundEvent,
-    intake?: MultimodalIntakeResult,
-    actorUser?: ConfiguredUser,
+    ctx?: {
+      pendingArbitrationId?: string;
+      actorUser?: ConfiguredUser;
+    },
   ): Promise<void> {
+    const actorUser = ctx?.actorUser;
+
     // For non-rework bound actions that carried attachments (e.g. clarification reply or Q&A photo/PDF),
     // archive them into the run workspace before executing the action.
     if (
       route.action !== "rework_task" &&
-      intake &&
-      (intake.localPaths.length > 0 || intake.summaryMarkdown)
+      (route.localPaths.length > 0 || route.attachmentSummaryMarkdown)
     ) {
       this.persistRunInboundAttachments(
         run.run_id,
-        intake.localPaths,
-        intake.summaryMarkdown,
+        route.localPaths,
+        route.attachmentSummaryMarkdown,
       );
     }
 
     switch (route.action) {
-      case "explicit_command": {
-        if (route.command === "status") {
-          const msg = [
-            `📊 **任务进度｜${run.run_id} ${run.project_name}**`,
-            `- 当前状态：${run.status}（${run.phase}，第 ${run.current_round} 轮）`,
-            run.branch_name ? `- 开发分支：\`${run.branch_name}\`` : "",
-            run.preview_url ? `- 体验环境：${run.preview_url}` : "",
-            run.research_doc_url ? `- 方案文档：${run.research_doc_url}` : "",
-            run.spec_doc_url ? `- Spec 文档：${run.spec_doc_url}` : "",
-            run.acceptance_doc_url ? `- 验收文档：${run.acceptance_doc_url}` : "",
-          ]
-            .filter(Boolean)
-            .join("\n");
-          this.enqueueReply("commander", evt.messageId, msg, run.run_id, 5);
-          return;
-        }
-        if (route.command === "cancel") {
-          const isDev = run.status.startsWith("研发");
-          const nextStatus: DashboardStatus = isDev ? "研发失败" : "调研失败";
-          const cancelledRun =
-            this.store.updateWorkflowRun(run.run_id, {
-              status: nextStatus,
-              phase: "cancelled_by_owner",
-            }) ?? run;
-          await this.syncInteractiveCardsForStageDecision(cancelledRun, {
-            stage: isDev ? "development" : "research",
-            decision: "fail",
-            triggerSource: "feishu_text",
-          });
+      case "status": {
+        const msg = [
+          `📊 **任务进度｜${run.run_id} ${run.project_name}**`,
+          `- 当前状态：${run.status}（${run.phase}，第 ${run.current_round} 轮）`,
+          run.branch_name ? `- 开发分支：\`${run.branch_name}\`` : "",
+          run.preview_url ? `- 体验环境：${run.preview_url}` : "",
+          run.research_doc_url ? `- 方案文档：${run.research_doc_url}` : "",
+          run.spec_doc_url ? `- Spec 文档：${run.spec_doc_url}` : "",
+          run.acceptance_doc_url ? `- 验收文档：${run.acceptance_doc_url}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+        this.enqueueReply("commander", evt.messageId, msg, run.run_id, 5);
+        return;
+      }
+
+      case "cancel": {
+        const isDev = run.status.startsWith("研发");
+        const nextStatus: DashboardStatus = isDev ? "研发失败" : "调研失败";
+        const cancelledRun =
+          this.store.updateWorkflowRun(run.run_id, {
+            status: nextStatus,
+            phase: "cancelled_by_owner",
+          }) ?? run;
+        await this.syncInteractiveCardsForStageDecision(cancelledRun, {
+          stage: isDev ? "development" : "research",
+          decision: "fail",
+          triggerSource: "feishu_text",
+        });
+        this.enqueueReply(
+          "commander",
+          evt.messageId,
+          `🛑 已取消任务 ${run.run_id}（状态更新为 ${nextStatus}）。`,
+          run.run_id,
+          5,
+        );
+        return;
+      }
+
+      case "start_dev": {
+        if (actorUser && !userHasPermission(actorUser, "workflow:development")) {
           this.enqueueReply(
             "commander",
             evt.messageId,
-            `🛑 已取消任务 ${run.run_id}（状态更新为 ${nextStatus}）。`,
+            `🔒 当前账号角色（\`${actorUser.role}\`）暂未开通研发权限（\`workflow:development\`），无法启动研发阶段。`,
             run.run_id,
             5,
           );
           return;
         }
-        if (route.command === "start_dev") {
-          if (actorUser && !userHasPermission(actorUser, "workflow:development")) {
-            this.enqueueReply(
-              "commander",
-              evt.messageId,
-              `🔒 当前账号角色（\`${actorUser.role}\`）暂未开通研发权限（\`workflow:development\`），无法启动研发阶段。`,
-              run.run_id,
-              5,
-            );
-            return;
-          }
-          const repoHint = extractRepoHintFromText(route.text) || run.repo_url;
-          this.enqueueReply(
-            "commander",
-            evt.messageId,
-            `🚀 收到开工指令！正在为 ${run.run_id} 启动 SARA 两阶段研发工作流...`,
-            run.run_id,
-            5,
-          );
-          await this.applyStageDecision({
-            runId: run.run_id,
-            decision: "start_dev",
-            feedback: route.text,
-            repoUrl: repoHint || undefined,
-            decidedBy: actorUser?.id || evt.senderOpenId,
-            triggerSource: "feishu_text",
-          });
-          return;
-        }
+        const repoHint =
+          route.repoHint || extractRepoHintFromText(route.enrichedText) || run.repo_url;
+        this.enqueueReply(
+          "commander",
+          evt.messageId,
+          `🚀 收到开工指令！正在为 ${run.run_id} 启动 SARA 两阶段研发工作流...`,
+          run.run_id,
+          5,
+        );
+        await this.applyStageDecision({
+          runId: run.run_id,
+          decision: "start_dev",
+          feedback: route.enrichedText,
+          repoUrl: repoHint || undefined,
+          decidedBy: actorUser?.id || evt.senderOpenId,
+          triggerSource: "feishu_text",
+        });
         return;
       }
 
       case "resolve_arbitration": {
-        await this.resolveArbitration(
-          route.arbitrationId,
-          route.decisionText,
-          evt.senderOpenId,
-          { triggerSource: "feishu_text" },
-        );
+        const arbId =
+          ctx?.pendingArbitrationId ||
+          this.store.findPendingArbitrationForRun(run.run_id)?.id;
+        if (!arbId) return;
+        await this.resolveArbitration(arbId, route.enrichedText, evt.senderOpenId, {
+          triggerSource: "feishu_text",
+          outcome: route.arbitrationOutcome,
+        });
         return;
       }
 
@@ -2594,18 +2773,18 @@ export class FeishuChannel {
         const clar = this.store.getWaitingClarificationForRun(run.run_id);
         if (!clar) return;
         const questions = JSON.parse(clar.questions_json) as ClarificationQuestion[];
-        const useDefaults = isExplicitSkipClarification(route.answerText);
+        const useDefaults = Boolean(route.clarificationUseDefaults);
         this.store.resolvePendingClarification(
           clar.id,
           useDefaults ? "skipped" : "resolved",
-          JSON.stringify({ text: route.answerText }),
+          JSON.stringify({ text: route.enrichedText }),
         );
         const clarMeta = this.readRunMetadataRecord(run);
         const contract = buildIntentContract({
           prompt: run.prompt,
           kind: run.kind,
           questions,
-          userAnswers: route.answerText,
+          userAnswers: route.enrichedText,
           usedDefaults: useDefaults,
           intentId: typeof clarMeta.intent_id === "string" ? clarMeta.intent_id : undefined,
           intentName: typeof clarMeta.intent_name === "string" ? clarMeta.intent_name : undefined,
@@ -2615,17 +2794,30 @@ export class FeishuChannel {
               ? clarMeta.image_ocr_context
               : undefined,
         });
-        this.store.updateWorkflowRun(run.run_id, {
-          intent_contract: contract,
-          status: run.kind === "development" ? "研发中" : "调研中",
-          phase: "clarification_resolved",
-        });
+        const updatedClarRun =
+          this.store.updateWorkflowRun(run.run_id, {
+            intent_contract: contract,
+            status: run.kind === "development" ? "研发中" : "调研中",
+            phase: "clarification_resolved",
+          }) ?? run;
+        await this.syncInteractiveCardsForClarification(
+          updatedClarRun,
+          clar.id,
+          clar.round,
+          questions,
+          useDefaults
+            ? "✅ 已采用推荐默认值，正在开工（来自飞书消息指令）"
+            : "✅ 已收到您的澄清确认，正在开工（来自飞书消息指令）",
+        );
         await this.launchDispatchedRun(run.run_id, evt.messageId);
         return;
       }
 
       case "supply_repo_setup": {
-        const repoHint = extractRepoHintFromText(route.repoHint) || route.repoHint;
+        const repoHint =
+          route.repoHint ||
+          extractRepoHintFromText(route.enrichedText) ||
+          route.enrichedText.trim();
         this.store.resolvePendingDevSetup(run.run_id, "resolved");
         this.store.updateWorkflowRun(run.run_id, {
           repo_url: repoHint,
@@ -2646,8 +2838,13 @@ export class FeishuChannel {
       }
 
       case "rework_task": {
+        const targetStage: "research" | "development" =
+          route.stage ??
+          (run.status.startsWith("研发") || run.phase.startsWith("dev_")
+            ? "development"
+            : "research");
         const requiredPerm =
-          route.stage === "development" ? "workflow:development" : "workflow:research";
+          targetStage === "development" ? "workflow:development" : "workflow:research";
         if (actorUser && !userHasPermission(actorUser, requiredPerm)) {
           this.enqueueReply(
             "commander",
@@ -2666,24 +2863,25 @@ export class FeishuChannel {
           }
         }
         this.store.incrementRunReworkCount(run.run_id);
-        // Unified rework pipeline:
-        // - Multimodal attachments already understood via Shared Stage 1 (`ingestInboundMultimodal`)
-        // - Skips intent re-classification & re-titling (reuses existing intent_id & project_name)
-        // - Archives new attachments, clears awaiting_rework_input, reuses existing stage Worker Group & doc!
         await this.dispatchTaskToStageWorker(run.run_id, {
           mode: "rework",
-          stage: route.stage,
-          instruction: route.instruction,
+          stage: targetStage,
+          instruction: route.enrichedText,
           replyToMessageId: evt.messageId,
-          localAttachments: intake?.localPaths,
-          ocrSummary: intake?.summaryMarkdown,
+          localAttachments: route.localPaths,
+          ocrSummary: route.attachmentSummaryMarkdown,
           triggerSource: "feishu_text",
         });
         return;
       }
 
       case "contextual_qa": {
-        await this.handleContextualQa("commander", run, route.question, evt.messageId);
+        // Inline answer produced in the same single commander call -> 0 extra LLM calls!
+        if (route.qaAnswer) {
+          this.enqueueReply("commander", evt.messageId, route.qaAnswer, run.run_id, 20);
+          return;
+        }
+        await this.handleContextualQa("commander", run, route.enrichedText, evt.messageId);
         return;
       }
     }
@@ -2693,20 +2891,34 @@ export class FeishuChannel {
     arbitrationId: string,
     decision: string,
     decidedBy: string,
-    opts?: { triggerSource?: string; excludeMessageId?: string },
+    opts?: {
+      triggerSource?: string;
+      excludeMessageId?: string;
+      outcome?: ArbitrationOutcomeKind;
+    },
   ): Promise<{ ok: boolean; arbitration?: ArbitrationRow }> {
     const resolved = this.store.resolveArbitration(arbitrationId, decision, decidedBy);
     if (!resolved) return { ok: false };
     const run = this.store.getWorkflowRun(resolved.run_id);
     if (!run) return { ok: true, arbitration: resolved };
 
-    if (/取消|终止|cancel|fail/i.test(decision)) {
+    // Prefer explicit structured outcome (from card button enum or LLM semantic router);
+    // fall back to text heuristic ONLY for external free-text API callers without outcome.
+    const outcome: ArbitrationOutcomeKind =
+      opts?.outcome ??
+      (/取消|终止|cancel|fail/i.test(decision)
+        ? "cancel_task"
+        : /批准|进入开发|通过/i.test(decision)
+          ? "approve_continue"
+          : "revise_more");
+
+    if (outcome === "cancel_task") {
       this.store.updateWorkflowRun(run.run_id, {
         status: "研发失败",
         phase: "arbitration_cancelled",
       });
     } else if (resolved.phase === "dev_phase1") {
-      const startFromPhase = /批准|进入开发|通过/i.test(decision) ? "phase2" : "phase1";
+      const startFromPhase = outcome === "approve_continue" ? "phase2" : "phase1";
       runDetached(`arb-resume:${run.run_id}`, () =>
         this.workflowSemaphore.run(() =>
           this.executeDevPhase(run.run_id, null, {
@@ -3070,6 +3282,78 @@ export class FeishuChannel {
     const actor = actorUser.id || action.operatorOpenId || action.operatorUnionId || "feishu_card";
     const kind = String(action.actionValue.action || "");
 
+    if (kind === "resolve_clarification") {
+      try {
+        const runId = String(action.actionValue.runId || "");
+        const clarId = String(action.actionValue.clarificationId || "");
+        const run = this.store.getWorkflowRun(runId);
+        if (!run) {
+          return { toast: { type: "error", content: `未找到任务 ${runId}` } };
+        }
+        if (!this.canActorOperateRun(actorUser, run)) {
+          return { toast: { type: "warning", content: "仅任务需求方或管理员可确认澄清" } };
+        }
+        const clar = this.store.getWaitingClarificationForRun(runId);
+        if (!clar || (clarId && clar.id !== clarId)) {
+          return { toast: { type: "info", content: "该澄清已完成或已开始执行" } };
+        }
+        const questions = JSON.parse(clar.questions_json) as ClarificationQuestion[];
+        this.store.resolvePendingClarification(
+          clar.id,
+          "skipped",
+          JSON.stringify({ text: "按默认开始（飞书卡片按钮）", actor }),
+        );
+        const clarMeta = this.readRunMetadataRecord(run);
+        const contract = buildIntentContract({
+          prompt: run.prompt,
+          kind: run.kind,
+          questions,
+          userAnswers: "采用全部推荐默认值（飞书卡片确认）",
+          usedDefaults: true,
+          intentId: typeof clarMeta.intent_id === "string" ? clarMeta.intent_id : undefined,
+          intentName: typeof clarMeta.intent_name === "string" ? clarMeta.intent_name : undefined,
+          intentReason: typeof clarMeta.intent_reason === "string" ? clarMeta.intent_reason : undefined,
+          imageOcrContext:
+            typeof clarMeta.image_ocr_context === "string"
+              ? clarMeta.image_ocr_context
+              : undefined,
+        });
+        const updatedRun =
+          this.store.updateWorkflowRun(runId, {
+            intent_contract: contract,
+            status: run.kind === "development" ? "研发中" : "调研中",
+            phase: "clarification_resolved",
+          }) ?? run;
+        const banner = "✅ 已采用推荐默认值，正在开工";
+        await this.syncInteractiveCardsForClarification(
+          updatedRun,
+          clar.id,
+          clar.round,
+          questions,
+          banner,
+          { excludeMessageId: action.openMessageId },
+        );
+        runDetached(`clar-launch:${runId}`, () =>
+          this.launchDispatchedRun(runId, updatedRun.thread_a_root_msg_id ?? undefined),
+        );
+        const resolvedCard = buildClarificationCard({
+          runId,
+          projectName: updatedRun.project_name,
+          clarificationId: clar.id,
+          round: clar.round,
+          questions,
+          resolvedBanner: banner,
+        });
+        return {
+          toast: { type: "success", content: "已按推荐默认值开工" },
+          card: { type: "raw", data: resolvedCard },
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { toast: { type: "error", content: `澄清处理失败：${msg.slice(0, 120)}` } };
+      }
+    }
+
     if (kind === "resolve_arbitration") {
       try {
         const arbId = String(action.actionValue.arbitrationId || "");
@@ -3079,9 +3363,17 @@ export class FeishuChannel {
         if (arbRun && !this.canActorOperateRun(actorUser, arbRun)) {
           return { toast: { type: "warning", content: "仅任务需求方或管理员可执行此仲裁" } };
         }
+        const arbOutcomeRaw = action.actionValue.outcome;
+        const arbOutcome: ArbitrationOutcomeKind | undefined =
+          arbOutcomeRaw === "approve_continue" ||
+          arbOutcomeRaw === "revise_more" ||
+          arbOutcomeRaw === "cancel_task"
+            ? arbOutcomeRaw
+            : undefined;
         const res = await this.resolveArbitration(arbId, arbDecision, actor, {
           triggerSource: "feishu_card",
           excludeMessageId: action.openMessageId,
+          outcome: arbOutcome,
         });
         const arb = res.arbitration ?? this.store.getArbitration(arbId);
         if (arb) {
@@ -3859,6 +4151,130 @@ export function buildDispatchCard(params: {
   };
 }
 
+export function formatCardMentionLine(
+  openIds?: string[],
+  prefix = "请决策确认：",
+): string {
+  const unique = Array.from(
+    new Set((openIds ?? []).map((id) => id.trim()).filter(Boolean)),
+  );
+  if (unique.length === 0) return "";
+  return `${prefix}${unique.map((id) => `<at id=${id}></at>`).join(" ")}`;
+}
+
+export function buildClarificationCard(params: {
+  runId: string;
+  projectName: string;
+  clarificationId: string;
+  round: number;
+  questions: ClarificationQuestion[];
+  mentionOpenIds?: string[];
+  resolvedBanner?: string;
+}): Record<string, unknown> {
+  const mentionLine = params.resolvedBanner
+    ? ""
+    : formatCardMentionLine(params.mentionOpenIds, "请确认澄清：");
+  const questionLines = params.questions.map(
+    (q, i) => `${i + 1}. **${q.question}**\n   - 推荐默认：${q.recommendedDefault}`,
+  );
+  const bodyLines = [
+    mentionLine,
+    `为避免方向返工，以下高影响边界请确认（第 ${params.round}/2 轮，每项均已附推荐默认值）：`,
+    "",
+    ...questionLines,
+  ].filter((line, idx) => idx > 0 || line !== "");
+
+  const elements: Array<Record<string, unknown>> = [
+    {
+      tag: "markdown",
+      content: bodyLines.join("\n"),
+    },
+  ];
+
+  if (params.resolvedBanner) {
+    elements.push({
+      tag: "markdown",
+      content: `---\n**${params.resolvedBanner}**`,
+    });
+  } else {
+    elements.push(
+      {
+        tag: "action",
+        actions: [
+          {
+            tag: "button",
+            text: { tag: "plain_text", content: "按默认开始" },
+            type: "primary",
+            value: {
+              action: "resolve_clarification",
+              runId: params.runId,
+              clarificationId: params.clarificationId,
+              useDefaults: true,
+            },
+          },
+        ],
+      },
+      {
+        tag: "note",
+        elements: [
+          {
+            tag: "plain_text",
+            content: "可直接在本话题回复具体偏好，或点击「按默认开始」立即开工。",
+          },
+        ],
+      },
+    );
+  }
+
+  return {
+    config: { wide_screen_mode: true, update_multi: true },
+    header: {
+      template: params.resolvedBanner ? "green" : "orange",
+      title: {
+        tag: "plain_text",
+        content: params.resolvedBanner
+          ? `🧭 需求澄清已确认｜${params.runId} ${params.projectName}`
+          : `🧭 开工前需求澄清｜${params.runId} ${params.projectName}`,
+      },
+    },
+    elements,
+  };
+}
+
+export function buildRepoSetupCard(params: {
+  runId: string;
+  projectName: string;
+  setupReason: string;
+  mentionOpenIds?: string[];
+}): Record<string, unknown> {
+  const mentionLine = formatCardMentionLine(params.mentionOpenIds, "请确认代码仓库：");
+  const content = [
+    mentionLine,
+    `**任务编号**：\`${params.runId}\``,
+    `**原因说明**：${params.setupReason}`,
+    "💡 请直接在本话题回复目标仓库地址（如 `windless0530/my-repo` 或完整 Git URL），收到后自动继续研发流程。",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  return {
+    config: { wide_screen_mode: true, update_multi: true },
+    header: {
+      template: "orange",
+      title: {
+        tag: "plain_text",
+        content: `📦 研发前需确认代码仓库｜${params.runId} ${params.projectName}`,
+      },
+    },
+    elements: [
+      {
+        tag: "markdown",
+        content,
+      },
+    ],
+  };
+}
+
 export function buildStageAcceptanceCard(params: {
   stage: "research" | "development";
   runId: string;
@@ -3869,6 +4285,7 @@ export function buildStageAcceptanceCard(params: {
   dashboardUrl: string;
   allowStartDev?: boolean;
   allowDashboard?: boolean;
+  mentionOpenIds?: string[];
   resolvedBanner?: string;
 }): Record<string, unknown> {
   const isDev = params.stage === "development";
@@ -3876,10 +4293,17 @@ export function buildStageAcceptanceCard(params: {
     ? `${isDev ? "研发验收已处理" : "方案验收已处理"}｜${params.runId} ${params.projectName}`
     : `${isDev ? "🎉 研发交付待验收" : "📋 方案调研待验收"}｜${params.runId} ${params.projectName}`;
 
+  const mentionLine = params.resolvedBanner
+    ? ""
+    : formatCardMentionLine(params.mentionOpenIds, "请确认验收：");
+  const markdownLines = mentionLine
+    ? [mentionLine, ...params.summaryLines]
+    : params.summaryLines;
+
   const elements: Array<Record<string, unknown>> = [
     {
       tag: "markdown",
-      content: params.summaryLines.join("\n"),
+      content: markdownLines.join("\n"),
     },
   ];
 
@@ -3915,30 +4339,17 @@ export function buildStageAcceptanceCard(params: {
         },
       });
     }
-    decisionButtons.push(
-      {
-        tag: "button",
-        text: { tag: "plain_text", content: "打回返工" },
-        type: "default",
-        value: {
-          action: "stage_decision",
-          runId: params.runId,
-          stage: params.stage,
-          decision: "rework",
-        },
+    decisionButtons.push({
+      tag: "button",
+      text: { tag: "plain_text", content: "打回返工" },
+      type: "danger",
+      value: {
+        action: "stage_decision",
+        runId: params.runId,
+        stage: params.stage,
+        decision: "rework",
       },
-      {
-        tag: "button",
-        text: { tag: "plain_text", content: "驳回" },
-        type: "danger",
-        value: {
-          action: "stage_decision",
-          runId: params.runId,
-          stage: params.stage,
-          decision: "fail",
-        },
-      },
-    );
+    });
     elements.push({ tag: "action", actions: decisionButtons });
   }
 
@@ -3994,9 +4405,14 @@ export function buildArbitrationCard(
   phase: string,
   summary: string,
   resolvedBanner?: string,
+  mentionOpenIds?: string[],
 ): Record<string, unknown> {
+  const mentionLine = resolvedBanner
+    ? ""
+    : formatCardMentionLine(mentionOpenIds, "请人工仲裁：");
+  const markdownContent = mentionLine ? `${mentionLine}\n${summary}` : summary;
   const elements: Array<Record<string, unknown>> = [
-    { tag: "markdown", content: summary },
+    { tag: "markdown", content: markdownContent },
   ];
   if (resolvedBanner) {
     elements.push({
@@ -4016,6 +4432,7 @@ export function buildArbitrationCard(
               action: "resolve_arbitration",
               arbitrationId,
               decision: "批准当前版本继续",
+              outcome: "approve_continue",
             },
           },
           {
@@ -4026,6 +4443,7 @@ export function buildArbitrationCard(
               action: "resolve_arbitration",
               arbitrationId,
               decision: "继续修改一轮",
+              outcome: "revise_more",
             },
           },
           {
@@ -4036,6 +4454,7 @@ export function buildArbitrationCard(
               action: "resolve_arbitration",
               arbitrationId,
               decision: "取消任务",
+              outcome: "cancel_task",
             },
           },
         ],

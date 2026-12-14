@@ -11,10 +11,14 @@ import {
   stripRedundantHeadingNumbers,
 } from "../../src/channels/feishu/feishu-doc-style.js";
 import {
+  buildArbitrationCard,
+  buildClarificationCard,
   buildFeishuPostPayload,
+  buildRepoSetupCard,
   buildStageAcceptanceCard,
   extractFeishuAttachmentRefs,
   extractFeishuImageRefs,
+  formatCardMentionLine,
   formatWorkerGroupName,
   normalizeMarkdownForFeishuPost,
   parseFeishuMessageText,
@@ -47,6 +51,7 @@ import {
 } from "../../src/channels/feishu/lark-cli-client.js";
 import { loadRuntimeConfig } from "../../src/config/loader.js";
 import { createSuperAgentApp } from "../../src/index.js";
+import { computeContextualActions } from "../../src/server/dashboard.js";
 import { SqliteStore } from "../../src/store/sqlite-store.js";
 
 test("IntentRouter guards write authorization, defaults substantive requests to research, and handles combo & greetings", () => {
@@ -414,7 +419,7 @@ test("buildStageAcceptanceCard includes manual confirm/reject buttons for resear
   assert.ok(resStr.includes("验收通过"));
   assert.ok(resStr.includes("通过并启动研发"));
   assert.ok(resStr.includes("打回返工"));
-  assert.ok(resStr.includes("驳回"));
+  assert.ok(!resStr.includes('"decision":"fail"'));
   assert.ok(resStr.includes('"action":"stage_decision"'));
 
   const devCard = buildStageAcceptanceCard({
@@ -428,8 +433,18 @@ test("buildStageAcceptanceCard includes manual confirm/reject buttons for resear
   const devStr = JSON.stringify(devCard);
   assert.ok(devStr.includes("验收通过"));
   assert.ok(devStr.includes("打回返工"));
-  assert.ok(devStr.includes("驳回"));
+  assert.ok(!devStr.includes('"decision":"fail"'));
   assert.ok(devStr.includes("打开体验环境"));
+
+  // Dashboard contextual actions for both acceptance stages expose approve + rework only (no duplicate 驳回)
+  assert.deepEqual(
+    computeContextualActions("调研待验收").map((a) => a.decision),
+    ["approve", "rework"],
+  );
+  assert.deepEqual(
+    computeContextualActions("研发待验收").map((a) => a.decision),
+    ["approve", "rework"],
+  );
 
   const resolvedCard = buildStageAcceptanceCard({
     stage: "research",
@@ -1162,7 +1177,18 @@ test("Unified Rework Pipeline: Feishu card 打回返工 waits for prompt, then r
       if (ctx.role === "commander" && ctx.systemPrompt.includes("多模态附件理解与 OCR")) {
         events.push("multimodal_pdf_intake");
         return {
-          text: "【PDF 提取】第 3 页给出了反例构造：当 2×2 蓝块错位排列时，剩余空格可达 12 个。",
+          text: [
+            JSON.stringify({
+              action: "rework_task",
+              stage: "research",
+              repoHint: null,
+              clarificationUseDefaults: false,
+              arbitrationOutcome: null,
+              qaAnswer: null,
+            }),
+            ATTACHMENT_CONTENT_DELIMITER,
+            "【PDF 提取】第 3 页给出了反例构造：当 2×2 蓝块错位排列时，剩余空格可达 12 个。",
+          ].join("\n"),
           harness: "builtin_loop",
           model: ctx.model,
           finishReason: "stop",
@@ -1686,6 +1712,9 @@ test("Multi-User Atomic RBAC, Quota Gate, and Route B External Group (oc_850acfe
     assert.ok(!accCardMsg!.payload_json.includes("通过并启动研发"));
     assert.ok(!accCardMsg!.payload_json.includes("打开项目看板"));
     assert.ok(accCardMsg!.payload_json.includes("验收通过"));
+    // Acceptance card for external requester MUST @ both Owner AND requester!
+    assert.ok(accCardMsg!.payload_json.includes("<at id=ou_f70e9c988c9daaeae25115fbfc8bbfd1></at>"));
+    assert.ok(accCardMsg!.payload_json.includes("<at id=ou_41f3bc21e6f1cd062d348775774e4334></at>"));
 
     // Thread A MUST NOT receive noisy planner/reviewer working chatter!
     const noisyThreadReplies = app.store
@@ -1791,7 +1820,7 @@ test("Multi-User Atomic RBAC, Quota Gate, and Route B External Group (oc_850acfe
   }
 });
 
-test("Unified Single-Call Intake: two-section parser handles formulas/quotes, pure greetings use 0 LLM calls, OCR dev keywords do not trip RBAC, and pure dev forces default intent", async () => {
+test("Unified Single-Call Intake: two-section parser handles formulas/quotes, greeting uses 1 LLM call, OCR dev keywords do not trip RBAC, and pure dev forces default intent", async () => {
   // 1. Two-section output parser handles LaTeX backslashes, quotes & markdown cleanly without breaking JSON
   const twoSec = parseUnifiedIntakeOutput(
     [
@@ -1862,6 +1891,24 @@ test("Unified Single-Call Intake: two-section parser handles formulas/quotes, pu
       if (ctx.role === "commander") {
         commanderCalls += 1;
         const userText = ctx.messages.map((m) => String(m.content)).join("\n");
+        if (userText.includes("你好！")) {
+          return {
+            text: JSON.stringify({
+              action: "greeting",
+              replyHint: "你好！我是 SA-先知，请直接发需求。",
+              workflowKind: "research",
+              needsClarification: false,
+              questions: [],
+            }),
+            harness: "builtin_loop",
+            model: ctx.model,
+            finishReason: "stop",
+            toolTrace: [],
+            usage: { inputTokens: 5, outputTokens: 10, totalTokens: 15 },
+            durationMs: 5,
+            sessionId: ctx.sessionId,
+          };
+        }
         if (userText.includes("仓库 windless0530/demo")) {
           // Even if LLM mistakenly returned problem_explanation for pure development, engine MUST force default
           return {
@@ -1869,6 +1916,7 @@ test("Unified Single-Call Intake: two-section parser handles formulas/quotes, pu
               action: "start_workflow",
               workflowKind: "development",
               title: "修复登录接口空指针",
+              repoHint: "windless0530/demo",
               intentId: "problem_explanation",
               needsClarification: false,
               questions: [],
@@ -1940,9 +1988,9 @@ test("Unified Single-Call Intake: two-section parser handles formulas/quotes, pu
   });
 
   try {
-    // A) Pure-text greeting uses ZERO LLM calls
+    // A) Greeting runs strictly 1 unified commander LLM call (no regex pre-filter)
     const greetRes = await app.feishuChannel.handleInboundEvent({
-      eventId: "evt_greet_zero_llm",
+      eventId: "evt_greet_single_llm",
       botRole: "commander",
       chatId: "oc_owner_p2p",
       messageId: "om_greet_1",
@@ -1951,7 +1999,7 @@ test("Unified Single-Call Intake: two-section parser handles formulas/quotes, pu
     });
     assert.equal(greetRes.accepted, true);
     assert.equal(greetRes.runId, undefined);
-    assert.equal(commanderCalls, 0);
+    assert.equal(commanderCalls, 1);
 
     // B) Member (tulip, NO workflow:development) sends screenshot/prompt containing "写个脚本/修复 bug"
     //    Single unified commander call classifies it semantically as research + problem_explanation -> NOT blocked by RBAC!
@@ -1969,7 +2017,7 @@ test("Unified Single-Call Intake: two-section parser handles formulas/quotes, pu
     });
     assert.equal(tulipRes.accepted, true);
     assert.ok(tulipRes.runId);
-    assert.equal(commanderCalls, 1); // Strictly 1 single commander call!
+    assert.equal(commanderCalls, 2); // Strictly 1 single commander call for this message!
     const tulipRun = app.store.getWorkflowRun(tulipRes.runId!)!;
     assert.equal(tulipRun.kind, "research");
     assert.equal(tulipRun.project_name, "算法题写脚本思路精讲");
@@ -1977,7 +2025,7 @@ test("Unified Single-Call Intake: two-section parser handles formulas/quotes, pu
     const tulipMeta = JSON.parse(tulipRun.metadata_json || "{}") as { intent_id?: string };
     assert.equal(tulipMeta.intent_id, "problem_explanation");
 
-    // C) Owner pure development task forces intent_id = "default" (never misapplies research style)
+    // C) Owner pure development task forces intent_id = "default" & preserves LLM-extracted repoHint
     const devRes = await app.feishuChannel.handleInboundEvent({
       eventId: "evt_owner_pure_dev",
       botRole: "commander",
@@ -1988,11 +2036,544 @@ test("Unified Single-Call Intake: two-section parser handles formulas/quotes, pu
     });
     assert.equal(devRes.accepted, true);
     assert.ok(devRes.runId);
-    assert.equal(commanderCalls, 2);
+    assert.equal(commanderCalls, 3);
     const devRun = app.store.getWorkflowRun(devRes.runId!)!;
     assert.equal(devRun.kind, "development");
+    assert.equal(devRun.repo_url, "windless0530/demo");
     const devMeta = JSON.parse(devRun.metadata_json || "{}") as { intent_id?: string };
     assert.equal(devMeta.intent_id, "default");
+  } finally {
+    await app.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Human-decision cards (clarification, arbitration, acceptance, repo-setup) @ Owner + requester with deduplication and omit @ when resolved", async () => {
+  const ownerId = "ou_f70e9c988c9daaeae25115fbfc8bbfd1";
+  const tulipId = "ou_41f3bc21e6f1cd062d348775774e4334";
+
+  // 1. Deduplication helper
+  assert.equal(
+    formatCardMentionLine([ownerId, ownerId], "请确认："),
+    `请确认：<at id=${ownerId}></at>`,
+  );
+  assert.equal(
+    formatCardMentionLine([ownerId, tulipId], "请确认："),
+    `请确认：<at id=${ownerId}></at> <at id=${tulipId}></at>`,
+  );
+  assert.equal(formatCardMentionLine([], "请确认："), "");
+
+  // 2. Acceptance card: includes @ when pending, omits @ when resolved
+  const pendingAcc = JSON.stringify(
+    buildStageAcceptanceCard({
+      stage: "research",
+      runId: "SA-20261213-091",
+      projectName: "测试验收",
+      summaryLines: ["方案完成"],
+      dashboardUrl: "https://elio.fans/super-agent",
+      mentionOpenIds: [ownerId, tulipId],
+    }),
+  );
+  assert.ok(pendingAcc.includes(`请确认验收：<at id=${ownerId}></at> <at id=${tulipId}></at>`));
+
+  const resolvedAcc = JSON.stringify(
+    buildStageAcceptanceCard({
+      stage: "research",
+      runId: "SA-20261213-091",
+      projectName: "测试验收",
+      summaryLines: ["方案完成"],
+      dashboardUrl: "https://elio.fans/super-agent",
+      mentionOpenIds: [ownerId, tulipId],
+      resolvedBanner: "✅ 已确认验收通过",
+    }),
+  );
+  assert.ok(!resolvedAcc.includes("<at id="));
+
+  // 3. Arbitration card: includes @ when pending, omits @ when resolved
+  const pendingArb = JSON.stringify(
+    buildArbitrationCard("SA-20261213-091", "arb_91", "dev_phase1", "满 3 轮未决", undefined, [
+      ownerId,
+      tulipId,
+    ]),
+  );
+  assert.ok(pendingArb.includes(`请人工仲裁：<at id=${ownerId}></at> <at id=${tulipId}></at>`));
+  const resolvedArb = JSON.stringify(
+    buildArbitrationCard("SA-20261213-091", "arb_91", "dev_phase1", "满 3 轮未决", "✅ 已完成仲裁", [
+      ownerId,
+      tulipId,
+    ]),
+  );
+  assert.ok(!resolvedArb.includes("<at id="));
+
+  // 4. Clarification & Repo-Setup cards
+  const clarCard = JSON.stringify(
+    buildClarificationCard({
+      runId: "SA-20261213-091",
+      projectName: "需求澄清测试",
+      clarificationId: "clar_1",
+      round: 1,
+      questions: [{ id: "Q1", question: "部署方式？", recommendedDefault: "Docker", impact: "high" }],
+      mentionOpenIds: [ownerId, ownerId],
+    }),
+  );
+  assert.ok(clarCard.includes(`请确认澄清：<at id=${ownerId}></at>`));
+  assert.equal(clarCard.split(`<at id=${ownerId}></at>`).length - 1, 1); // deduplicated!
+  assert.ok(clarCard.includes('"resolve_clarification"'));
+
+  const repoCard = JSON.stringify(
+    buildRepoSetupCard({
+      runId: "SA-20261213-091",
+      projectName: "仓库确认测试",
+      setupReason: "缺少 Git URL",
+      mentionOpenIds: [ownerId, tulipId],
+    }),
+  );
+  assert.ok(repoCard.includes(`请确认代码仓库：<at id=${ownerId}></at> <at id=${tulipId}></at>`));
+
+  // 5. E2E clarification card delivery + button resolution for Owner (single @) and Member (double @)
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-mention-cards-"));
+  const usersYamlPath = path.join(tmp, "users.yaml");
+  fs.writeFileSync(
+    usersYamlPath,
+    [
+      "external_intake_chats:",
+      '  - "oc_850acfe407e55da77730fbb1ec748281"',
+      "users:",
+      '  - id: "usr_elio"',
+      '    union_id: "on_8bd1b808ef076f86642923601b6acf56"',
+      `    open_id: "${ownerId}"`,
+      '    display_name: "Elio"',
+      '    role: "owner"',
+      '    status: "active"',
+      "    is_external: false",
+      '  - id: "usr_tulip"',
+      '    union_id: "on_d2d8fb3b682597c02c1a3d5c7dd4bcaa"',
+      `    open_id: "${tulipId}"`,
+      '    display_name: "tulip"',
+      '    role: "member"',
+      '    status: "active"',
+      "    is_external: true",
+      '    worker_delivery_mode: "thread_relay"',
+      "    allowed_intake_chats:",
+      '      - "oc_850acfe407e55da77730fbb1ec748281"',
+    ].join("\n"),
+    "utf8",
+  );
+
+  const cfg = loadRuntimeConfig();
+  cfg.server.host = "127.0.0.1";
+  cfg.server.port = 0;
+  cfg.server.db_path = path.join(tmp, "sa.db");
+  cfg.server.workspace_root = path.join(tmp, "ws");
+  cfg.users = { config_file: usersYamlPath };
+  cfg.models.default_harness = "builtin_loop";
+  delete cfg.models.roles.developer.harness;
+  fs.mkdirSync(cfg.server.workspace_root, { recursive: true });
+
+  const { HarnessRegistry } = await import("../../src/agents/index.js");
+  const mockHarnesses = new HarnessRegistry().register({
+    kind: "builtin_loop",
+    async execute(ctx) {
+      if (ctx.role === "commander") {
+        return {
+          text: JSON.stringify({
+            action: "start_workflow",
+            workflowKind: "research",
+            title: "高歧义方案需求澄清",
+            intentId: "default",
+            needsClarification: true,
+            reason: "需要确认目标受众",
+            questions: [
+              { id: "Q1", question: "面向哪个版本？", recommendedDefault: "最新版本", impact: "high" },
+            ],
+          }),
+          harness: "builtin_loop",
+          model: ctx.model,
+          finishReason: "stop",
+          toolTrace: [],
+          usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+          durationMs: 10,
+          sessionId: ctx.sessionId,
+        };
+      }
+      return {
+        text: '```json\n{"approved": true, "evidenceAuditPassed": true, "summary": "ok", "issues": []}\n```',
+        harness: "builtin_loop",
+        model: ctx.model,
+        finishReason: "stop",
+        toolTrace: [{ tool: "read_file", input: {}, outputPreview: "ok", isError: false, timestamp: new Date().toISOString() }],
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+        durationMs: 10,
+        sessionId: ctx.sessionId,
+      };
+    },
+  });
+
+  const app = createSuperAgentApp(cfg, {
+    enableFeishu: false,
+    enableCommentPolling: false,
+    harnesses: mockHarnesses,
+  });
+
+  try {
+    // A) Owner's own task -> clarification card @ ONLY Owner
+    const ownerRes = await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_clar_owner",
+      botRole: "commander",
+      chatId: "oc_owner_p2p",
+      messageId: "om_clar_owner_1",
+      senderOpenId: ownerId,
+      text: "帮我调研一个新架构方案",
+    });
+    assert.ok(ownerRes.runId);
+    const ownerCard = app.store
+      .listOutbox(20)
+      .find((m) => m.run_id === ownerRes.runId && m.target_type === "card" && m.idempotency_key.startsWith("clar_card:"));
+    assert.ok(ownerCard);
+    assert.ok(ownerCard!.payload_json.includes(`<at id=${ownerId}></at>`));
+    assert.ok(!ownerCard!.payload_json.includes(`<at id=${tulipId}></at>`));
+    assert.equal(ownerCard!.payload_json.split(`<at id=${ownerId}></at>`).length - 1, 1);
+
+    // B) Tulip's task -> clarification card @ BOTH Owner AND Tulip; clicking "按默认开始" resolves card!
+    const tulipRes = await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_clar_tulip",
+      botRole: "commander",
+      chatId: "oc_850acfe407e55da77730fbb1ec748281",
+      chatType: "group",
+      messageId: "om_clar_tulip_1",
+      senderOpenId: tulipId,
+      senderUnionId: "on_d2d8fb3b682597c02c1a3d5c7dd4bcaa",
+      text: "@SA-先知 帮我调研一个新学习计划",
+      mentions: [{ openId: cfg.feishu.bots.commander.open_id, name: "SA-先知" }],
+    });
+    assert.ok(tulipRes.runId);
+    const tulipCard = app.store
+      .listOutbox(30)
+      .find((m) => m.run_id === tulipRes.runId && m.target_type === "card" && m.idempotency_key.startsWith("clar_card:"));
+    assert.ok(tulipCard);
+    assert.ok(tulipCard!.payload_json.includes(`<at id=${ownerId}></at> <at id=${tulipId}></at>`));
+
+    // Clicking "按默认开始" resolves clarification card and removes @ mentions
+    const actionRes = await app.feishuChannel.handleCardAction({
+      actionValue: {
+        action: "resolve_clarification",
+        runId: tulipRes.runId!,
+        clarificationId: `clar_${tulipRes.runId}_r1`,
+        useDefaults: true,
+      },
+      operatorOpenId: tulipId,
+      operatorUnionId: "on_d2d8fb3b682597c02c1a3d5c7dd4bcaa",
+      openMessageId: "om_clar_card_msg_1",
+    });
+    assert.equal((actionRes.toast as { type?: string })?.type, "success");
+    const updatedCardJson = JSON.stringify(actionRes.card);
+    assert.ok(updatedCardJson.includes("已采用推荐默认值"));
+    assert.ok(!updatedCardJson.includes("<at id="));
+  } finally {
+    await app.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Bound-thread single-call LLM router & doc-comment LLM judge: eliminates all NL regex traps with strictly 1 LLM call per event", async () => {
+  const { DocCommentEditService } = await import("../../src/channels/feishu/doc-edit-tools.js");
+  const { HarnessRegistry } = await import("../../src/agents/index.js");
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-bound-llm-router-"));
+  const cfg = loadRuntimeConfig();
+  cfg.server.host = "127.0.0.1";
+  cfg.server.port = 0;
+  cfg.server.db_path = path.join(tmp, "sa.db");
+  cfg.server.workspace_root = path.join(tmp, "ws");
+  cfg.models.default_harness = "builtin_loop";
+  delete cfg.models.roles.developer.harness;
+  fs.mkdirSync(cfg.server.workspace_root, { recursive: true });
+
+  let commanderCalls = 0;
+  let plannerCommentCalls = 0;
+  const mockHarnesses = new HarnessRegistry().register({
+    kind: "builtin_loop",
+    async execute(ctx) {
+      if (ctx.role === "commander") {
+        commanderCalls += 1;
+        const userText = ctx.messages.map((m) => String(m.content)).join("\n");
+        if (userText.includes("你为什么修改了第二段")) {
+          // Contains "修改", which used to trip REVISION_INSTRUCTION_RE -> LLM correctly returns contextual_qa with inline qaAnswer!
+          return {
+            text: JSON.stringify({
+              action: "contextual_qa",
+              qaAnswer: "第二段是为了补充边界条件才调整的，目前并未改动核心结论。",
+            }),
+            harness: "builtin_loop",
+            model: ctx.model,
+            finishReason: "stop",
+            toolTrace: [],
+            usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+            durationMs: 10,
+            sessionId: ctx.sessionId,
+          };
+        }
+        if (userText.includes("不要通过，先改 Spec")) {
+          // Contains "通过", which used to trip arbitration approve regex -> LLM correctly returns revise_more!
+          return {
+            text: JSON.stringify({
+              action: "resolve_arbitration",
+              arbitrationOutcome: "revise_more",
+            }),
+            harness: "builtin_loop",
+            model: ctx.model,
+            finishReason: "stop",
+            toolTrace: [],
+            usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+            durationMs: 10,
+            sessionId: ctx.sessionId,
+          };
+        }
+        if (userText.includes("都可以你定吧")) {
+          // Colloquial clarification default skip (no regex keyword) -> LLM sets clarificationUseDefaults: true!
+          return {
+            text: JSON.stringify({
+              action: "answer_clarification",
+              clarificationUseDefaults: true,
+            }),
+            harness: "builtin_loop",
+            model: ctx.model,
+            finishReason: "stop",
+            toolTrace: [],
+            usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+            durationMs: 10,
+            sessionId: ctx.sessionId,
+          };
+        }
+        if (userText.includes("不做了关掉吧")) {
+          return {
+            text: JSON.stringify({ action: "cancel" }),
+            harness: "builtin_loop",
+            model: ctx.model,
+            finishReason: "stop",
+            toolTrace: [],
+            usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+            durationMs: 10,
+            sessionId: ctx.sessionId,
+          };
+        }
+        return {
+          text: JSON.stringify({ action: "status" }),
+          harness: "builtin_loop",
+          model: ctx.model,
+          finishReason: "stop",
+          toolTrace: [],
+          usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+          durationMs: 10,
+          sessionId: ctx.sessionId,
+        };
+      }
+      if (ctx.role === "planner" && ctx.systemPrompt.includes("受控单文档评论处理模式")) {
+        plannerCommentCalls += 1;
+        const userText = ctx.messages.map((m) => String(m.content)).join("\n");
+        if (userText.includes("写得很清楚，辛苦啦")) {
+          return {
+            text: "NO_CHANGE: 👌 感谢认可，如有需要随时批注！",
+            harness: "builtin_loop",
+            model: ctx.model,
+            finishReason: "stop",
+            toolTrace: [],
+            usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+            durationMs: 10,
+            sessionId: ctx.sessionId,
+          };
+        }
+        return {
+          text: '<title>修订版</title><h1 seq="auto">核心指标</h1><p>已补齐数据</p>\nSUMMARY: 补齐第二段核心指标数据',
+          harness: "builtin_loop",
+          model: ctx.model,
+          finishReason: "stop",
+          toolTrace: [],
+          usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+          durationMs: 10,
+          sessionId: ctx.sessionId,
+        };
+      }
+      return {
+        text: "ok",
+        harness: "builtin_loop",
+        model: ctx.model,
+        finishReason: "stop",
+        toolTrace: [],
+        usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+        durationMs: 5,
+        sessionId: ctx.sessionId,
+      };
+    },
+  });
+
+  const app = createSuperAgentApp(cfg, {
+    enableFeishu: false,
+    enableCommentPolling: false,
+    harnesses: mockHarnesses,
+  });
+
+  try {
+    // 1. Anti-regex bound-thread QA ("你为什么修改了第二段？") -> 1 LLM call, inline qaAnswer, NO rework!
+    const runQa = app.feishuChannel.createRunAndBindThread({
+      prompt: "调研缓存方案",
+      projectName: "缓存方案调研",
+      kind: "research",
+      chatId: "oc_bound_qa",
+      rootMessageId: "om_bound_qa_root",
+    });
+    app.store.updateWorkflowRun(runQa.run_id, {
+      status: "调研待验收",
+      phase: "research_awaiting_acceptance",
+    });
+
+    await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_bound_qa_1",
+      botRole: "commander",
+      chatId: "oc_bound_qa",
+      rootId: "om_bound_qa_root",
+      messageId: "om_bound_qa_msg_1",
+      senderOpenId: cfg.feishu.owner_open_id,
+      text: "你为什么修改了第二段？",
+    });
+    assert.equal(commanderCalls, 1); // Strictly 1 LLM call (inline qaAnswer, zero 2nd call!)
+    assert.equal(app.store.getWorkflowRun(runQa.run_id)?.status, "调研待验收"); // NOT flipped to rework!
+    const qaOutbox = app.store.listOutbox(20).find((m) => m.target_id === "om_bound_qa_msg_1");
+    assert.ok(qaOutbox?.payload_json.includes("补充边界条件"));
+
+    // 2. Colloquial cancel ("不做了关掉吧") -> 1 LLM call -> cancels run!
+    await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_bound_cancel_1",
+      botRole: "commander",
+      chatId: "oc_bound_qa",
+      rootId: "om_bound_qa_root",
+      messageId: "om_bound_cancel_msg_1",
+      senderOpenId: cfg.feishu.owner_open_id,
+      text: "不做了关掉吧",
+    });
+    assert.equal(commanderCalls, 2);
+    assert.equal(app.store.getWorkflowRun(runQa.run_id)?.status, "调研失败");
+    assert.equal(app.store.getWorkflowRun(runQa.run_id)?.phase, "cancelled_by_owner");
+
+    // 3. Anti-regex arbitration ("不要通过，先改 Spec") -> LLM outcome=revise_more -> resumes phase1, NOT phase2!
+    const runArb = app.feishuChannel.createRunAndBindThread({
+      prompt: "开发新模块",
+      projectName: "新模块研发",
+      kind: "development",
+      chatId: "oc_bound_arb",
+      rootMessageId: "om_bound_arb_root",
+    });
+    app.store.createArbitration({
+      id: "arb_semantic_1",
+      run_id: runArb.run_id,
+      phase: "dev_phase1",
+      round: 3,
+      summary: "Spec 满 3 轮未决",
+      options_json: "[]",
+    });
+    const resumedPhases: string[] = [];
+    const origExecDev = app.feishuChannel.executeDevPhase.bind(app.feishuChannel);
+    app.feishuChannel.executeDevPhase = async (_runId, _resMd, opts) => {
+      resumedPhases.push(opts?.startFromPhase ?? "default");
+    };
+    await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_bound_arb_1",
+      botRole: "commander",
+      chatId: "oc_bound_arb",
+      rootId: "om_bound_arb_root",
+      messageId: "om_bound_arb_msg_1",
+      senderOpenId: cfg.feishu.owner_open_id,
+      text: "不要通过，先改 Spec",
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    app.feishuChannel.executeDevPhase = origExecDev;
+    assert.equal(commanderCalls, 3);
+    assert.deepEqual(resumedPhases, ["phase1"]); // NOT fooled by "通过"!
+
+    // 4. Colloquial clarification default ("都可以你定吧") -> LLM clarificationUseDefaults=true!
+    const runClar = app.feishuChannel.createRunAndBindThread({
+      prompt: "调研队列选型",
+      projectName: "队列选型调研",
+      kind: "research",
+      chatId: "oc_bound_clar",
+      rootMessageId: "om_bound_clar_root",
+    });
+    app.store.upsertPendingClarification({
+      id: "clar_semantic_1",
+      run_id: runClar.run_id,
+      chat_id: "oc_bound_clar",
+      root_message_id: "om_bound_clar_root",
+      round: 1,
+      questions_json: JSON.stringify([
+        { id: "Q1", question: "部署规模？", recommendedDefault: "单机轻量", impact: "high" },
+      ]),
+      defaults_json: "[]",
+    });
+    const origLaunch = app.feishuChannel.launchDispatchedRun.bind(app.feishuChannel);
+    let launchedClar = false;
+    app.feishuChannel.launchDispatchedRun = async () => {
+      launchedClar = true;
+    };
+    await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_bound_clar_1",
+      botRole: "commander",
+      chatId: "oc_bound_clar",
+      rootId: "om_bound_clar_root",
+      messageId: "om_bound_clar_msg_1",
+      senderOpenId: cfg.feishu.owner_open_id,
+      text: "都可以你定吧",
+    });
+    app.feishuChannel.launchDispatchedRun = origLaunch;
+    assert.equal(commanderCalls, 4);
+    assert.equal(launchedClar, true);
+    assert.ok(app.store.getWorkflowRun(runClar.run_id)?.intent_contract?.includes('mode="defaults"'));
+
+    // 5. Doc comment subscription: NO regex pre-filter; 1 LLM call per comment handles both NO_CHANGE & edit!
+    app.store.upsertDocumentBinding({
+      file_token: "doxcnCommentTest",
+      run_id: runQa.run_id,
+      doc_type: "research",
+      author_role: "planner",
+      title: "缓存方案调研",
+      url: "https://my.feishu.cn/docx/doxcnCommentTest",
+    });
+    const commentReplies: Array<{ commentId: string; text: string }> = [];
+    const publishedDocs: string[] = [];
+    const fakeLarkCli = {
+      async listUnresolvedComments() {
+        return [
+          { commentId: "c_ack_1", userId: "ou_human_1", text: "写得很清楚，辛苦啦！" },
+          { commentId: "c_edit_2", userId: "ou_human_1", text: "把第二段数据表补全" },
+        ];
+      },
+      async fetchDocumentContent() {
+        return "<title>旧版</title><p>正文</p>";
+      },
+      async publishOrUpdateTaskDocument(p: { content: string }) {
+        publishedDocs.push(p.content);
+        return { documentId: "doxcnCommentTest", url: "https://my.feishu.cn/docx/doxcnCommentTest", title: "缓存方案调研", docFormat: "xml" as const, usedUserFallback: false, ownerPermissionGranted: true };
+      },
+      async replyToComment(_role: string, _token: string, commentId: string, text: string) {
+        commentReplies.push({ commentId, text });
+      },
+    };
+    const commentService = new DocCommentEditService(
+      cfg,
+      app.store,
+      fakeLarkCli as never,
+      app.agentRegistry,
+    );
+    const pollRes = await commentService.pollAllBoundDocuments();
+    assert.equal(pollRes.enqueued, 2); // Both comments queued without regex pre-filtering!
+    // Wait for serial queue to finish both comments
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && commentReplies.length < 2) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(plannerCommentCalls, 2); // Strictly 1 LLM call per comment!
+    assert.equal(publishedDocs.length, 1); // ONLY c_edit_2 modified the doc; c_ack_1 returned NO_CHANGE!
+    assert.ok(commentReplies.find((r) => r.commentId === "c_ack_1")?.text.includes("感谢认可"));
+    assert.ok(commentReplies.find((r) => r.commentId === "c_edit_2")?.text.includes("补齐第二段核心指标数据"));
   } finally {
     await app.stop();
     fs.rmSync(tmp, { recursive: true, force: true });
