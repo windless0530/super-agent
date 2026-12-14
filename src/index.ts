@@ -27,6 +27,14 @@ import {
   type WorkerRuntimeTelemetry,
 } from "./server/http-server.js";
 import { HostSkillCatalog } from "./skills/host-skill-catalog.js";
+import { backfillHistoricalMetrics } from "./store/metrics-backfill.js";
+import {
+  inferRunIdFromContext,
+  inferStageFromContext,
+  MetricsStore,
+  normalizeLlmCallName,
+  resolveMetricsDbPath,
+} from "./store/metrics-store.js";
 import {
   SqliteStore,
   type ControlCommandRow,
@@ -53,6 +61,7 @@ export interface SuperAgentApp {
   mode: RuntimeMode;
   config: RuntimeConfig;
   store: SqliteStore;
+  metricsStore: MetricsStore;
   harnesses: HarnessRegistry;
   agentRegistry: AgentRegistry;
   httpServer: SuperAgentHttpServer;
@@ -66,6 +75,7 @@ export interface SuperAgentWebApp {
   mode: "web";
   config: RuntimeConfig;
   store: SqliteStore;
+  metricsStore: MetricsStore;
   httpServer: SuperAgentHttpServer;
   start(): Promise<{ host: string; port: number }>;
   stop(): Promise<void>;
@@ -75,6 +85,7 @@ export interface SuperAgentWorkerApp {
   mode: "worker";
   config: RuntimeConfig;
   store: SqliteStore;
+  metricsStore: MetricsStore;
   harnesses: HarnessRegistry;
   agentRegistry: AgentRegistry;
   feishuChannel: FeishuChannel;
@@ -119,9 +130,79 @@ function attachTokenLedgerHook(
   });
 }
 
+function attachMetricsExecutionHook(
+  agentRegistry: AgentRegistry,
+  metricsStore: MetricsStore,
+): void {
+  agentRegistry.setExecutionListener((ev) => {
+    const runId = ev.runId ?? inferRunIdFromContext(ev.label, ev.workspaceRoot);
+    const stage = ev.stage ?? inferStageFromContext(ev.label, ev.role);
+    const nowMs = Date.now();
+
+    let totalKnownToolMs = 0;
+    for (const entry of ev.toolTrace) {
+      const toolDur =
+        typeof entry.durationMs === "number" && Number.isFinite(entry.durationMs)
+          ? Math.max(0, Math.round(entry.durationMs))
+          : 0;
+      totalKnownToolMs += toolDur;
+      const toolTs = entry.timestamp ? Date.parse(entry.timestamp) : nowMs;
+      metricsStore.recordEvent({
+        tsMs: Number.isFinite(toolTs) ? toolTs : nowMs,
+        runId,
+        correlationId: ev.correlationId ?? null,
+        stage,
+        category: "tool",
+        name: entry.tool || "unknown_tool",
+        role: ev.role,
+        harness: ev.harness,
+        durationMs: toolDur,
+        success: !entry.isError,
+        errorCode: entry.isError ? (entry.outputPreview || "tool_error").slice(0, 180) : null,
+        source: "live",
+        meta:
+          entry.durationMs === undefined
+            ? { durationUnavailable: true }
+            : null,
+      });
+    }
+
+    // Pure LLM active duration avoids double-counting tool execution time inside agent wall-clock time
+    const pureLlmDurationMs = Math.max(0, Math.round(ev.durationMs) - totalKnownToolMs);
+    const llmCallName = normalizeLlmCallName(ev.label, ev.role);
+    metricsStore.recordEvent({
+      tsMs: nowMs,
+      runId,
+      correlationId: ev.correlationId ?? null,
+      stage,
+      category: "llm",
+      name: llmCallName,
+      role: ev.role,
+      model: ev.model,
+      harness: ev.harness,
+      durationMs: pureLlmDurationMs,
+      success: ev.success,
+      errorCode: ev.success ? null : (ev.errorMessage || "llm_error").slice(0, 180),
+      inputTokens: ev.usage?.inputTokens ?? 0,
+      outputTokens: ev.usage?.outputTokens ?? 0,
+      totalTokens: ev.usage?.totalTokens ?? 0,
+      source: "live",
+      meta: {
+        wallDurationMs: Math.round(ev.durationMs),
+        toolDurationMs: totalKnownToolMs,
+        toolCalls: ev.toolTrace.length,
+        ...(ev.label ? { label: ev.label } : {}),
+      },
+    });
+  });
+}
+
 export function createWebApp(configOverride?: RuntimeConfig): SuperAgentWebApp {
   const config = configOverride ?? loadRuntimeConfig();
   const store = new SqliteStore(config.server.db_path);
+  const metricsStore = new MetricsStore(
+    resolveMetricsDbPath(config.server.db_path, config.server.metrics_db_path),
+  );
   const skillCatalog = new HostSkillCatalog(
     config.skills.host_skill_dirs,
     config.skills.reload_ttl_ms,
@@ -155,6 +236,7 @@ export function createWebApp(configOverride?: RuntimeConfig): SuperAgentWebApp {
   const httpServer = new SuperAgentHttpServer({
     config,
     store,
+    metricsStore,
     skillCatalog,
     intentCatalog,
     userDirectory,
@@ -165,6 +247,7 @@ export function createWebApp(configOverride?: RuntimeConfig): SuperAgentWebApp {
     mode: "web",
     config,
     store,
+    metricsStore,
     httpServer,
     async start() {
       const bound = await httpServer.start();
@@ -175,6 +258,7 @@ export function createWebApp(configOverride?: RuntimeConfig): SuperAgentWebApp {
     },
     async stop() {
       await httpServer.stop();
+      metricsStore.close();
       store.close();
     },
   };
@@ -240,7 +324,11 @@ export function createWorkerApp(
 
   const intentCatalog = new IntentCatalog(config.intents?.config_file);
   const userDirectory = createUserDirectory(config);
+  const metricsStore = new MetricsStore(
+    resolveMetricsDbPath(config.server.db_path, config.server.metrics_db_path),
+  );
   attachTokenLedgerHook(agentRegistry, store, userDirectory);
+  attachMetricsExecutionHook(agentRegistry, metricsStore);
   const repoProvisioner = new RepoProvisioner(config);
   const deliveryGate = new DevDeliveryGate(config);
   const researchWorkflow = new ResearchWorkflow(
@@ -257,6 +345,7 @@ export function createWorkerApp(
     repoProvisioner,
     deliveryGate,
     skillCatalog,
+    { metricsStore },
   );
   const larkCli = new LarkCliClient(config, store, undefined, cliSemaphore);
   const clarifier = new IntentClarifier(agentRegistry, intentCatalog);
@@ -274,6 +363,7 @@ export function createWorkerApp(
     larkCli,
     intentCatalog,
     userDirectory,
+    metricsStore,
   );
 
   const commentService = new DocCommentEditService(
@@ -304,6 +394,7 @@ export function createWorkerApp(
         );
       }
     },
+    metricsStore,
   );
 
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -504,6 +595,7 @@ export function createWorkerApp(
     mode: "worker",
     config,
     store,
+    metricsStore,
     harnesses,
     agentRegistry,
     feishuChannel,
@@ -580,6 +672,7 @@ export function createWorkerApp(
         await new Promise((r) => setTimeout(r, 100));
       }
       publishTelemetry("stopped");
+      metricsStore.close();
       store.close();
     },
   };
@@ -628,7 +721,11 @@ export function createSuperAgentApp(
 
   const intentCatalog = new IntentCatalog(config.intents?.config_file);
   const userDirectory = createUserDirectory(config);
+  const metricsStore = new MetricsStore(
+    resolveMetricsDbPath(config.server.db_path, config.server.metrics_db_path),
+  );
   attachTokenLedgerHook(agentRegistry, store, userDirectory);
+  attachMetricsExecutionHook(agentRegistry, metricsStore);
   const repoProvisioner = new RepoProvisioner(config);
   const deliveryGate = new DevDeliveryGate(config);
   const researchWorkflow = new ResearchWorkflow(
@@ -645,6 +742,7 @@ export function createSuperAgentApp(
     repoProvisioner,
     deliveryGate,
     skillCatalog,
+    { metricsStore },
   );
   const larkCli = new LarkCliClient(config, store, undefined, cliSemaphore);
   const clarifier = new IntentClarifier(agentRegistry, intentCatalog);
@@ -662,6 +760,7 @@ export function createSuperAgentApp(
     larkCli,
     intentCatalog,
     userDirectory,
+    metricsStore,
   );
 
   const commentService = new DocCommentEditService(
@@ -692,11 +791,13 @@ export function createSuperAgentApp(
         );
       }
     },
+    metricsStore,
   );
 
   const httpServer = new SuperAgentHttpServer({
     config,
     store,
+    metricsStore,
     skillCatalog,
     intentCatalog,
     userDirectory,
@@ -712,6 +813,7 @@ export function createSuperAgentApp(
     mode: "all",
     config,
     store,
+    metricsStore,
     harnesses,
     agentRegistry,
     httpServer,
@@ -771,6 +873,7 @@ export function createSuperAgentApp(
         await new Promise((r) => setTimeout(r, 100));
       }
       // 3. Close SQLite last
+      metricsStore.close();
       store.close();
     },
   };
@@ -780,7 +883,30 @@ const isMain =
   process.argv[1] &&
   import.meta.url.endsWith(process.argv[1].replace(/\\/g, "/"));
 
-if (isMain) {
+if (isMain && process.argv.includes("--backfill-metrics")) {
+  const config = loadRuntimeConfig();
+  const metricsStore = new MetricsStore(
+    resolveMetricsDbPath(config.server.db_path, config.server.metrics_db_path),
+  );
+  try {
+    if (process.argv.includes("--rebuild")) {
+      const removed = metricsStore.clearBackfillEvents();
+      console.log(`[SuperAgent][metrics-backfill] Cleared ${removed} previous backfill events`);
+    }
+    const res = backfillHistoricalMetrics(
+      config.server.db_path,
+      metricsStore,
+      config.server.workspace_root,
+    );
+    console.log(
+      `[SuperAgent][metrics-backfill] Scanned ${res.runsScanned} runs: inserted=${res.eventsInserted}, skipped=${res.eventsSkipped}, transcriptsMatched=${res.transcriptsMatched}`,
+    );
+    console.log(JSON.stringify(res.byRun, null, 2));
+  } finally {
+    metricsStore.close();
+  }
+  process.exit(0);
+} else if (isMain) {
   const mode = resolveRuntimeMode();
   const app =
     mode === "web"

@@ -58,6 +58,7 @@ interface CodexStreamAccumulator {
   harnessSessionId?: string;
   errorMessage?: string;
   parsedJsonEvents: number;
+  itemStartedAt: Map<string, number>;
 }
 
 function createCodexAccumulator(): CodexStreamAccumulator {
@@ -72,6 +73,7 @@ function createCodexAccumulator(): CodexStreamAccumulator {
     textParts: [],
     rawFallbackParts: [],
     parsedJsonEvents: 0,
+    itemStartedAt: new Map<string, number>(),
   };
 }
 
@@ -105,7 +107,18 @@ function consumeCodexLine(
   }
 
   const item = asRecord(evt.item);
-  if (evt.type === "item.completed" && item) {
+  if (evt.type === "item.started" && item && typeof item.id === "string") {
+    acc.itemStartedAt?.set(item.id, Date.now());
+  } else if (evt.type === "item.completed" && item) {
+    const startedMs =
+      typeof item.id === "string" ? acc.itemStartedAt?.get(item.id) : undefined;
+    if (typeof item.id === "string") acc.itemStartedAt?.delete(item.id);
+    const computedDurationMs =
+      typeof item.duration_ms === "number"
+        ? Math.round(item.duration_ms)
+        : startedMs !== undefined
+          ? Math.max(1, Date.now() - startedMs)
+          : undefined;
     if (
       (item.type === "agent_message" || item.type === "message") &&
       typeof item.text === "string"
@@ -122,6 +135,7 @@ function consumeCodexLine(
             ? item.exit_code !== 0
             : item.status === "failed",
         timestamp: new Date().toISOString(),
+        durationMs: computedDurationMs,
       };
       acc.toolTrace.push(entry);
       onToolTrace?.(entry);
@@ -132,6 +146,7 @@ function consumeCodexLine(
         outputPreview: String(item.result ?? item.output ?? "").slice(0, 400),
         isError: Boolean(item.error || item.status === "failed"),
         timestamp: new Date().toISOString(),
+        durationMs: computedDurationMs,
       };
       acc.toolTrace.push(entry);
       onToolTrace?.(entry);
@@ -142,6 +157,7 @@ function consumeCodexLine(
         outputPreview: String(item.status ?? "applied").slice(0, 400),
         isError: item.status === "failed",
         timestamp: new Date().toISOString(),
+        durationMs: computedDurationMs,
       };
       acc.toolTrace.push(entry);
       onToolTrace?.(entry);

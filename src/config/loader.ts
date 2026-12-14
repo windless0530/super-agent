@@ -40,6 +40,9 @@ export function loadRuntimeConfig(
   }
 
   parsed.server.db_path = expandHome(parsed.server.db_path);
+  if (parsed.server.metrics_db_path) {
+    parsed.server.metrics_db_path = expandHome(parsed.server.metrics_db_path);
+  }
   parsed.server.workspace_root = expandHome(parsed.server.workspace_root);
   parsed.server.base_path = normalizeBasePath(parsed.server.base_path || "");
   if (parsed.server.api_token_file) {

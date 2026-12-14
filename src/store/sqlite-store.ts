@@ -267,6 +267,9 @@ export class SqliteStore {
   }
 
   private txDepth = 0;
+  private stmtDashboardFp: ReturnType<DatabaseSync["prepare"]> | null = null;
+  private stmtDataVersion: ReturnType<DatabaseSync["prepare"]> | null = null;
+  private stmtTotalChanges: ReturnType<DatabaseSync["prepare"]> | null = null;
 
   close(): void {
     this.db.close();
@@ -1296,18 +1299,36 @@ export class SqliteStore {
    * Computes a lightweight, cross-process fingerprint of Dashboard-visible state
    * (workflow runs, status transitions, and arbitrations) for real-time SSE change detection.
    */
+  /**
+   * Ultra-cheap (~15us) version key combining PRAGMA data_version (cross-process commits)
+   * and total_changes() (same-connection writes). Zero staleness window.
+   */
+  getVersionKey(): string {
+    if (!this.stmtDataVersion) {
+      this.stmtDataVersion = this.db.prepare("PRAGMA data_version");
+    }
+    if (!this.stmtTotalChanges) {
+      this.stmtTotalChanges = this.db.prepare("SELECT total_changes() AS tc");
+    }
+    const dv = (this.stmtDataVersion.get() as { data_version?: number } | undefined)?.data_version ?? 0;
+    const tc = (this.stmtTotalChanges.get() as { tc?: number } | undefined)?.tc ?? 0;
+    return `${dv}:${tc}`;
+  }
+
   getDashboardStateFingerprint(): string {
-    const row = this.db
-      .prepare(
+    if (!this.stmtDashboardFp) {
+      this.stmtDashboardFp = this.db.prepare(
         `SELECT
           (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM workflow_runs) AS runs_fp,
           (SELECT COUNT(*) || ':' || COALESCE(MAX(created_at), '') FROM workflow_status_transitions) AS trans_fp,
-          (SELECT COUNT(*) || ':' || COALESCE(MAX(resolved_at), '') || ':' || COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END), 0) FROM arbitrations) AS arb_fp`,
-      )
-      .get() as
-      | { runs_fp?: string; trans_fp?: string; arb_fp?: string }
+          (SELECT COUNT(*) || ':' || COALESCE(MAX(resolved_at), '') || ':' || COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END), 0) FROM arbitrations) AS arb_fp,
+          (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM users) AS users_fp`,
+      );
+    }
+    const row = this.stmtDashboardFp.get() as
+      | { runs_fp?: string; trans_fp?: string; arb_fp?: string; users_fp?: string }
       | undefined;
-    return `${row?.runs_fp ?? "0:"}|${row?.trans_fp ?? "0:"}|${row?.arb_fp ?? "0::0"}`;
+    return `${row?.runs_fp ?? "0:"}|${row?.trans_fp ?? "0:"}|${row?.arb_fp ?? "0::0"}|${row?.users_fp ?? "0:"}`;
   }
 
   // ---- pending_dev_setups ----

@@ -15,6 +15,7 @@ import {
   AgentAbortError,
   type ActiveSessionSnapshot,
   type AgentBudgets,
+  type AgentExecutionTelemetryEvent,
   type AgentExternalIdentity,
   type AgentHarness,
   type AgentSessionInput,
@@ -104,6 +105,9 @@ export class Agent {
   private usageListener:
     | ((event: { role: RoleName; label?: string; workspaceRoot: string; usage: TokenUsage }) => void)
     | null = null;
+  private executionListener:
+    | ((event: AgentExecutionTelemetryEvent) => void)
+    | null = null;
 
   constructor(cfg: AgentConfig) {
     this.id = cfg.id;
@@ -185,6 +189,12 @@ export class Agent {
       | null,
   ): void {
     this.usageListener = listener;
+  }
+
+  setExecutionListener(
+    listener: ((event: AgentExecutionTelemetryEvent) => void) | null,
+  ): void {
+    this.executionListener = listener;
   }
 
   getActiveSessionIds(): string[] {
@@ -290,6 +300,27 @@ export class Agent {
         }
       }
 
+      if (this.executionListener) {
+        try {
+          this.executionListener({
+            role: this.role,
+            model: result.model || this.model,
+            harness: result.harness || this.harness.kind,
+            label: input.label,
+            runId: input.runId,
+            stage: input.stage,
+            correlationId: input.correlationId,
+            workspaceRoot,
+            durationMs: result.durationMs ?? Math.max(0, Date.now() - startedAtMs),
+            success: true,
+            usage: result.usage,
+            toolTrace: result.toolTrace || [],
+          });
+        } catch {
+          // execution telemetry must never break agent execution
+        }
+      }
+
       return {
         ...result,
         sessionId: result.sessionId || sessionId,
@@ -300,9 +331,30 @@ export class Agent {
       this.lastRunTimestamp = new Date().toISOString();
       this.lastErrorTimestamp = this.lastRunTimestamp;
       this.lastErrorMessage = err instanceof Error ? err.message : String(err);
+      const isAbort = err instanceof AgentAbortError;
       // User-initiated aborts should NOT count toward consecutive health failures / degraded state
-      if (!(err instanceof AgentAbortError)) {
+      if (!isAbort) {
         this.consecutiveFailuresCount += 1;
+      }
+      if (this.executionListener && !isAbort) {
+        try {
+          this.executionListener({
+            role: this.role,
+            model: this.model,
+            harness: this.harness.kind,
+            label: input.label,
+            runId: input.runId,
+            stage: input.stage,
+            correlationId: input.correlationId,
+            workspaceRoot,
+            durationMs: Math.max(0, Date.now() - startedAtMs),
+            success: false,
+            errorMessage: this.lastErrorMessage,
+            toolTrace: [],
+          });
+        } catch {
+          // ignore telemetry error
+        }
       }
       throw err;
     } finally {

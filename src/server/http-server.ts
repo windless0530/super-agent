@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import zlib from "node:zlib";
 import type { AgentRegistry } from "../agents/registry.js";
 import type { AgentSnapshot } from "../agents/types.js";
 import type { DocCommentEditService } from "../channels/feishu/doc-edit-tools.js";
@@ -16,6 +17,7 @@ import type { UserDirectory } from "../config/users.js";
 import type { Semaphore } from "../runtime/semaphore.js";
 import { resolveInsideWorkspace } from "../runtime/tool-registry.js";
 import type { HostSkillCatalog } from "../skills/host-skill-catalog.js";
+import type { MetricsStore } from "../store/metrics-store.js";
 import type {
   ControlCommandType,
   SqliteStore,
@@ -27,8 +29,35 @@ import {
   FALLBACK_BANNER_SVG,
   FALLBACK_FAVICON_SVG,
   mapRunToDashboardDTO,
+  minifyDashboardShell,
   renderDashboardHtml,
+  serializeSafeInlineJson,
 } from "./dashboard.js";
+
+interface CompressedEntry {
+  etag: string;
+  raw: Buffer;
+  gzip: Buffer;
+  br: Buffer;
+}
+
+interface CachedStaticAsset {
+  buf: Buffer;
+  contentType: string;
+  etag: string;
+  mtimeMs: number;
+  checkedAt: number;
+}
+
+function buildCompressedEntry(body: string | Buffer): CompressedEntry {
+  const raw = Buffer.isBuffer(body) ? body : Buffer.from(body, "utf8");
+  const etag = `"${crypto.createHash("sha1").update(raw).digest("hex").slice(0, 16)}"`;
+  const br = zlib.brotliCompressSync(raw, {
+    params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+  });
+  const gzip = zlib.gzipSync(raw, { level: 6 });
+  return { etag, raw, gzip, br };
+}
 
 export interface WorkerRuntimeTelemetry {
   uptimeSec: number;
@@ -60,6 +89,7 @@ export interface WorkerRuntimeTelemetry {
 export interface HttpServerDeps {
   config: RuntimeConfig;
   store: SqliteStore;
+  metricsStore?: MetricsStore;
   skillCatalog: HostSkillCatalog;
   intentCatalog?: IntentCatalog;
   userDirectory?: UserDirectory;
@@ -123,6 +153,20 @@ export class SuperAgentHttpServer {
   private sseWatchTimer: ReturnType<typeof setInterval> | null = null;
   private ssePingTimer: ReturnType<typeof setInterval> | null = null;
   private lastDashboardFp = "";
+  private readonly htmlShellCache = new Map<string, { prefix: string; suffix: string }>();
+  private readonly responseCache = new Map<string, { version: string; entry: CompressedEntry }>();
+  private readonly assetCache = new Map<string, CachedStaticAsset>();
+  private cachedAssetVersion: { value: string; checkedAt: number } | null = null;
+  private cachedDashVer: {
+    dbVerKey: string;
+    checkedAt: number;
+    value: {
+      version: string;
+      rt: ReturnType<SuperAgentHttpServer["readWorkerTelemetry"]>;
+      botsOnline: number;
+      botsTotal: number;
+    };
+  } | null = null;
 
   constructor(private readonly deps: HttpServerDeps) {
     this.apiToken = this.loadApiToken();
@@ -185,6 +229,8 @@ export class SuperAgentHttpServer {
   }
 
   notifyDashboardChanged(): void {
+    this.cachedDashVer = null;
+    this.responseCache.clear();
     if (this.sseClients.size === 0) return;
     try {
       const nextFp = this.deps.store.getDashboardStateFingerprint();
@@ -431,7 +477,246 @@ export class SuperAgentHttpServer {
     const addr = server.address();
     const port =
       addr && typeof addr === "object" ? addr.port : this.deps.config.server.port;
+    // Pre-warm static assets, minified HTML shell & initial SSR cache so even the 1st request is <1ms
+    try {
+      this.warmDashboardCache();
+    } catch {
+      // non-fatal warm-up
+    }
     return { host: this.deps.config.server.host, port };
+  }
+
+  private warmDashboardCache(): void {
+    const bp = this.deps.config.server.base_path || "";
+    this.loadStaticAsset("banner.png");
+    this.loadStaticAsset("favicon.png");
+    const emptyUrl = new URL("http://localhost/");
+    this.getOrBuildDashboardHtmlEntry(bp, emptyUrl);
+    this.getOrBuildProjectsApiEntry(emptyUrl);
+  }
+
+  private getAssetVersion(): string {
+    const now = Date.now();
+    if (this.cachedAssetVersion && now - this.cachedAssetVersion.checkedAt < 10_000) {
+      return this.cachedAssetVersion.value;
+    }
+    const b = this.loadStaticAsset("banner.png");
+    const f = this.loadStaticAsset("favicon.png");
+    const val = crypto
+      .createHash("sha1")
+      .update(`${b.etag}|${f.etag}`)
+      .digest("hex")
+      .slice(0, 8);
+    this.cachedAssetVersion = { value: val, checkedAt: now };
+    return val;
+  }
+
+  private getCompiledHtmlShell(basePath: string, assetVersion: string): { prefix: string; suffix: string } {
+    const key = `${basePath}|${assetVersion}`;
+    const cached = this.htmlShellCache.get(key);
+    if (cached) return cached;
+    const rawHtml = renderDashboardHtml(basePath, { assetVersion });
+    const minified = minifyDashboardShell(rawHtml);
+    const marker = "<!--__SA_INIT__-->";
+    const idx = minified.indexOf(marker);
+    const shell =
+      idx === -1
+        ? { prefix: minified, suffix: "" }
+        : { prefix: minified.slice(0, idx), suffix: minified.slice(idx + marker.length) };
+    if (this.htmlShellCache.size >= 16) this.htmlShellCache.clear();
+    this.htmlShellCache.set(key, shell);
+    return shell;
+  }
+
+  private getDashboardCacheVersion(): {
+    version: string;
+    rt: ReturnType<SuperAgentHttpServer["readWorkerTelemetry"]>;
+    botsOnline: number;
+    botsTotal: number;
+  } {
+    const now = Date.now();
+    const dbVerKey = `${this.deps.store.getVersionKey()}|${this.deps.metricsStore?.getVersionKey() ?? "none"}`;
+    if (
+      this.cachedDashVer &&
+      this.cachedDashVer.dbVerKey === dbVerKey &&
+      now - this.cachedDashVer.checkedAt < 2000
+    ) {
+      return this.cachedDashVer.value;
+    }
+
+    const fp = this.deps.store.getDashboardStateFingerprint();
+    const metricsVer = this.deps.metricsStore?.getVersionKey() ?? "none";
+    const rt = this.readWorkerTelemetry();
+    const botStatuses = Object.values(rt.telemetry.bots);
+    const botsOnline = botStatuses.filter((b) => b.connected).length;
+    const version = `${fp}|${metricsVer}|${rt.workerOnline ? 1 : 0}:${botsOnline}/${botStatuses.length}`;
+    const value = { version, rt, botsOnline, botsTotal: botStatuses.length };
+    this.cachedDashVer = { dbVerKey, checkedAt: now, value };
+    return value;
+  }
+
+  private buildDashboardProjectsPayload(
+    urlObj: URL,
+    rtInfo: {
+      rt: ReturnType<SuperAgentHttpServer["readWorkerTelemetry"]>;
+      botsOnline: number;
+      botsTotal: number;
+    },
+    includeRunMetrics: boolean,
+  ): Record<string, unknown> {
+    const dateParam = urlObj.searchParams.get("date") || undefined;
+    const daysRaw = urlObj.searchParams.get("days");
+    const days = daysRaw ? Number(daysRaw) : undefined;
+    const validDays = Number.isFinite(days) ? days : undefined;
+    const qParam = urlObj.searchParams.get("q") || undefined;
+    const statusParam = urlObj.searchParams.get("status") || undefined;
+    const requesterFilter = urlObj.searchParams.get("requester") || undefined;
+    const hasFilter = Boolean(dateParam || validDays !== undefined || qParam || statusParam || requesterFilter);
+
+    const allRuns = this.deps.store.listWorkflowRuns();
+    const filteredRuns = hasFilter
+      ? this.deps.store.listWorkflowRuns({
+          date: dateParam,
+          days: validDays,
+          q: qParam,
+          status: statusParam,
+          requesterUserId: requesterFilter,
+        })
+      : allRuns;
+
+    const dbUsers = this.deps.store.listUsers();
+    const usersById = new Map(dbUsers.map((u) => [u.id, u]));
+    const filteredIds = filteredRuns.map((r) => r.run_id);
+    const previewsByRun = this.deps.metricsStore?.getRunPreviews(filteredIds);
+    const metricsSummary = this.deps.metricsStore?.getGlobalMetricsSummary({
+      runIds: filteredIds,
+    });
+    const runMetricsById =
+      includeRunMetrics && this.deps.metricsStore
+        ? this.deps.metricsStore.getRunMetricsBatch(filteredIds.slice(0, 30))
+        : undefined;
+
+    const webRssMb = Math.round((process.memoryUsage().rss / 1024 / 1024) * 10) / 10;
+    const rssMb =
+      rtInfo.rt.mode === "web" && rtInfo.rt.workerOnline
+        ? Math.round((webRssMb + rtInfo.rt.telemetry.memory.rssMb) * 10) / 10
+        : webRssMb;
+
+    return {
+      memoryRssMb: rssMb,
+      workerOnline: rtInfo.rt.workerOnline,
+      botsOnline: rtInfo.botsOnline,
+      botsTotal: rtInfo.botsTotal,
+      totalCount: allRuns.length,
+      filteredCount: filteredRuns.length,
+      summary: computeDashboardSummary(allRuns),
+      metricsSummary: metricsSummary ?? null,
+      ...(runMetricsById ? { runMetricsById } : {}),
+      requesters: dbUsers.map((u) => ({
+        id: u.id,
+        displayName: u.display_name,
+        avatarUrl: u.avatar_url,
+        role: u.role,
+        isExternal: Boolean(u.is_external),
+      })),
+      projects: filteredRuns.map((r) =>
+        mapRunToDashboardDTO(r, usersById, previewsByRun?.get(r.run_id)),
+      ),
+    };
+  }
+
+  private getOrBuildDashboardHtmlEntry(basePath: string, urlObj: URL): CompressedEntry {
+    const assetVersion = this.getAssetVersion();
+    const rtInfo = this.getDashboardCacheVersion();
+    const queryKey = [
+      urlObj.searchParams.get("q") || "",
+      urlObj.searchParams.get("date") || "",
+      urlObj.searchParams.get("days") || "",
+      urlObj.searchParams.get("status") || "",
+      urlObj.searchParams.get("requester") || "",
+    ].join("\u001f");
+    const cacheKey = `html:${basePath}:${assetVersion}:${queryKey}`;
+    const hit = this.responseCache.get(cacheKey);
+    if (hit && hit.version === rtInfo.version) {
+      return hit.entry;
+    }
+
+    const shell = this.getCompiledHtmlShell(basePath, assetVersion);
+    const payload = this.buildDashboardProjectsPayload(urlObj, rtInfo, true);
+    const inlineScript = `<script>window.__SA_INIT__=${serializeSafeInlineJson(payload)};</script>`;
+    const fullHtml = shell.prefix + inlineScript + shell.suffix;
+    const entry = buildCompressedEntry(fullHtml);
+    if (this.responseCache.size >= 64) this.responseCache.clear();
+    this.responseCache.set(cacheKey, { version: rtInfo.version, entry });
+    return entry;
+  }
+
+  private getOrBuildProjectsApiEntry(urlObj: URL): CompressedEntry {
+    const rtInfo = this.getDashboardCacheVersion();
+    const queryKey = [
+      urlObj.searchParams.get("q") || "",
+      urlObj.searchParams.get("date") || "",
+      urlObj.searchParams.get("days") || "",
+      urlObj.searchParams.get("status") || "",
+      urlObj.searchParams.get("requester") || "",
+    ].join("\u001f");
+    const cacheKey = `projects:${queryKey}`;
+    const hit = this.responseCache.get(cacheKey);
+    if (hit && hit.version === rtInfo.version) {
+      return hit.entry;
+    }
+
+    const payload = this.buildDashboardProjectsPayload(urlObj, rtInfo, false);
+    const entry = buildCompressedEntry(JSON.stringify(payload));
+    if (this.responseCache.size >= 64) this.responseCache.clear();
+    this.responseCache.set(cacheKey, { version: rtInfo.version, entry });
+    return entry;
+  }
+
+  private sendCompressedEntry(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    entry: CompressedEntry,
+    contentType: string,
+    opts: { isHtml?: boolean; cacheControl?: string; isHead?: boolean } = {},
+  ): void {
+    const baseHeaders: Record<string, string | number> = {
+      ...this.baseSecurityHeaders(Boolean(opts.isHtml)),
+      etag: entry.etag,
+      vary: "Accept-Encoding",
+      "cache-control": opts.cacheControl ?? "no-cache",
+    };
+
+    const inm = req.headers["if-none-match"];
+    if (typeof inm === "string" && inm.trim() === entry.etag) {
+      res.writeHead(304, baseHeaders);
+      res.end();
+      return;
+    }
+
+    const ae = typeof req.headers["accept-encoding"] === "string" ? req.headers["accept-encoding"] : "";
+    let buf: Buffer;
+    let encoding: string | null = null;
+    if (/\bbr\b/i.test(ae)) {
+      buf = entry.br;
+      encoding = "br";
+    } else if (/\bgzip\b/i.test(ae)) {
+      buf = entry.gzip;
+      encoding = "gzip";
+    } else {
+      buf = entry.raw;
+    }
+
+    const headers: Record<string, string | number> = {
+      ...baseHeaders,
+      "content-type": contentType,
+      "content-length": buf.byteLength,
+    };
+    if (encoding) {
+      headers["content-encoding"] = encoding;
+    }
+    res.writeHead(200, headers);
+    res.end(opts.isHead ? undefined : buf);
   }
 
   async stop(): Promise<void> {
@@ -488,20 +773,21 @@ export class SuperAgentHttpServer {
       const urlObj = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
       const { routePath, matchedBase } = this.stripBasePath(urlObj.pathname);
 
-      // Static assets with graceful built-in SVG fallback
+      // Static assets with in-memory RAM cache, ETag/304 & graceful built-in SVG fallback
       if (isReadMethod && (routePath === "/assets/banner.png" || routePath === "/assets/favicon.png")) {
-        this.serveAssetWithFallback(routePath, res);
+        this.serveAssetWithFallback(routePath, req, res, urlObj.searchParams.has("v"), method === "HEAD");
         return;
       }
 
-      // Dashboard HTML
+      // Dashboard HTML (SSR-hydrated with pre-compressed Brotli/Gzip + ETag cache)
       if (isReadMethod && (routePath === "/" || routePath === "/dashboard")) {
-        const html = renderDashboardHtml(matchedBase || this.detectHeaderBase(req));
-        res.writeHead(200, {
-          ...this.baseSecurityHeaders(true),
-          "content-type": "text/html; charset=utf-8",
+        const bp = matchedBase || this.detectHeaderBase(req);
+        const entry = this.getOrBuildDashboardHtmlEntry(bp, urlObj);
+        this.sendCompressedEntry(req, res, entry, "text/html; charset=utf-8", {
+          isHtml: true,
+          cacheControl: "no-cache",
+          isHead: method === "HEAD",
         });
-        res.end(method === "HEAD" ? undefined : html);
         return;
       }
 
@@ -513,21 +799,9 @@ export class SuperAgentHttpServer {
           "avatars",
           avatarMatch[1],
         );
-        if (fs.existsSync(avatarPath)) {
-          const ext = path.extname(avatarPath).toLowerCase();
-          const ct =
-            ext === ".webp"
-              ? "image/webp"
-              : ext === ".jpg" || ext === ".jpeg"
-                ? "image/jpeg"
-                : "image/png";
-          const data = fs.readFileSync(avatarPath);
-          res.writeHead(200, {
-            ...this.baseSecurityHeaders(false),
-            "content-type": ct,
-            "cache-control": "public, max-age=3600",
-          });
-          res.end(method === "HEAD" ? undefined : data);
+        const asset = this.loadCachedFileAsset(`avatar:${avatarMatch[1]}`, avatarPath);
+        if (asset) {
+          this.sendStaticAsset(req, res, asset, "public, max-age=86400", method === "HEAD");
           return;
         }
         res.writeHead(404, this.baseSecurityHeaders(false));
@@ -744,45 +1018,94 @@ export class SuperAgentHttpServer {
         return;
       }
 
-      // GET /api/dashboard/projects
+      // GET /api/dashboard/projects (versioned pre-compressed cache + ETag/304)
       if (method === "GET" && routePath === "/api/dashboard/projects") {
+        const entry = this.getOrBuildProjectsApiEntry(urlObj);
+        this.sendCompressedEntry(req, res, entry, "application/json; charset=utf-8", {
+          cacheControl: "no-cache",
+        });
+        return;
+      }
+
+      // GET /api/dashboard/metrics/summary (cross-task global & filtered execution timing aggregation)
+      if (method === "GET" && routePath === "/api/dashboard/metrics/summary") {
+        if (!this.deps.metricsStore) {
+          this.sendJson(res, 200, { metricsSummary: null });
+          return;
+        }
         const daysRaw = urlObj.searchParams.get("days");
         const days = daysRaw ? Number(daysRaw) : undefined;
-        const requesterFilter = urlObj.searchParams.get("requester") || undefined;
-        const allRuns = this.deps.store.listWorkflowRuns();
-        const filteredRuns = this.deps.store.listWorkflowRuns({
-          date: urlObj.searchParams.get("date") || undefined,
-          days: Number.isFinite(days) ? days : undefined,
-          q: urlObj.searchParams.get("q") || undefined,
-          status: urlObj.searchParams.get("status") || undefined,
-          requesterUserId: requesterFilter,
+        const stage = urlObj.searchParams.get("stage") || undefined;
+        const dateParam = urlObj.searchParams.get("date") || undefined;
+        const qParam = urlObj.searchParams.get("q") || undefined;
+        const statusParam = urlObj.searchParams.get("status") || undefined;
+        const requesterParam = urlObj.searchParams.get("requester") || undefined;
+        const hasTaskFilter = Boolean(
+          dateParam || (Number.isFinite(days) && days) || qParam || statusParam || requesterParam,
+        );
+        const ver = `${this.deps.metricsStore.getVersionKey()}|${hasTaskFilter ? this.deps.store.getDashboardStateFingerprint() : "all"}`;
+        const cacheKey = `msum:${urlObj.search}`;
+        const hit = this.responseCache.get(cacheKey);
+        if (hit && hit.version === ver) {
+          this.sendCompressedEntry(req, res, hit.entry, "application/json; charset=utf-8", {
+            cacheControl: "no-cache",
+          });
+          return;
+        }
+        const runIds = hasTaskFilter
+          ? this.deps.store
+              .listWorkflowRuns({
+                date: dateParam,
+                days: Number.isFinite(days) ? days : undefined,
+                q: qParam,
+                status: statusParam,
+                requesterUserId: requesterParam,
+              })
+              .map((r) => r.run_id)
+          : undefined;
+        const summary = this.deps.metricsStore.getGlobalMetricsSummary({
+          runIds,
+          stage,
         });
-        const dbUsers = this.deps.store.listUsers();
-        const usersById = new Map(dbUsers.map((u) => [u.id, u]));
-        const rt = this.readWorkerTelemetry();
-        const botStatuses = Object.values(rt.telemetry.bots);
-        const botsOnline = botStatuses.filter((b) => b.connected).length;
-        const webRssMb = Math.round((process.memoryUsage().rss / 1024 / 1024) * 10) / 10;
-        const rssMb =
-          rt.mode === "web" && rt.workerOnline
-            ? Math.round((webRssMb + rt.telemetry.memory.rssMb) * 10) / 10
-            : webRssMb;
-        this.sendJson(res, 200, {
-          memoryRssMb: rssMb,
-          workerOnline: rt.workerOnline,
-          botsOnline,
-          botsTotal: botStatuses.length,
-          totalCount: allRuns.length,
-          filteredCount: filteredRuns.length,
-          summary: computeDashboardSummary(allRuns),
-          requesters: dbUsers.map((u) => ({
-            id: u.id,
-            displayName: u.display_name,
-            avatarUrl: u.avatar_url,
-            role: u.role,
-            isExternal: Boolean(u.is_external),
-          })),
-          projects: filteredRuns.map((r) => mapRunToDashboardDTO(r, usersById)),
+        const entry = buildCompressedEntry(JSON.stringify({ ok: true, metricsSummary: summary }));
+        if (this.responseCache.size >= 64) this.responseCache.clear();
+        this.responseCache.set(cacheKey, { version: ver, entry });
+        this.sendCompressedEntry(req, res, entry, "application/json; charset=utf-8", {
+          cacheControl: "no-cache",
+        });
+        return;
+      }
+
+      // GET /api/dashboard/projects/:runId/metrics (single-task timing & tool breakdown)
+      const projMetricsMatch = routePath.match(
+        /^\/api\/dashboard\/projects\/([^/]+)\/metrics$/,
+      );
+      if (method === "GET" && projMetricsMatch) {
+        const runId = decodeURIComponent(projMetricsMatch[1] ?? "");
+        const run = this.deps.store.getWorkflowRun(runId);
+        if (!run) {
+          this.sendJson(res, 404, { ok: false, error: `Project not found: ${runId}` });
+          return;
+        }
+        if (!this.deps.metricsStore) {
+          this.sendJson(res, 200, { ok: true, metrics: null });
+          return;
+        }
+        const ver = this.deps.metricsStore.getVersionKey();
+        const cacheKey = `rmet:${runId}`;
+        const hit = this.responseCache.get(cacheKey);
+        if (hit && hit.version === ver) {
+          this.sendCompressedEntry(req, res, hit.entry, "application/json; charset=utf-8", {
+            cacheControl: "no-cache",
+          });
+          return;
+        }
+        const metrics = this.deps.metricsStore.getRunMetrics(runId);
+        const entry = buildCompressedEntry(JSON.stringify({ ok: true, metrics }));
+        if (this.responseCache.size >= 64) this.responseCache.clear();
+        this.responseCache.set(cacheKey, { version: ver, entry });
+        this.sendCompressedEntry(req, res, entry, "application/json; charset=utf-8", {
+          cacheControl: "no-cache",
         });
         return;
       }
@@ -1198,30 +1521,107 @@ export class SuperAgentHttpServer {
     return "";
   }
 
-  private serveAssetWithFallback(routePath: string, res: http.ServerResponse): void {
-    const fileName = routePath.endsWith("banner.png") ? "banner.png" : "favicon.png";
+  private loadCachedFileAsset(cacheKey: string, filePath: string): CachedStaticAsset | null {
+    const now = Date.now();
+    const cached = this.assetCache.get(cacheKey);
+    if (cached && now - cached.checkedAt < 10_000) {
+      return cached;
+    }
+    try {
+      const st = fs.statSync(filePath);
+      if (!st.isFile()) return null;
+      if (cached && cached.mtimeMs === st.mtimeMs) {
+        cached.checkedAt = now;
+        return cached;
+      }
+      const buf = fs.readFileSync(filePath);
+      const ext = path.extname(filePath).toLowerCase();
+      const contentType =
+        ext === ".webp"
+          ? "image/webp"
+          : ext === ".jpg" || ext === ".jpeg"
+            ? "image/jpeg"
+            : ext === ".svg"
+              ? "image/svg+xml; charset=utf-8"
+              : "image/png";
+      const etag = `"${crypto.createHash("sha1").update(buf).digest("hex").slice(0, 16)}"`;
+      const fresh: CachedStaticAsset = { buf, contentType, etag, mtimeMs: st.mtimeMs, checkedAt: now };
+      if (this.assetCache.size >= 64) this.assetCache.clear();
+      this.assetCache.set(cacheKey, fresh);
+      return fresh;
+    } catch {
+      this.assetCache.delete(cacheKey);
+      return null;
+    }
+  }
+
+  private loadStaticAsset(fileName: "banner.png" | "favicon.png"): CachedStaticAsset {
     const assetPath = path.resolve(
       process.cwd(),
       this.deps.config.server.assets_dir || "assets/web",
       fileName,
     );
-    if (fs.existsSync(assetPath) && fs.statSync(assetPath).isFile()) {
-      res.writeHead(200, {
-        ...this.baseSecurityHeaders(false),
-        "content-type": "image/png",
-        "cache-control": "public, max-age=300",
-      });
-      fs.createReadStream(assetPath).pipe(res);
+    const fileAsset = this.loadCachedFileAsset(`web:${fileName}`, assetPath);
+    if (fileAsset) return fileAsset;
+
+    const fbKey = `fallback:${fileName}`;
+    const fbCached = this.assetCache.get(fbKey);
+    if (fbCached) return fbCached;
+    const buf = Buffer.from(
+      fileName === "banner.png" ? FALLBACK_BANNER_SVG : FALLBACK_FAVICON_SVG,
+      "utf8",
+    );
+    const etag = `"${crypto.createHash("sha1").update(buf).digest("hex").slice(0, 16)}"`;
+    const fresh: CachedStaticAsset = {
+      buf,
+      contentType: "image/svg+xml; charset=utf-8",
+      etag,
+      mtimeMs: 0,
+      checkedAt: Date.now(),
+    };
+    this.assetCache.set(fbKey, fresh);
+    return fresh;
+  }
+
+  private sendStaticAsset(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    asset: CachedStaticAsset,
+    cacheControl: string,
+    isHead = false,
+  ): void {
+    const headers: Record<string, string | number> = {
+      ...this.baseSecurityHeaders(false),
+      etag: asset.etag,
+      "cache-control": cacheControl,
+    };
+    const inm = req.headers["if-none-match"];
+    if (typeof inm === "string" && inm.trim() === asset.etag) {
+      res.writeHead(304, headers);
+      res.end();
       return;
     }
-
-    const svg = fileName === "banner.png" ? FALLBACK_BANNER_SVG : FALLBACK_FAVICON_SVG;
     res.writeHead(200, {
-      ...this.baseSecurityHeaders(false),
-      "content-type": "image/svg+xml; charset=utf-8",
-      "cache-control": "public, max-age=300",
+      ...headers,
+      "content-type": asset.contentType,
+      "content-length": asset.buf.byteLength,
     });
-    res.end(svg);
+    res.end(isHead ? undefined : asset.buf);
+  }
+
+  private serveAssetWithFallback(
+    routePath: string,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    isVersioned = false,
+    isHead = false,
+  ): void {
+    const fileName = routePath.endsWith("banner.png") ? "banner.png" : "favicon.png";
+    const asset = this.loadStaticAsset(fileName);
+    const cacheControl = isVersioned
+      ? "public, max-age=31536000, immutable"
+      : "public, max-age=3600";
+    this.sendStaticAsset(req, res, asset, cacheControl, isHead);
   }
 
   private sendJson(

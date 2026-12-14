@@ -3,6 +3,10 @@ import type { RoleName, RuntimeConfig } from "../../config/schema.js";
 import { runDetached } from "../../runtime/detached.js";
 import { KeyedSerialQueue } from "../../runtime/semaphore.js";
 import { defaultScopeForRole } from "../../runtime/tool-registry.js";
+import {
+  measureOtherOperation,
+  type MetricsStore,
+} from "../../store/metrics-store.js";
 import type {
   CommentEditTaskRow,
   DocumentBindingRow,
@@ -26,6 +30,7 @@ export class DocCommentEditService {
       fileToken: string;
       summary: string;
     }) => Promise<void>,
+    private readonly metricsStore?: MetricsStore,
   ) {}
 
   startPolling(): void {
@@ -176,9 +181,19 @@ export class DocCommentEditService {
     this.store.updateCommentEditTask(task.id, "running");
 
     try {
-      const currentDoc = await this.larkCli
-        .fetchDocumentContent(role, binding.file_token, cwd)
-        .catch(() => "");
+      const currentDoc = await measureOtherOperation(
+        this.metricsStore,
+        {
+          name: "feishu_doc_fetch",
+          runId: binding.run_id,
+          stage: "comment_edit",
+          role,
+        },
+        () =>
+          this.larkCli
+            .fetchDocumentContent(role, binding.file_token, cwd)
+            .catch(() => ""),
+      );
 
       const scope = defaultScopeForRole(role, cwd, {
         scopedDocToken: binding.file_token,
@@ -187,6 +202,8 @@ export class DocCommentEditService {
 
       const editRes = await this.agents.getByRole(role).run({
         label: `comment-edit:${binding.file_token}:${task.comment_id}`,
+        runId: binding.run_id,
+        stage: "comment_edit",
         scope,
         workspaceDir: cwd,
         systemPrompt: [
@@ -233,22 +250,42 @@ export class DocCommentEditService {
       const updatedBody = trimmedOut.replace(/\n*SUMMARY:\s*.+$/im, "").trim();
 
       if (updatedBody) {
-        await this.larkCli.publishOrUpdateTaskDocument({
-          runId: binding.run_id,
-          projectName: run?.project_name || binding.title,
-          docType: binding.doc_type,
-          authorRole: role,
-          content: updatedBody,
-          workspaceDir: cwd,
-        });
+        await measureOtherOperation(
+          this.metricsStore,
+          {
+            name: "feishu_doc_publish",
+            runId: binding.run_id,
+            stage: "comment_edit",
+            role,
+          },
+          () =>
+            this.larkCli.publishOrUpdateTaskDocument({
+              runId: binding.run_id,
+              projectName: run?.project_name || binding.title,
+              docType: binding.doc_type,
+              authorRole: role,
+              content: updatedBody,
+              workspaceDir: cwd,
+            }),
+        );
       }
 
-      await this.larkCli.replyToComment(
-        role,
-        binding.file_token,
-        task.comment_id,
-        `✅ 已完成修改：${summary}`,
-        cwd,
+      await measureOtherOperation(
+        this.metricsStore,
+        {
+          name: "feishu_comment_reply",
+          runId: binding.run_id,
+          stage: "comment_edit",
+          role,
+        },
+        () =>
+          this.larkCli.replyToComment(
+            role,
+            binding.file_token,
+            task.comment_id,
+            `✅ 已完成修改：${summary}`,
+            cwd,
+          ),
       );
 
       this.store.updateCommentEditTask(task.id, "done", summary);

@@ -267,6 +267,8 @@ export class ResearchWorkflow {
 
       const plannerRes = await this.agents.getByRole("planner").run({
         label: `research:${params.runId}:round-${round}`,
+        runId: params.runId,
+        stage: "research",
         systemPrompt: plannerSystem,
         messages: [{ role: "user", content: plannerPromptParts.join("\n\n") }],
         workspaceDir: params.workspaceDir,
@@ -324,6 +326,8 @@ export class ResearchWorkflow {
 
       const reviewerRes = await this.agents.getByRole("plan_reviewer").run({
         label: `research-review:${params.runId}:round-${round}`,
+        runId: params.runId,
+        stage: "research",
         systemPrompt: reviewerSystem,
         messages: [{ role: "user", content: reviewerPrompt }],
         workspaceDir: params.workspaceDir,

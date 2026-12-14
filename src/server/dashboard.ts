@@ -1,3 +1,4 @@
+import type { TaskMetricsPreviewDTO } from "../store/metrics-store.js";
 import type { StageDecisionKind, UserRow, WorkflowRunRow } from "../store/sqlite-store.js";
 
 export const FALLBACK_BANNER_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 580 120" width="580" height="120">
@@ -75,6 +76,7 @@ export interface DashboardProjectDTO {
   progressNodes: PipelineStepDTO[];
   actions: ProjectActionDTO[];
   canAccept: boolean;
+  metricsPreview: TaskMetricsPreviewDTO | null;
 }
 
 export function computeDashboardSummary(allRuns: WorkflowRunRow[]): DashboardSummaryDTO {
@@ -270,6 +272,7 @@ export function computeContextualActions(status: string, phase?: string): Projec
 export function mapRunToDashboardDTO(
   run: WorkflowRunRow,
   usersById?: Map<string, UserRow>,
+  metricsPreview?: TaskMetricsPreviewDTO | null,
 ): DashboardProjectDTO {
   const dt = new Date(run.created_at);
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -313,22 +316,69 @@ export function mapRunToDashboardDTO(
     progressNodes: computePipelineNodes(run.status, run.phase),
     actions: computeContextualActions(run.status, run.phase),
     canAccept: run.status === "调研待验收" || run.status === "研发待验收",
+    metricsPreview: metricsPreview ?? null,
   };
 }
 
-export function renderDashboardHtml(basePath: string): string {
+export interface RenderDashboardOptions {
+  assetVersion?: string;
+  /** Pre-serialized JSON payload for synchronous first-paint SSR hydration. */
+  bootstrapJson?: string;
+}
+
+/**
+ * Safely escapes JSON embedded inside an HTML `<script>` tag to prevent `</script>` breakouts.
+ */
+export function serializeSafeInlineJson(data: unknown): string {
+  return JSON.stringify(data)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
+/**
+ * Lightly minifies static CSS & HTML indentation in the dashboard shell (keeps `<script>` untouched
+ * except trimming leading line indentation) so pre-compressed Brotli/Gzip transfer size is minimal.
+ */
+export function minifyDashboardShell(html: string): string {
+  const styleStart = html.indexOf("<style>");
+  const styleEnd = html.indexOf("</style>");
+  let out = html;
+  if (styleStart !== -1 && styleEnd !== -1 && styleEnd > styleStart) {
+    const rawCss = out.slice(styleStart + 7, styleEnd);
+    const minCss = rawCss
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/^\s+/gm, "")
+      .replace(/\n{2,}/g, "\n")
+      .trim();
+    out = out.slice(0, styleStart + 7) + minCss + out.slice(styleEnd);
+  }
+  return out.replace(/^\s+/gm, "").replace(/\n{2,}/g, "\n");
+}
+
+export function renderDashboardHtml(
+  basePath: string,
+  options?: RenderDashboardOptions,
+): string {
   const safeBase =
     typeof basePath === "string" && /^\/[a-zA-Z0-9/_-]*$/.test(basePath)
       ? basePath
       : "";
   const bp = safeBase === "/" ? "" : safeBase.replace(/\/+$/, "");
+  const vq = options?.assetVersion ? `?v=${encodeURIComponent(options.assetVersion)}` : "";
+  const initScript = options?.bootstrapJson
+    ? `<script>window.__SA_INIT__=${options.bootstrapJson};</script>`
+    : "<!--__SA_INIT__-->";
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Super Agent 项目看板</title>
-  <link rel="icon" type="image/png" href="${bp}/assets/favicon.png" />
+  <link rel="icon" type="image/png" href="${bp}/assets/favicon.png${vq}" />
+  <link rel="preload" as="image" href="${bp}/assets/banner.png${vq}" fetchpriority="high" />
   <style>
     /* =========================================================================
        Microsoft Metro Design System — Strict Sharp Geometry (0px radius)
@@ -1030,12 +1080,12 @@ export function renderDashboardHtml(basePath: string): string {
       border: 1px solid var(--border);
       overflow-x: auto;
     }
-    table {
+    .table-panel > table {
       width: 100%;
       border-collapse: collapse;
       min-width: 1180px;
     }
-    thead th {
+    .table-panel > table > thead th {
       background: var(--bg-subtle);
       color: var(--ink-secondary);
       font-size: 12px;
@@ -1047,13 +1097,13 @@ export function renderDashboardHtml(basePath: string): string {
       border-bottom: 2px solid var(--ink-primary);
       white-space: nowrap;
     }
-    tbody td {
+    .table-panel > table > tbody > tr > td {
       padding: 15px 16px;
       border-bottom: 1px solid var(--border);
       vertical-align: middle;
     }
-    tbody tr:last-child td { border-bottom: none; }
-    tbody tr:hover td { background: #fafcff; }
+    .table-panel > table > tbody > tr:last-child > td { border-bottom: none; }
+    .table-panel > table > tbody > tr.task-row:hover > td { background: #fafcff; }
 
     /* Col 1: Project & Artifacts (2 rows) */
     .proj-top {
@@ -1568,6 +1618,411 @@ export function renderDashboardHtml(basePath: string): string {
         font-size: 12px;
       }
     }
+
+    /* =========================================================================
+       Task Timing Telemetry — Cross-Task Strip & Click-to-Expand Task Drawer
+       ========================================================================= */
+    .metrics-strip {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-top: 3px solid #0078d4;
+      margin-bottom: 14px;
+    }
+    .metrics-strip-head {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px 18px;
+      padding: 10px 16px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .metrics-strip-head:hover { background: var(--bg-subtle); }
+    .ms-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .ms-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink-primary);
+    }
+    .ms-note-tag {
+      font-size: 11px;
+      padding: 1px 6px;
+      background: #eef4fb;
+      color: #005a9e;
+      border: 1px solid #c9dff5;
+      font-weight: 500;
+    }
+    .ms-kpis {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 14px 20px;
+      flex: 1 1 auto;
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }
+    .ms-kpi {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 5px;
+      white-space: nowrap;
+    }
+    .ms-kpi strong {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      color: var(--ink-primary);
+      font-weight: 700;
+    }
+    .ms-dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      flex-shrink: 0;
+      vertical-align: middle;
+    }
+    .ms-dot-llm { background: #0078d4; }
+    .ms-dot-tool { background: #008a7e; }
+    .ms-dot-other { background: #5c6bc0; }
+    .ms-toggle-btn {
+      margin-left: auto;
+      border: 1px solid var(--border);
+      background: var(--bg-surface);
+      color: var(--ink-secondary);
+      font-size: 12px;
+      padding: 4px 10px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .ms-toggle-btn:hover {
+      border-color: #0078d4;
+      color: #0078d4;
+    }
+    .ms-bar-wrap {
+      height: 4px;
+      width: 100%;
+      background: #e6ebf2;
+      display: flex;
+      overflow: hidden;
+    }
+    .ms-seg-llm { background: #0078d4; transition: width .2s ease; }
+    .ms-seg-tool { background: #008a7e; transition: width .2s ease; }
+    .ms-seg-other { background: #5c6bc0; transition: width .2s ease; }
+    .metrics-strip-body {
+      display: none;
+      border-top: 1px solid var(--border);
+      padding: 14px 16px;
+      background: var(--bg-subtle);
+    }
+    .metrics-strip.open .metrics-strip-body { display: block; }
+
+    /* Expandable task table rows */
+    tr.task-row {
+      cursor: pointer;
+      transition: background-color .12s ease;
+    }
+    tr.task-row:hover { background: #f6f9fd; }
+    tr.task-row.expanded { background: #eef5fc; }
+    tr.task-row.expanded > td { border-bottom-color: #c5dcf3; }
+    .dur-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      font-size: 11px;
+      font-family: var(--font-mono);
+      background: #edf5fc;
+      color: #005a9e;
+      border: 1px solid #c6dff5;
+      white-space: nowrap;
+    }
+
+    tr.detail-row > td {
+      padding: 0 !important;
+      background: #f5f8fc;
+      border-bottom: 2px solid #0078d4;
+    }
+    .detail-drawer {
+      padding: 16px 20px;
+      background: #f7f9fc;
+      border-left: 3px solid #0078d4;
+    }
+    .detail-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px 16px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 12px;
+    }
+    .detail-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink-primary);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .detail-badges {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .m-badge {
+      font-size: 11px;
+      padding: 2px 7px;
+      border: 1px solid var(--border);
+      background: #ffffff;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+    }
+    .m-badge.live { border-color: #9ed7c9; background: #eaf7f4; color: #006b5f; }
+    .m-badge.backfill { border-color: #d6c5a3; background: #fdf8ee; color: #7c5600; }
+    .m-badge.total { border-color: #0078d4; background: #0078d4; color: #ffffff; font-family: var(--font-mono); font-weight: 700; }
+
+    .m-cat-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    .m-cat-card {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-top: 3px solid #0078d4;
+      padding: 10px 12px;
+    }
+    .m-cat-card.cat-tool { border-top-color: #008a7e; }
+    .m-cat-card.cat-other { border-top-color: #5c6bc0; }
+    .m-cat-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+    .m-cat-name {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink-primary);
+    }
+    .m-cat-share {
+      font-size: 11px;
+      font-family: var(--font-mono);
+      color: var(--ink-muted);
+    }
+    .m-cat-dur {
+      font-size: 20px;
+      font-weight: 700;
+      font-family: var(--font-mono);
+      color: var(--ink-primary);
+      line-height: 1.2;
+      margin-bottom: 6px;
+    }
+    .m-cat-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 12px;
+      font-size: 11.5px;
+      color: var(--ink-secondary);
+    }
+    .m-cat-meta strong {
+      font-family: var(--font-mono);
+      color: var(--ink-primary);
+    }
+    .rate-ok { color: #0b7a4b !important; }
+    .rate-warn { color: #b56800 !important; }
+    .rate-bad { color: #c42b1c !important; }
+
+    .m-dist-wrap {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      padding: 8px 12px;
+      margin-bottom: 12px;
+    }
+    .m-dist-bar {
+      height: 10px;
+      width: 100%;
+      background: #e6ebf2;
+      display: flex;
+      overflow: hidden;
+      margin-bottom: 6px;
+    }
+    .m-dist-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 18px;
+      font-size: 11.5px;
+      color: var(--ink-secondary);
+    }
+    .m-sub-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 12px;
+    }
+    .m-sub-panel {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      padding: 10px 12px;
+      min-width: 0;
+      overflow: hidden;
+    }
+    .m-table-wrap {
+      overflow: hidden;
+    }
+    .m-sub-meta {
+      font-size: 11px;
+      color: #6b778c;
+      margin-top: 2px;
+      font-family: var(--font-mono);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .m-sub-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink-primary);
+      margin-bottom: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 4px 10px;
+    }
+    .m-sub-hint {
+      font-size: 11px;
+      font-weight: 400;
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+    .m-table {
+      width: 100%;
+      min-width: 0 !important;
+      table-layout: fixed;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    .m-table col.col-name { width: auto; }
+    .m-table col.col-cnt { width: 72px; }
+    .m-table col.col-dur { width: 164px; }
+    .m-table th {
+      text-align: left;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-subtle);
+      white-space: nowrap;
+    }
+    .m-table td {
+      padding: 6px 8px;
+      border-bottom: 1px solid #eef1f6;
+      color: var(--ink-primary);
+      vertical-align: middle;
+      min-width: 0;
+    }
+    .m-table td.name-cell {
+      overflow: hidden;
+    }
+    .m-table tr:last-child td { border-bottom: none; }
+    .m-table td.num, .m-table th.num {
+      text-align: right;
+      font-family: var(--font-mono);
+      white-space: nowrap;
+    }
+    .m-tool-name {
+      display: block;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #141937;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .m-llm-name {
+      display: block;
+      font-weight: 600;
+      color: #141937;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .m-dur-inline {
+      display: inline-flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+      width: 100%;
+      white-space: nowrap;
+    }
+    .m-dur-val {
+      line-height: 1.25;
+      flex-shrink: 0;
+    }
+    .m-mini-bar {
+      width: 64px;
+      height: 6px;
+      background: #e9eef5;
+      display: inline-block;
+      flex-shrink: 0;
+      vertical-align: middle;
+    }
+    .m-mini-fill {
+      height: 100%;
+      background: #008a7e;
+      display: block;
+    }
+    .m-mini-fill.llm { background: #0078d4; }
+    .m-mini-fill.other { background: #5c6bc0; }
+    .m-tool-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 4px;
+    }
+    .m-tool-tag {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      padding: 1px 5px;
+      background: #f0f4f8;
+      border: 1px solid #d5dfe9;
+      color: #36455d;
+    }
+    .m-empty {
+      font-size: 12px;
+      color: var(--ink-muted);
+      padding: 10px 4px;
+    }
+    .m-sub-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    @media (max-width: 1080px) {
+      .m-sub-grid { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 900px) {
+      .m-cat-grid { grid-template-columns: 1fr; }
+      .detail-drawer { padding: 12px; }
+    }
+    @media (max-width: 520px) {
+      .m-table col.col-cnt { width: 58px; }
+      .m-table col.col-dur { width: 124px; }
+      .m-mini-bar { width: 42px; }
+      .m-dur-inline { gap: 6px; }
+    }
   </style>
 </head>
 <body>
@@ -1575,7 +2030,7 @@ export function renderDashboardHtml(basePath: string): string {
     <div class="hero-inner">
       <div class="hero-left">
         <a class="brand-mark" href="${bp}/" title="Super Agent 项目看板">
-          <img src="${bp}/assets/banner.png" alt="Super Agent — Multi-Agent Workflow" />
+          <img src="${bp}/assets/banner.png${vq}" alt="Super Agent — Multi-Agent Workflow" width="188" height="52" decoding="async" fetchpriority="high" />
         </a>
         <span class="hero-sep" aria-hidden="true"></span>
         <div class="hero-meta">
@@ -1663,6 +2118,29 @@ export function renderDashboardHtml(basePath: string): string {
           <span>异常终止 <strong id="bd-failed">0</strong></span>
         </div>
       </div>
+    </section>
+
+    <!-- Row 1.5: Cross-Task Execution Timing Monitor (Excludes Human Wait) -->
+    <section class="metrics-strip" id="metrics-strip" aria-label="跨任务耗时监控汇总">
+      <div class="metrics-strip-head" id="metrics-strip-head">
+        <div class="ms-title-wrap">
+          <span class="ms-title">⏱ 跨任务执行耗时监控</span>
+          <span class="ms-note-tag">剔除人工等待</span>
+        </div>
+        <div class="ms-kpis" id="ms-kpis">
+          <span class="ms-kpi">有效总耗时 <strong id="ms-total-dur">--</strong></span>
+          <span class="ms-kpi"><span class="ms-dot ms-dot-llm"></span>LLM <strong id="ms-llm-stat">--</strong></span>
+          <span class="ms-kpi"><span class="ms-dot ms-dot-tool"></span>工具 <strong id="ms-tool-stat">--</strong></span>
+          <span class="ms-kpi"><span class="ms-dot ms-dot-other"></span>其它 <strong id="ms-other-stat">--</strong></span>
+        </div>
+        <button type="button" class="ms-toggle-btn" id="ms-toggle-btn" aria-expanded="false">展开跨任务分类汇总 ▾</button>
+      </div>
+      <div class="ms-bar-wrap" aria-hidden="true">
+        <div class="ms-seg-llm" id="ms-seg-llm" style="width:0%"></div>
+        <div class="ms-seg-tool" id="ms-seg-tool" style="width:0%"></div>
+        <div class="ms-seg-other" id="ms-seg-other" style="width:0%"></div>
+      </div>
+      <div class="metrics-strip-body" id="metrics-strip-body"></div>
     </section>
 
     <!-- Row 2: Metro Controls Bar (URL-synced) -->
@@ -1795,6 +2273,7 @@ export function renderDashboardHtml(basePath: string): string {
 
   <div class="toast" id="toast"></div>
 
+  ${initScript}
   <script>
     const BASE = ${JSON.stringify(bp)};
     const elQ = document.getElementById('f-q');
@@ -2377,23 +2856,308 @@ export function renderDashboardHtml(basePath: string): string {
       }
     }
 
+    const expandedRunIds = new Set();
+    const runMetricsCache = new Map();
+
+    function fmtDur(ms) {
+      const n = Math.max(0, Math.round(Number(ms) || 0));
+      if (n === 0) return '0s';
+      if (n < 1000) return n + 'ms';
+      const sec = n / 1000;
+      if (sec < 60) return sec.toFixed(sec < 10 ? 1 : 0) + 's';
+      const totalSec = Math.round(sec);
+      const mins = Math.floor(totalSec / 60);
+      const remSec = totalSec % 60;
+      if (mins < 60) return mins + 'm ' + String(remSec).padStart(2, '0') + 's';
+      const hrs = Math.floor(mins / 60);
+      const remMin = mins % 60;
+      return hrs + 'h ' + String(remMin).padStart(2, '0') + 'm';
+    }
+
+    function fmtRate(rate) {
+      if (rate === null || rate === undefined) return '--';
+      return Number(rate).toFixed(1).replace(/\\.0$/, '') + '%';
+    }
+
+    function rateClass(rate) {
+      if (rate === null || rate === undefined) return '';
+      if (rate >= 95) return 'rate-ok';
+      if (rate >= 80) return 'rate-warn';
+      return 'rate-bad';
+    }
+
+    function fmtTokens(n) {
+      const v = Number(n) || 0;
+      if (v <= 0) return '0';
+      if (v >= 1_000_000) return (v / 1_000_000).toFixed(2) + 'M';
+      if (v >= 1_000) return (v / 1_000).toFixed(1) + 'k';
+      return String(v);
+    }
+
+    function renderToolTableHtml(tools, emptyText) {
+      if (!tools || tools.length === 0) {
+        return '<div class="m-empty">' + esc(emptyText || '暂无工具调用记录') + '</div>';
+      }
+      const rows = tools.map(t => {
+        const isUnavail = t.durationUnavailable && t.durationMs === 0;
+        const durCell = isUnavail
+          ? '<span style="color:#6b778c" title="历史日志未记录单次工具耗时">未拆分</span>'
+          : '<span class="m-dur-inline"><span class="m-dur-val">' + esc(fmtDur(t.durationMs)) + '</span><span class="m-mini-bar"><span class="m-mini-fill" style="width:' + Math.min(100, t.sharePct || 0) + '%"></span></span></span>';
+        const tagsHtml = (t.toolsUsed && t.toolsUsed.length > 0)
+          ? '<div class="m-tool-tags">' + t.toolsUsed.map(u => '<span class="m-tool-tag">' + esc(u) + '</span>').join('') + '</div>'
+          : '';
+        return '<tr>' +
+          '<td class="name-cell" title="' + esc(t.label || t.name) + '"><span class="m-tool-name">' + esc(t.label || t.name) + '</span>' + tagsHtml + '</td>' +
+          '<td class="num">' + esc(t.count) + '</td>' +
+          '<td class="num">' + durCell + '</td>' +
+        '</tr>';
+      }).join('');
+      return '<div class="m-table-wrap"><table class="m-table"><colgroup><col class="col-name"/><col class="col-cnt"/><col class="col-dur"/></colgroup><thead><tr>' +
+        '<th>工具子调用</th><th class="num">调用次数</th><th class="num">总用时</th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+    }
+
+    function renderLlmTableHtml(items) {
+      if (!items || items.length === 0) {
+        return '<div class="m-empty">暂无 LLM 调用记录</div>';
+      }
+      const rows = items.map(it => {
+        const title = it.label || it.name || it.roleLabel || it.role;
+        return '<tr>' +
+          '<td class="name-cell" title="' + esc(title) + '"><span class="m-llm-name">' + esc(title) + '</span></td>' +
+          '<td class="num">' + esc(it.count) + '</td>' +
+          '<td class="num"><span class="m-dur-inline"><span class="m-dur-val">' + esc(fmtDur(it.durationMs)) + '</span><span class="m-mini-bar"><span class="m-mini-fill llm" style="width:' + Math.min(100, it.sharePct || 0) + '%"></span></span></span></td>' +
+        '</tr>';
+      }).join('');
+      return '<div class="m-table-wrap"><table class="m-table"><colgroup><col class="col-name"/><col class="col-cnt"/><col class="col-dur"/></colgroup><thead><tr>' +
+        '<th>LLM 子调用</th><th class="num">调用次数</th><th class="num">总用时</th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+    }
+
+    function renderOtherTableHtml(items) {
+      if (!items || items.length === 0) {
+        return '<div class="m-empty">暂无其它操作记录</div>';
+      }
+      const rows = items.map(it => {
+        const title = it.label || it.name;
+        return '<tr>' +
+          '<td class="name-cell" title="' + esc(title) + '"><span class="m-llm-name">' + esc(title) + '</span></td>' +
+          '<td class="num">' + esc(it.count) + '</td>' +
+          '<td class="num"><span class="m-dur-inline"><span class="m-dur-val">' + esc(fmtDur(it.durationMs)) + '</span><span class="m-mini-bar"><span class="m-mini-fill other" style="width:' + Math.min(100, it.sharePct || 0) + '%"></span></span></span></td>' +
+        '</tr>';
+      }).join('');
+      return '<div class="m-table-wrap"><table class="m-table"><colgroup><col class="col-name"/><col class="col-cnt"/><col class="col-dur"/></colgroup><thead><tr>' +
+        '<th>其它子操作</th><th class="num">调用次数</th><th class="num">总用时</th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+    }
+
+    function renderCategoryCardsHtml(cats, totalDurMs) {
+      const llm = cats.llm;
+      const tool = cats.tool;
+      const other = cats.other;
+      const toolDurLabel = tool.count > 0 && tool.durationMs === 0 ? '历史汇总' : fmtDur(tool.durationMs);
+      return '<div class="m-cat-grid">' +
+        '<div class="m-cat-card cat-llm">' +
+          '<div class="m-cat-top"><span class="m-cat-name">LLM 调用</span><span class="m-cat-share">占比 ' + esc(llm.sharePct) + '%</span></div>' +
+          '<div class="m-cat-dur">' + esc(fmtDur(llm.durationMs)) + '</div>' +
+          '<div class="m-cat-meta">' +
+            '<span>次数 <strong>' + esc(llm.count) + '</strong></span>' +
+            '<span>均耗时 <strong>' + esc(fmtDur(llm.avgDurationMs)) + '</strong></span>' +
+            '<span>成功率 <strong class="' + rateClass(llm.successRate) + '">' + esc(fmtRate(llm.successRate)) + '</strong></span>' +
+            (llm.totalTokens > 0 ? '<span>Tokens <strong>' + esc(fmtTokens(llm.totalTokens)) + '</strong></span>' : '') +
+          '</div>' +
+        '</div>' +
+        '<div class="m-cat-card cat-tool">' +
+          '<div class="m-cat-top"><span class="m-cat-name">工具调用</span><span class="m-cat-share">占比 ' + esc(tool.sharePct) + '%</span></div>' +
+          '<div class="m-cat-dur">' + esc(toolDurLabel) + '</div>' +
+          '<div class="m-cat-meta">' +
+            '<span>总次数 <strong>' + esc(tool.count) + '</strong></span>' +
+            '<span>均耗时 <strong>' + esc(tool.count > 0 && tool.durationMs === 0 ? '--' : fmtDur(tool.avgDurationMs)) + '</strong></span>' +
+            '<span>成功率 <strong class="' + rateClass(tool.successRate) + '">' + esc(fmtRate(tool.successRate)) + '</strong></span>' +
+          '</div>' +
+        '</div>' +
+        '<div class="m-cat-card cat-other">' +
+          '<div class="m-cat-top"><span class="m-cat-name">其它操作</span><span class="m-cat-share">占比 ' + esc(other.sharePct) + '%</span></div>' +
+          '<div class="m-cat-dur">' + esc(fmtDur(other.durationMs)) + '</div>' +
+          '<div class="m-cat-meta">' +
+            '<span>总次数 <strong>' + esc(other.count) + '</strong></span>' +
+            '<span>均耗时 <strong>' + esc(fmtDur(other.avgDurationMs)) + '</strong></span>' +
+            '<span>成功率 <strong class="' + rateClass(other.successRate) + '">' + esc(fmtRate(other.successRate)) + '</strong></span>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="m-dist-wrap">' +
+        '<div class="m-dist-bar">' +
+          '<div class="ms-seg-llm" style="width:' + esc(llm.sharePct) + '%"></div>' +
+          '<div class="ms-seg-tool" style="width:' + esc(tool.sharePct) + '%"></div>' +
+          '<div class="ms-seg-other" style="width:' + esc(other.sharePct) + '%"></div>' +
+        '</div>' +
+        '<div class="m-dist-legend">' +
+          '<span><span class="ms-dot ms-dot-llm"></span> LLM ' + esc(fmtDur(llm.durationMs)) + ' (' + esc(llm.sharePct) + '%)</span>' +
+          '<span><span class="ms-dot ms-dot-tool"></span> 工具 ' + esc(toolDurLabel) + ' (' + esc(tool.sharePct) + '%)</span>' +
+          '<span><span class="ms-dot ms-dot-other"></span> 其它 ' + esc(fmtDur(other.durationMs)) + ' (' + esc(other.sharePct) + '%)</span>' +
+          '<span style="margin-left:auto;color:#6b778c">有效总计 ' + esc(fmtDur(totalDurMs)) + ' · 不含等待人工时间</span>' +
+        '</div>' +
+      '</div>';
+    }
+
+    function renderGlobalMetricsStrip(ms) {
+      const strip = document.getElementById('metrics-strip');
+      if (!strip || !ms) return;
+      document.getElementById('ms-total-dur').textContent = fmtDur(ms.totalActiveDurationMs) + ' (' + ms.totalRunsWithMetrics + ' 项)';
+      document.getElementById('ms-llm-stat').textContent =
+        ms.categories.llm.count + '次 · ' + fmtDur(ms.categories.llm.durationMs) + ' · ' + fmtRate(ms.categories.llm.successRate);
+      document.getElementById('ms-tool-stat').textContent =
+        ms.categories.tool.count + '次' +
+        (ms.categories.tool.durationMs > 0 ? ' · ' + fmtDur(ms.categories.tool.durationMs) : '') +
+        ' · ' + fmtRate(ms.categories.tool.successRate);
+      document.getElementById('ms-other-stat').textContent =
+        ms.categories.other.count + '次 · ' + fmtDur(ms.categories.other.durationMs) + ' · ' + fmtRate(ms.categories.other.successRate);
+
+      document.getElementById('ms-seg-llm').style.width = (ms.categories.llm.sharePct || 0) + '%';
+      document.getElementById('ms-seg-tool').style.width = (ms.categories.tool.sharePct || 0) + '%';
+      document.getElementById('ms-seg-other').style.width = (ms.categories.other.sharePct || 0) + '%';
+
+      const body = document.getElementById('metrics-strip-body');
+      if (body) {
+        body.innerHTML =
+          renderCategoryCardsHtml(ms.categories, ms.totalActiveDurationMs) +
+          '<div class="m-sub-grid">' +
+            '<div class="m-sub-panel">' +
+              '<div class="m-sub-title"><span>工具调用细分（各工具次数与总用时）</span><span class="m-sub-hint">共 ' + esc(ms.categories.tool.count) + ' 次 · ' + esc(fmtDur(ms.categories.tool.durationMs)) + '</span></div>' +
+              renderToolTableHtml(ms.topTools, '当前筛选范围内暂无工具调用数据') +
+            '</div>' +
+            '<div class="m-sub-stack">' +
+              '<div class="m-sub-panel">' +
+                '<div class="m-sub-title"><span>LLM 调用细分（各子调用次数与总用时）</span><span class="m-sub-hint">共 ' + esc(ms.categories.llm.count) + ' 次 · Tokens ' + esc(fmtTokens(ms.totalTokens)) + '</span></div>' +
+                renderLlmTableHtml(ms.llmByRole) +
+              '</div>' +
+              '<div class="m-sub-panel">' +
+                '<div class="m-sub-title"><span>其它操作细分（各项操作次数与总用时）</span><span class="m-sub-hint">共 ' + esc(ms.categories.other.count) + ' 次 · ' + esc(fmtDur(ms.categories.other.durationMs)) + '</span></div>' +
+                renderOtherTableHtml(ms.otherBreakdown) +
+              '</div>' +
+            '</div>' +
+          '</div>';
+      }
+    }
+
+    document.getElementById('metrics-strip-head')?.addEventListener('click', () => {
+      const strip = document.getElementById('metrics-strip');
+      const btn = document.getElementById('ms-toggle-btn');
+      if (!strip || !btn) return;
+      const isOpen = strip.classList.toggle('open');
+      btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      btn.textContent = isOpen ? '收起跨任务分类汇总 ▴' : '展开跨任务分类汇总 ▾';
+    });
+
+    function renderRunDetailInner(m) {
+      if (!m || m.totalCalls === 0) {
+        return '<div class="detail-drawer"><div class="m-empty">该任务暂无耗时打点记录（新执行任务将自动实时采集）。</div></div>';
+      }
+      const sourceBadges = [];
+      if (m.hasLiveData) sourceBadges.push('<span class="m-badge live">实时打点</span>');
+      if (m.hasBackfillData) sourceBadges.push('<span class="m-badge backfill">历史日志回补</span>');
+      sourceBadges.push('<span class="m-badge">不含人工等待</span>');
+      sourceBadges.push('<span class="m-badge total">有效总耗时 ' + esc(fmtDur(m.totalActiveDurationMs)) + '</span>');
+
+      return '<div class="detail-drawer">' +
+        '<div class="detail-head">' +
+          '<div class="detail-title">' +
+            '<span>任务耗时详情 · ' + esc(m.runId) + '</span>' +
+            '<span style="font-weight:400;font-size:12px;color:#52607a">共 ' + esc(m.totalCalls) + ' 次操作 · 综合成功率 <strong class="' + rateClass(m.overallSuccessRate) + '">' + esc(fmtRate(m.overallSuccessRate)) + '</strong>' + (m.totalTokens > 0 ? ' · Tokens ' + esc(fmtTokens(m.totalTokens)) : '') + '</span>' +
+          '</div>' +
+          '<div class="detail-badges">' + sourceBadges.join('') + '</div>' +
+        '</div>' +
+        renderCategoryCardsHtml(m.categories, m.totalActiveDurationMs) +
+        '<div class="m-sub-grid">' +
+          '<div class="m-sub-panel">' +
+            '<div class="m-sub-title"><span>工具调用细分（各工具次数与总用时）</span><span class="m-sub-hint">共 ' + esc(m.categories.tool.count) + ' 次 · ' + esc(fmtDur(m.categories.tool.durationMs)) + '</span></div>' +
+            renderToolTableHtml(m.toolBreakdown, '本任务暂无工具调用明细') +
+          '</div>' +
+          '<div class="m-sub-stack">' +
+            '<div class="m-sub-panel">' +
+              '<div class="m-sub-title"><span>LLM 调用细分（各子调用次数与总用时）</span><span class="m-sub-hint">共 ' + esc(m.categories.llm.count) + ' 次 · ' + esc(fmtDur(m.categories.llm.durationMs)) + '</span></div>' +
+              renderLlmTableHtml(m.llmBreakdown) +
+            '</div>' +
+            '<div class="m-sub-panel">' +
+              '<div class="m-sub-title"><span>其它操作细分（各项操作次数与总用时）</span><span class="m-sub-hint">共 ' + esc(m.categories.other.count) + ' 次 · ' + esc(fmtDur(m.categories.other.durationMs)) + '</span></div>' +
+              renderOtherTableHtml(m.otherBreakdown) +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    }
+
+    async function fetchAndRenderRunDetail(runId, forceRefresh) {
+      const cell = elBody.querySelector('tr.detail-row[data-detail-for="' + CSS.escape(runId) + '"] > td');
+      if (!cell) return;
+      if (!forceRefresh && runMetricsCache.has(runId)) {
+        cell.innerHTML = renderRunDetailInner(runMetricsCache.get(runId));
+        return;
+      }
+      cell.innerHTML = '<div class="detail-drawer"><div class="m-empty">正在加载任务耗时明细...</div></div>';
+      try {
+        const res = await fetch(BASE + '/api/dashboard/projects/' + encodeURIComponent(runId) + '/metrics');
+        if (!res.ok) {
+          cell.innerHTML = '<div class="detail-drawer"><div class="m-empty">耗时明细加载失败（HTTP ' + res.status + '）</div></div>';
+          return;
+        }
+        const data = await res.json();
+        runMetricsCache.set(runId, data.metrics);
+        const latestCell = elBody.querySelector('tr.detail-row[data-detail-for="' + CSS.escape(runId) + '"] > td');
+        if (latestCell) latestCell.innerHTML = renderRunDetailInner(data.metrics);
+      } catch {
+        cell.innerHTML = '<div class="detail-drawer"><div class="m-empty">耗时明细加载异常</div></div>';
+      }
+    }
+
+    function toggleRunDetail(runId) {
+      const row = elBody.querySelector('tr.task-row[data-run-id="' + CSS.escape(runId) + '"]');
+      if (!row) return;
+      const existingDetail = elBody.querySelector('tr.detail-row[data-detail-for="' + CSS.escape(runId) + '"]');
+      if (expandedRunIds.has(runId)) {
+        expandedRunIds.delete(runId);
+        row.classList.remove('expanded');
+        if (existingDetail) existingDetail.remove();
+        return;
+      }
+      expandedRunIds.add(runId);
+      row.classList.add('expanded');
+      if (!existingDetail) {
+        const detailTr = document.createElement('tr');
+        detailTr.className = 'detail-row';
+        detailTr.dataset.detailFor = runId;
+        detailTr.innerHTML = '<td colspan="5"></td>';
+        row.insertAdjacentElement('afterend', detailTr);
+      }
+      // Instant 0ms render when pre-hydrated in cache; fallback fetch only on cache miss
+      void fetchAndRenderRunDetail(runId, false);
+    }
+
     elBody.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-act]');
-      if (!btn) return;
-      const act = btn.dataset.act;
-      const runId = btn.dataset.runId || '';
-      if (act === 'copy') {
-        void copyRunId(runId, btn);
-      } else if (act === 'feishu') {
-        void openFeishu(runId, btn.dataset.target || 'thread', btn);
-      } else if (act === 'decision') {
-        triggerAction(
-          runId,
-          btn.dataset.decision || '',
-          btn.dataset.label || '',
-          btn.dataset.needsInput || '',
-          btn.dataset.confirmText || '',
-        );
+      if (btn) {
+        const act = btn.dataset.act;
+        const runId = btn.dataset.runId || '';
+        if (act === 'copy') {
+          void copyRunId(runId, btn);
+        } else if (act === 'feishu') {
+          void openFeishu(runId, btn.dataset.target || 'thread', btn);
+        } else if (act === 'decision') {
+          triggerAction(
+            runId,
+            btn.dataset.decision || '',
+            btn.dataset.label || '',
+            btn.dataset.needsInput || '',
+            btn.dataset.confirmText || '',
+          );
+        }
+        return;
+      }
+      if (e.target.closest('a, button, input, textarea, select')) return;
+      const taskRow = e.target.closest('tr.task-row[data-run-id]');
+      if (taskRow && taskRow.dataset.runId) {
+        toggleRunDetail(taskRow.dataset.runId);
       }
     });
 
@@ -2427,38 +3191,15 @@ export function renderDashboardHtml(basePath: string): string {
 
     let activeLoadController = null;
 
-    async function loadProjects() {
-      syncUrl();
-      if (activeLoadController) {
-        activeLoadController.abort();
-      }
-      const controller = new AbortController();
-      activeLoadController = controller;
-
-      const p = new URLSearchParams();
-      if (elQ.value.trim()) p.set('q', elQ.value.trim());
-      if (elDate.value) p.set('date', elDate.value);
-      if (elStatus.value) p.set('status', elStatus.value);
-      if (selectedRequester) p.set('requester', selectedRequester);
-
-      let data;
-      try {
-        const res = await fetch(
-          BASE + '/api/dashboard/projects' + (p.toString() ? '?' + p.toString() : ''),
-          { signal: controller.signal },
-        );
-        if (!res.ok) return;
-        data = await res.json();
-      } catch (err) {
-        if (err && err.name === 'AbortError') return;
-        return;
-      } finally {
-        if (activeLoadController === controller) {
-          activeLoadController = null;
+    function applyProjectsPayload(data, refreshOpenDetails) {
+      if (!data) return;
+      if (data.runMetricsById && typeof data.runMetricsById === 'object') {
+        for (const [rid, rm] of Object.entries(data.runMetricsById)) {
+          if (rm) runMetricsCache.set(rid, rm);
         }
       }
-
       if (data.summary) renderSummary(data.summary);
+      if (data.metricsSummary) renderGlobalMetricsStrip(data.metricsSummary);
       if (data.requesters) syncRequesterOptions(data.requesters);
       document.getElementById('tel-rss').textContent = (data.memoryRssMb ?? '--') + ' MB';
       document.getElementById('tel-bots').textContent = (data.botsOnline ?? '--') + ' / ' + (data.botsTotal ?? 6);
@@ -2480,7 +3221,7 @@ export function renderDashboardHtml(basePath: string): string {
             ? (r.avatarUrl.startsWith('/') ? BASE + r.avatarUrl : safeHref(r.avatarUrl))
             : '';
           const avatarHtml = avatarSrc
-            ? '<img class="req-avatar" src="' + esc(avatarSrc) + '" alt="' + esc(r.displayName) + '" />'
+            ? '<img class="req-avatar" src="' + esc(avatarSrc) + '" alt="' + esc(r.displayName) + '" width="18" height="18" loading="lazy" decoding="async" />'
             : '<span class="req-avatar-fallback' + (r.isExternal ? ' ext' : '') + '">' + initial + '</span>';
           const roleSuffix = r.role && r.role !== 'owner'
             ? '<span class="req-role-tag">' + esc(r.role) + '</span>'
@@ -2509,6 +3250,11 @@ export function renderDashboardHtml(basePath: string): string {
         }
         if (item.hasThreadA) {
           artifacts.push('<button type="button" class="art-btn feishu" data-act="feishu" data-run-id="' + esc(item.runId) + '" data-target="thread">追问先知</button>');
+        }
+        if (item.metricsPreview && item.metricsPreview.hasData) {
+          artifacts.push(
+            '<span class="dur-chip" title="有效执行总耗时（不含人工等待）｜LLM ' + esc(item.metricsPreview.llmCount) + '次 / 工具 ' + esc(item.metricsPreview.toolCount) + '次 / 其它 ' + esc(item.metricsPreview.otherCount) + '次">⏱ ' + esc(fmtDur(item.metricsPreview.totalActiveDurationMs)) + '</span>',
+          );
         }
         if (item.hasWorkerGroup) {
           artifacts.push('<button type="button" class="art-btn feishu" data-act="feishu" data-run-id="' + esc(item.runId) + '" data-target="group">跟进群</button>');
@@ -2556,7 +3302,8 @@ export function renderDashboardHtml(basePath: string): string {
           '">' + esc(a.label) + '</button>'
         ).join('');
 
-        return '<tr>' +
+        const isExpanded = expandedRunIds.has(item.runId);
+        const mainRow = '<tr class="task-row' + (isExpanded ? ' expanded' : '') + '" data-run-id="' + esc(item.runId) + '">' +
           '<td>' +
             '<div class="proj-top">' +
               '<span class="run-id-group"><span class="run-id-text">' + esc(item.runId) + '</span><button type="button" class="btn-copy" data-act="copy" data-run-id="' + esc(item.runId) + '" title="复制编号" aria-label="复制编号">' + COPY_ICON_SVG + '</button></span>' +
@@ -2569,7 +3316,55 @@ export function renderDashboardHtml(basePath: string): string {
           '<td><div class="pipeline">' + pipeHtml + '</div></td>' +
           '<td><div class="action-group">' + actionsHtml + '</div></td>' +
         '</tr>';
+        if (!isExpanded) return mainRow;
+        const cached = runMetricsCache.get(item.runId);
+        return mainRow +
+          '<tr class="detail-row" data-detail-for="' + esc(item.runId) + '"><td colspan="5">' +
+            (cached ? renderRunDetailInner(cached) : '<div class="detail-drawer"><div class="m-empty">正在加载任务耗时明细...</div></div>') +
+          '</td></tr>';
       }).join('');
+
+      if (refreshOpenDetails) {
+        for (const openId of expandedRunIds) {
+          if (items.some(it => it.runId === openId)) {
+            void fetchAndRenderRunDetail(openId, true);
+          }
+        }
+      }
+    }
+
+    async function loadProjects() {
+      syncUrl();
+      if (activeLoadController) {
+        activeLoadController.abort();
+      }
+      const controller = new AbortController();
+      activeLoadController = controller;
+
+      const p = new URLSearchParams();
+      if (elQ.value.trim()) p.set('q', elQ.value.trim());
+      if (elDate.value) p.set('date', elDate.value);
+      if (elStatus.value) p.set('status', elStatus.value);
+      if (selectedRequester) p.set('requester', selectedRequester);
+
+      let data;
+      try {
+        const res = await fetch(
+          BASE + '/api/dashboard/projects' + (p.toString() ? '?' + p.toString() : ''),
+          { signal: controller.signal },
+        );
+        if (!res.ok) return;
+        data = await res.json();
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        return;
+      } finally {
+        if (activeLoadController === controller) {
+          activeLoadController = null;
+        }
+      }
+
+      applyProjectsPayload(data, true);
     }
 
     let searchDebounce = null;
@@ -2612,7 +3407,13 @@ export function renderDashboardHtml(basePath: string): string {
       }
     }, 1000);
     initFromUrl();
-    loadProjects();
+    if (window.__SA_INIT__) {
+      const initPayload = window.__SA_INIT__;
+      delete window.__SA_INIT__;
+      applyProjectsPayload(initPayload, false);
+    } else {
+      loadProjects();
+    }
 
     // Real-time push via SSE so Feishu card/text actions or other tabs reflect within <0.5s
     let sseSource = null;
@@ -2621,6 +3422,7 @@ export function renderDashboardHtml(basePath: string): string {
       if (document.hidden) return;
       clearTimeout(sseReloadTimer);
       sseReloadTimer = setTimeout(() => {
+        runMetricsCache.clear();
         void loadProjects();
       }, 80);
     }
@@ -2634,7 +3436,8 @@ export function renderDashboardHtml(basePath: string): string {
         // Fallback polling below keeps Dashboard functional if EventSource is blocked
       }
     }
-    connectSse();
+    // Defer SSE slightly so it never competes with initial synchronous paint
+    setTimeout(connectSse, 120);
 
     // Safety-net background poll (30s) in case a proxy drops SSE
     setInterval(() => {

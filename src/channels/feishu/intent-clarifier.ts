@@ -450,6 +450,7 @@ export class IntentClarifier {
     localPaths?: string[];
     workspaceDir: string;
     label?: string;
+    correlationId?: string;
     currentRound?: number;
     intentCatalog?: IntentCatalog;
     fixedWorkflowKind?: WorkflowKind;
@@ -613,6 +614,8 @@ export class IntentClarifier {
         : undefined;
       const res = await this.agents.getByRole("commander").run({
         label: params.label ?? (hasAttachments ? "unified-intake:multimodal" : "unified-intake:text"),
+        stage: "intake",
+        correlationId: params.correlationId,
         systemPrompt: systemPromptLines.join("\n"),
         messages: [{ role: "user", content: userContentParts.join("\n\n") }],
         workspaceDir: params.workspaceDir,
@@ -916,6 +919,8 @@ export class IntentClarifier {
         : undefined;
       const res = await this.agents.getByRole("commander").run({
         label: params.label ?? `bound-route:${params.run.run_id}`,
+        runId: params.run.run_id,
+        stage: "intake",
         systemPrompt: systemPromptLines.join("\n"),
         messages: [{ role: "user", content: userContentParts.join("\n\n") }],
         workspaceDir: params.workspaceDir,

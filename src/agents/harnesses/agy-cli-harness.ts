@@ -123,6 +123,7 @@ export class AgyCliHarness implements AgentHarness {
       let aborted = false;
       let cancelKillTimer: (() => void) | undefined;
       const toolTrace: ToolTraceEntry[] = [];
+      const toolStepStartedAt = new Map<string, number>();
       const usage: TokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
 
       const triggerKill = () => {
@@ -187,11 +188,33 @@ export class AgyCliHarness implements AgentHarness {
             su.step_type !== "checkpoint"
           ) {
             const toolInfo = asRecord(su.tool_info);
-            const toolName = String(
+            const rawToolName = String(
               toolInfo?.name || su.tool_name || su.tool || su.name || su.step_type,
             );
+            const toolParams = asRecord(toolInfo?.parameters || su.arguments || su.input);
+            const mcpToolName =
+              rawToolName === "call_mcp_tool" && typeof toolParams?.ToolName === "string"
+                ? toolParams.ToolName.replace(/^"|"$/g, "").trim()
+                : "";
+            const toolName = mcpToolName ? `mcp:${mcpToolName}` : rawToolName;
+            const stepKey = String(
+              su.step_index ?? su.step_id ?? su.id ?? `${toolName}:${toolTrace.length}`,
+            );
+            if (!toolStepStartedAt.has(stepKey)) {
+              toolStepStartedAt.set(stepKey, Date.now());
+            }
             if (su.state === "DONE" || su.state === "ERROR") {
               const toolError = asRecord(toolInfo?.error);
+              const startedStepMs = toolStepStartedAt.get(stepKey);
+              toolStepStartedAt.delete(stepKey);
+              const durationMs =
+                typeof su.duration_seconds === "number"
+                  ? Math.round(su.duration_seconds * 1000)
+                  : typeof toolInfo?.duration_ms === "number"
+                    ? Math.round(toolInfo.duration_ms)
+                    : startedStepMs !== undefined
+                      ? Math.max(1, Date.now() - startedStepMs)
+                      : undefined;
               const entry: ToolTraceEntry = {
                 tool: toolName,
                 input:
@@ -208,10 +231,7 @@ export class AgyCliHarness implements AgentHarness {
                 isError:
                   su.state === "ERROR" || Boolean(su.error) || Boolean(toolInfo?.error),
                 timestamp: new Date().toISOString(),
-                durationMs:
-                  typeof su.duration_seconds === "number"
-                    ? Math.round(su.duration_seconds * 1000)
-                    : undefined,
+                durationMs,
               };
               toolTrace.push(entry);
               ctx.onToolTrace?.(entry);

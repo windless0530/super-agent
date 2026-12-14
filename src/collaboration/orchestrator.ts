@@ -13,6 +13,10 @@ import {
 import { formatTaskDocTitle } from "../channels/feishu/lark-cli-client.js";
 import type { RoleName, RuntimeConfig } from "../config/schema.js";
 import type { HostSkillCatalog } from "../skills/host-skill-catalog.js";
+import {
+  measureOtherOperation,
+  type MetricsStore,
+} from "../store/metrics-store.js";
 import type { SqliteStore } from "../store/sqlite-store.js";
 import { DevDeliveryGate, type DeliveryEvidence } from "./dev-delivery.js";
 import { RepoProvisioner } from "./repo-provisioner.js";
@@ -75,6 +79,7 @@ export class DevelopmentOrchestrator {
       maxSelfTestRetriesPerRound?: number;
       probeUrl?: (url: string) => Promise<number>;
       getGitDiff?: (repoDir: string) => Promise<string>;
+      metricsStore?: MetricsStore;
     } = {},
   ) {}
 
@@ -112,10 +117,20 @@ export class DevelopmentOrchestrator {
     // Step 0: Provision isolated git repo + task branch
     const existingRun = this.store.getWorkflowRun(params.runId);
     const repoHint = params.repoHint || existingRun?.repo_url;
-    const provisioned = await this.repoProvisioner.provisionRepo({
-      runId: params.runId,
-      repoHint,
-    });
+    const provisioned = await measureOtherOperation(
+      this.options.metricsStore,
+      {
+        name: "git_repo_provision",
+        runId: params.runId,
+        stage: "development",
+        role: "developer",
+      },
+      () =>
+        this.repoProvisioner.provisionRepo({
+          runId: params.runId,
+          repoHint,
+        }),
+    );
 
     if (!provisioned.ok || !provisioned.repo) {
       if (existingRun?.thread_a_chat_id) {
@@ -218,6 +233,8 @@ export class DevelopmentOrchestrator {
 
         const specRes = await this.agents.getByRole("spec_writer").run({
           label: `dev-phase1-spec:${params.runId}:round-${round}`,
+          runId: params.runId,
+          stage: "development",
           systemPrompt: specSystem,
           messages: [{ role: "user", content: specPrompt }],
           workspaceDir: params.workspaceDir,
@@ -244,6 +261,8 @@ export class DevelopmentOrchestrator {
 
         const reviewRes = await this.agents.getByRole("dev_reviewer").run({
           label: `dev-phase1-review:${params.runId}:round-${round}`,
+          runId: params.runId,
+          stage: "development",
           systemPrompt: [
             "你是 SA-研发-圣裁（dev_reviewer），独立于 Spec 作者评审工程规范。",
             "重点核查：是否包含「验收标准与可体验环境产物」、任务分支/推远端契约、可执行边界与风险；以及是否符合飞书原生 XML 排版规范（F1 全直角 SVG 架构图、T4 验收清单表/T3 对比表、N1 自动编号 `seq=\"auto\"`）。",
@@ -398,6 +417,8 @@ export class DevelopmentOrchestrator {
 
         const devRes = await this.agents.getByRole("developer").run({
           label: `dev-phase2:${params.runId}:round-${round}:attempt-${stAttempt}`,
+          runId: params.runId,
+          stage: "development",
           systemPrompt: devSystem,
           messages: [
             {
@@ -429,15 +450,25 @@ export class DevelopmentOrchestrator {
         );
 
         lastHandoff = parseSelfTestHandoff(lastDevReport);
-        const gateRes = await verifySelfTestHandoff({
-          handoff: lastHandoff,
-          expectedSpecSha256: specSha,
-          runId: params.runId,
-          protectedBranches: this.config.git.protected_branches,
-          mainServerPort: this.config.server.port,
-          repoDir: repo.repoDir,
-          probeUrl: this.options.probeUrl ?? defaultHttpProbe,
-        });
+        const gateRes = await measureOtherOperation(
+          this.options.metricsStore,
+          {
+            name: "self_test_gate",
+            runId: params.runId,
+            stage: "development",
+            role: "developer",
+          },
+          () =>
+            verifySelfTestHandoff({
+              handoff: lastHandoff,
+              expectedSpecSha256: specSha,
+              runId: params.runId,
+              protectedBranches: this.config.git.protected_branches,
+              mainServerPort: this.config.server.port,
+              repoDir: repo.repoDir,
+              probeUrl: this.options.probeUrl ?? defaultHttpProbe,
+            }),
+        );
 
         if (gateRes.passed) {
           gatePassed = true;
@@ -468,12 +499,24 @@ export class DevelopmentOrchestrator {
       await params.onRoleMessage?.("developer", devSubmitMsg);
       await params.onProgress?.(devSubmitMsg);
 
-      const gitDiff = this.options.getGitDiff
-        ? await this.options.getGitDiff(repo.repoDir)
-        : await collectRealGitDiff(repo.repoDir);
+      const gitDiff = await measureOtherOperation(
+        this.options.metricsStore,
+        {
+          name: "git_diff_collect",
+          runId: params.runId,
+          stage: "development",
+          role: "dev_reviewer",
+        },
+        () =>
+          this.options.getGitDiff
+            ? this.options.getGitDiff(repo.repoDir)
+            : collectRealGitDiff(repo.repoDir),
+      );
 
       const devReviewRes = await this.agents.getByRole("dev_reviewer").run({
         label: `dev-phase2-review:${params.runId}:round-${round}`,
+        runId: params.runId,
+        stage: "development",
         systemPrompt: [
           "你是 SA-研发-圣裁（dev_reviewer），在独立会话中严格对照冻结 Spec 审查真实 Git Diff、自测证据与可体验环境。",
           '必须输出 JSON 代码块：```json\n{"approved": true|false, "summary": "...", "issues": ["..."]}\n```',
@@ -551,13 +594,23 @@ export class DevelopmentOrchestrator {
     }
 
     // Deterministic pre-acceptance branch check + commit + git push + 4-element injection
-    const delivery = await this.deliveryGate.commitAndPushBeforeAcceptance({
-      runId: params.runId,
-      repoUrl: repo.repoUrl,
-      repoDir: repo.repoDir,
-      previewUrl: lastHandoff?.previewUrl,
-      previewRequired: lastHandoff?.previewRequired,
-    });
+    const delivery = await measureOtherOperation(
+      this.options.metricsStore,
+      {
+        name: "git_delivery_push",
+        runId: params.runId,
+        stage: "development",
+        role: "developer",
+      },
+      () =>
+        this.deliveryGate.commitAndPushBeforeAcceptance({
+          runId: params.runId,
+          repoUrl: repo.repoUrl,
+          repoDir: repo.repoDir,
+          previewUrl: lastHandoff?.previewUrl,
+          previewRequired: lastHandoff?.previewRequired,
+        }),
+    );
 
     const devReportXmlBody = isFeishuXmlDocument(lastDevReport)
       ? lastDevReport.replace(/^<title\b[^>]*>[\s\S]*?<\/title>\s*/i, "")

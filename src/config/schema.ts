@@ -76,6 +76,7 @@ export interface RuntimeConfig {
     preview_port_min: number;
     preview_port_max: number;
     db_path: string;
+    metrics_db_path?: string;
     workspace_root: string;
     assets_dir: string;
     memory_limit_mb: number;

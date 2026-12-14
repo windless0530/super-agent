@@ -28,6 +28,10 @@ import type { AgentRegistry } from "../../agents/registry.js";
 import { AgentAbortError } from "../../agents/types.js";
 import { runDetached } from "../../runtime/detached.js";
 import type { Semaphore } from "../../runtime/semaphore.js";
+import {
+  measureOtherOperation,
+  type MetricsStore,
+} from "../../store/metrics-store.js";
 import type {
   ArbitrationRow,
   DashboardStatus,
@@ -421,6 +425,7 @@ export class FeishuChannel {
     private readonly larkCli: LarkCliClient,
     private readonly intentCatalog?: IntentCatalog,
     private readonly userDirectory?: UserDirectory,
+    private readonly metricsStore?: MetricsStore,
   ) {
     this.syncConfiguredUsersToStore();
   }
@@ -1324,7 +1329,17 @@ export class FeishuChannel {
       const boundAttachmentRefs = await this.collectInboundAttachmentRefs(evt, []);
       const boundDownloadedPaths =
         boundAttachmentRefs.length > 0
-          ? await this.downloadInboundAttachments(boundAttachmentRefs)
+          ? await measureOtherOperation(
+              this.metricsStore,
+              {
+                name: "attachment_download",
+                runId: boundRun.run_id,
+                stage: "intake",
+                role: "commander",
+                meta: { count: boundAttachmentRefs.length },
+              },
+              () => this.downloadInboundAttachments(boundAttachmentRefs),
+            )
           : [];
       const boundMeta = this.readRunMetadataRecord(boundRun);
       const awaitingReworkInput = Boolean(boundMeta.awaiting_rework_input);
@@ -1419,7 +1434,19 @@ export class FeishuChannel {
 
     // Download inbound attachments (if any) into temporary media dir before single-call LLM intake
     const downloadedPaths =
-      attachmentRefs.length > 0 ? await this.downloadInboundAttachments(attachmentRefs) : [];
+      attachmentRefs.length > 0
+        ? await measureOtherOperation(
+            this.metricsStore,
+            {
+              name: "attachment_download",
+              correlationId: evt.messageId,
+              stage: "intake",
+              role: "commander",
+              meta: { count: attachmentRefs.length },
+            },
+            () => this.downloadInboundAttachments(attachmentRefs),
+          )
+        : [];
     const basePrompt = buildEffectivePromptFromHistory(evt.text, history);
 
     // 6. Unified Single-Call SA-先知 Intake (New Task):
@@ -1431,6 +1458,7 @@ export class FeishuChannel {
       localPaths: downloadedPaths,
       workspaceDir: this.config.server.workspace_root,
       label: `unified-intake:${evt.messageId}`,
+      correlationId: evt.messageId,
       currentRound: 0,
       intentCatalog: this.intentCatalog,
     });
@@ -1500,6 +1528,7 @@ export class FeishuChannel {
         openId: evt.senderOpenId || actorUser.openId,
       },
     });
+    this.metricsStore?.bindCorrelationToRunId(evt.messageId, run.run_id);
 
     // Persist matched intent profile + archive downloaded inbound attachments into task workspace
     this.store.updateWorkflowRun(run.run_id, {
@@ -1749,7 +1778,16 @@ export class FeishuChannel {
       run.project_name,
       requesterName,
     );
-    const created = await this.createStageWorkerTopicGroup(run, stage, groupName);
+    const created = await measureOtherOperation(
+      this.metricsStore,
+      {
+        name: "worker_group_setup",
+        runId: run.run_id,
+        stage,
+        role: "commander",
+      },
+      () => this.createStageWorkerTopicGroup(run, stage, groupName),
+    );
     const createdChatId = created?.chatId ?? null;
     const requesterInWorkerGroup = created?.requesterIncluded ?? false;
     const joinShareLink = created?.shareLink ?? null;
@@ -2205,16 +2243,27 @@ export class FeishuChannel {
       // Publish or update Feishu research document in-place
       let docUrl = run.research_doc_url || "";
       try {
-        const pub = await this.larkCli.publishOrUpdateTaskDocument({
-          runId: run.run_id,
-          projectName: run.project_name,
-          docType: "research",
-          authorRole: "planner",
-          content: result.finalMarkdown,
-          workspaceDir: run.workspace_dir,
-          requesterUnionId: run.requester_union_id,
-          requesterChatId: run.thread_a_chat_id,
-        });
+        const pub = await measureOtherOperation(
+          this.metricsStore,
+          {
+            name: "feishu_doc_publish",
+            runId: run.run_id,
+            stage: "research",
+            role: "planner",
+            meta: { docType: "research" },
+          },
+          () =>
+            this.larkCli.publishOrUpdateTaskDocument({
+              runId: run.run_id,
+              projectName: run.project_name,
+              docType: "research",
+              authorRole: "planner",
+              content: result.finalMarkdown,
+              workspaceDir: run.workspace_dir,
+              requesterUnionId: run.requester_union_id,
+              requesterChatId: run.thread_a_chat_id,
+            }),
+        );
         if (pub.url) docUrl = pub.url;
       } catch (err) {
         console.warn(`[ResearchPhase] Doc publish fallback warning: ${String(err)}`);
@@ -2530,16 +2579,27 @@ export class FeishuChannel {
       let accUrl = run.acceptance_doc_url || "";
       if (res.specMarkdown) {
         try {
-          const pubSpec = await this.larkCli.publishOrUpdateTaskDocument({
-            runId: run.run_id,
-            projectName: run.project_name,
-            docType: "spec",
-            authorRole: "spec_writer",
-            content: res.specMarkdown,
-            workspaceDir: run.workspace_dir,
-            requesterUnionId: run.requester_union_id,
-            requesterChatId: run.thread_a_chat_id,
-          });
+          const pubSpec = await measureOtherOperation(
+            this.metricsStore,
+            {
+              name: "feishu_doc_publish",
+              runId: run.run_id,
+              stage: "development",
+              role: "spec_writer",
+              meta: { docType: "spec" },
+            },
+            () =>
+              this.larkCli.publishOrUpdateTaskDocument({
+                runId: run.run_id,
+                projectName: run.project_name,
+                docType: "spec",
+                authorRole: "spec_writer",
+                content: res.specMarkdown!,
+                workspaceDir: run.workspace_dir,
+                requesterUnionId: run.requester_union_id,
+                requesterChatId: run.thread_a_chat_id,
+              }),
+          );
           if (pubSpec.url) specUrl = pubSpec.url;
         } catch {
           // non-fatal
@@ -2547,16 +2607,27 @@ export class FeishuChannel {
       }
       if (res.acceptanceMarkdown) {
         try {
-          const pubAcc = await this.larkCli.publishOrUpdateTaskDocument({
-            runId: run.run_id,
-            projectName: run.project_name,
-            docType: "acceptance",
-            authorRole: "developer",
-            content: res.acceptanceMarkdown,
-            workspaceDir: run.workspace_dir,
-            requesterUnionId: run.requester_union_id,
-            requesterChatId: run.thread_a_chat_id,
-          });
+          const pubAcc = await measureOtherOperation(
+            this.metricsStore,
+            {
+              name: "feishu_doc_publish",
+              runId: run.run_id,
+              stage: "development",
+              role: "developer",
+              meta: { docType: "acceptance" },
+            },
+            () =>
+              this.larkCli.publishOrUpdateTaskDocument({
+                runId: run.run_id,
+                projectName: run.project_name,
+                docType: "acceptance",
+                authorRole: "developer",
+                content: res.acceptanceMarkdown!,
+                workspaceDir: run.workspace_dir,
+                requesterUnionId: run.requester_union_id,
+                requesterChatId: run.thread_a_chat_id,
+              }),
+          );
           if (pubAcc.url) accUrl = pubAcc.url;
         } catch {
           // non-fatal
@@ -3547,6 +3618,8 @@ export class FeishuChannel {
       );
       const res = await this.agents.getByRole(role).run({
         label: `contextual-qa:${run.run_id}`,
+        runId: run.run_id,
+        stage: run.status.startsWith("研发") ? "development" : "research",
         systemPrompt: [
           `你是 ${this.config.feishu.bots[role].display_name}（${role}）。`,
           `当前上下文任务：${run.run_id}「${run.project_name}」，状态=${run.status}，分支=${run.branch_name || "无"}。`,
@@ -3819,6 +3892,7 @@ export class FeishuChannel {
       return;
     }
 
+    const deliverStart = Date.now();
     try {
       const payload = asRecord(JSON.parse(row.payload_json)) ?? {};
       if (row.target_type === "reply") {
@@ -4020,7 +4094,43 @@ export class FeishuChannel {
         await this.addReactionGet(row.bot_role as RoleName, row.target_id);
       }
       this.store.markOutboxSent(row.id);
+      if (row.run_id && this.metricsStore) {
+        this.metricsStore.recordEvent({
+          tsMs: Date.now(),
+          runId: row.run_id,
+          stage:
+            row.bot_role === "planner" || row.bot_role === "plan_reviewer"
+              ? "research"
+              : row.bot_role === "spec_writer" ||
+                  row.bot_role === "developer" ||
+                  row.bot_role === "dev_reviewer"
+                ? "development"
+                : "intake",
+          category: "other",
+          name: "feishu_message_send",
+          role: row.bot_role,
+          durationMs: Date.now() - deliverStart,
+          success: true,
+          source: "live",
+          meta: { targetType: row.target_type },
+        });
+      }
     } catch (err) {
+      if (row.run_id && this.metricsStore) {
+        this.metricsStore.recordEvent({
+          tsMs: Date.now(),
+          runId: row.run_id,
+          stage: "system",
+          category: "other",
+          name: "feishu_message_send",
+          role: row.bot_role,
+          durationMs: Date.now() - deliverStart,
+          success: false,
+          errorCode: err instanceof Error ? err.message : String(err),
+          source: "live",
+          meta: { targetType: row.target_type },
+        });
+      }
       this.store.markOutboxRetry(
         row.id,
         err instanceof Error ? err.message : String(err),

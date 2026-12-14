@@ -122,6 +122,9 @@ export interface AgentHarness {
 export interface AgentSessionInput {
   sessionId?: string;
   label?: string;
+  runId?: string;
+  stage?: "intake" | "research" | "development" | "comment_edit" | "system";
+  correlationId?: string;
   systemPrompt: string;
   messages: ChatMessage[];
   workspaceDir?: string;
@@ -131,6 +134,23 @@ export interface AgentSessionInput {
   signal?: AbortSignal;
   onTextDelta?: (delta: string) => void;
   onToolTrace?: (entry: ToolTraceEntry) => void;
+}
+
+export interface AgentExecutionTelemetryEvent {
+  role: RoleName;
+  model: string;
+  harness: HarnessKind;
+  label?: string;
+  runId?: string;
+  stage?: "intake" | "research" | "development" | "comment_edit" | "system";
+  correlationId?: string;
+  workspaceRoot: string;
+  durationMs: number;
+  success: boolean;
+  aborted?: boolean;
+  errorMessage?: string;
+  usage?: TokenUsage;
+  toolTrace: ToolTraceEntry[];
 }
 
 export type AgentStatus = "idle" | "busy" | "degraded";

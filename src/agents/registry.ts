@@ -21,6 +21,7 @@ import { CodexCliHarness } from "./harnesses/codex-cli-harness.js";
 import type {
   AgentAbortResult,
   AgentBudgets,
+  AgentExecutionTelemetryEvent,
   AgentExternalIdentity,
   AgentSessionInput,
   AgentSnapshot,
@@ -83,6 +84,14 @@ export class AgentRegistry {
   ): void {
     for (const agent of this.list()) {
       agent.setUsageListener(listener);
+    }
+  }
+
+  setExecutionListener(
+    listener: ((event: AgentExecutionTelemetryEvent) => void) | null,
+  ): void {
+    for (const agent of this.list()) {
+      agent.setExecutionListener(listener);
     }
   }
 
