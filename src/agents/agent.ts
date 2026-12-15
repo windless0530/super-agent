@@ -25,6 +25,7 @@ import {
   type HarnessExecutionContext,
   type HarnessExecutionResult,
   type TokenUsage,
+  type ToolTraceEntry,
 } from "./types.js";
 
 export interface ActiveSessionRecord {
@@ -337,6 +338,13 @@ export class Agent {
         this.consecutiveFailuresCount += 1;
       }
       if (this.executionListener && !isAbort) {
+        const rawTrace =
+          err instanceof Error && "toolTrace" in err
+            ? (err as Error & { toolTrace?: unknown }).toolTrace
+            : undefined;
+        const partialTrace: ToolTraceEntry[] = Array.isArray(rawTrace)
+          ? (rawTrace as ToolTraceEntry[])
+          : [];
         try {
           this.executionListener({
             role: this.role,
@@ -350,7 +358,7 @@ export class Agent {
             durationMs: Math.max(0, Date.now() - startedAtMs),
             success: false,
             errorMessage: this.lastErrorMessage,
-            toolTrace: [],
+            toolTrace: partialTrace,
           });
         } catch {
           // ignore telemetry error

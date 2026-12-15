@@ -21,13 +21,22 @@ export interface LoadedSkillDocument {
 export class HostSkillCatalog {
   private cache: Map<string, SkillMetadata> = new Map();
   private lastScanAt = 0;
+  private readonly skillDirs: string[];
+  private readonly reloadTtlMs: number;
+  private readonly maxFileBytes: number;
+  private readonly defaultDocSkills: string[];
 
   constructor(
-    private readonly skillDirs: string[],
-    private readonly reloadTtlMs = 15_000,
-    private readonly maxFileBytes = 65_536,
-    private readonly defaultDocSkills: string[] = [],
-  ) {}
+    skillDirs: string[],
+    reloadTtlMs = 15_000,
+    maxFileBytes = 65_536,
+    defaultDocSkills: string[] = [],
+  ) {
+    this.skillDirs = skillDirs;
+    this.reloadTtlMs = reloadTtlMs;
+    this.maxFileBytes = maxFileBytes;
+    this.defaultDocSkills = defaultDocSkills;
+  }
 
   listSkills(forceReload = false): SkillMetadata[] {
     this.ensureFresh(forceReload);

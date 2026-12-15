@@ -27,6 +27,7 @@ import type {
   AgentSnapshot,
   AgentToolPolicy,
   HarnessExecutionResult,
+  TokenUsage,
 } from "./types.js";
 
 /**
@@ -35,8 +36,11 @@ import type {
 export class AgentRegistry {
   private readonly byId = new Map<string, Agent>();
   private readonly byRole = new Map<RoleName, Agent>();
+  private readonly defaultHarnessKind: HarnessKind;
 
-  constructor(private readonly defaultHarnessKind: HarnessKind = "builtin_loop") {}
+  constructor(defaultHarnessKind: HarnessKind = "builtin_loop") {
+    this.defaultHarnessKind = defaultHarnessKind;
+  }
 
   get defaultHarness(): HarnessKind {
     return this.defaultHarnessKind;
@@ -78,7 +82,7 @@ export class AgentRegistry {
           role: RoleName;
           label?: string;
           workspaceRoot: string;
-          usage: import("./types.js").TokenUsage;
+          usage: TokenUsage;
         }) => void)
       | null,
   ): void {

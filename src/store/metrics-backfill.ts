@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { MetricStage, MetricsStore } from "./metrics-store.js";
+import { queryAll } from "./sqlite-helpers.js";
 
 export interface BackfillResult {
   runsScanned: number;
@@ -217,6 +218,185 @@ function parseGenericStepBounds(step: TranscriptLine): {
   return { startMs, endMs, durationMs };
 }
 
+interface ClassifiedTranscript {
+  runId: string;
+  role: string;
+  llmName: string;
+  stage: MetricStage;
+}
+
+function readTranscriptSteps(filePath: string): TranscriptLine[] | null {
+  let rawText: string;
+  try {
+    rawText = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+  const rawLines = rawText.trim().split("\n");
+  if (rawLines.length < 2) return null;
+  const steps: TranscriptLine[] = [];
+  for (const line of rawLines) {
+    if (!line.trim()) continue;
+    try {
+      steps.push(JSON.parse(line) as TranscriptLine);
+    } catch {
+      // ignore malformed line
+    }
+  }
+  return steps.length >= 2 ? steps : null;
+}
+
+function recordTranscriptToolBatch(params: {
+  convId: string;
+  stepIndex: number;
+  stepTs: number;
+  calls: NonNullable<TranscriptLine["tool_calls"]>;
+  steps: TranscriptLine[];
+  classified: ClassifiedTranscript;
+  metricsStore: MetricsStore;
+  onRecorded: (runId: string, inserted: boolean) => void;
+}): { parallelWallMs: number; maxEndMs: number } {
+  let batchStartMin = Infinity;
+  let batchEndMax = 0;
+  let maxEndMs = params.stepTs;
+
+  for (let j = 0; j < params.calls.length; j += 1) {
+    const call = params.calls[j];
+    if (!call) continue;
+    const resultStep = params.steps[params.stepIndex + 1 + j];
+    const toolName = normalizeTranscriptToolName(call);
+    let toolDur = 0;
+    let toolOk = true;
+    let toolTs = params.stepTs;
+
+    if (resultStep && resultStep.type === "GENERIC") {
+      const bounds = parseGenericStepBounds(resultStep);
+      toolDur = bounds.durationMs;
+      if (bounds.startMs !== null && bounds.startMs < batchStartMin) {
+        batchStartMin = bounds.startMs;
+      }
+      if (bounds.endMs !== null && bounds.endMs > batchEndMax) {
+        batchEndMax = bounds.endMs;
+      }
+      if (bounds.endMs !== null) {
+        toolTs = bounds.endMs;
+        if (bounds.endMs > maxEndMs) maxEndMs = bounds.endMs;
+      }
+      toolOk =
+        resultStep.status !== "ERROR" &&
+        (resultStep.exit_code === undefined || resultStep.exit_code === 0);
+    }
+
+    params.onRecorded(
+      params.classified.runId,
+      params.metricsStore.recordEvent({
+        id: `bf:tr:${params.convId}:tool:${params.stepIndex}:${j}`,
+        tsMs: toolTs,
+        runId: params.classified.runId,
+        stage: params.classified.stage,
+        category: "tool",
+        name: toolName,
+        role: params.classified.role,
+        harness: "agy_cli",
+        durationMs: toolDur,
+        success: toolOk,
+        source: "backfill",
+      }),
+    );
+  }
+
+  const parallelWallMs =
+    batchEndMax > batchStartMin && Number.isFinite(batchStartMin)
+      ? batchEndMax - batchStartMin
+      : 0;
+  return { parallelWallMs, maxEndMs };
+}
+
+function backfillSingleTranscript(
+  convId: string,
+  filePath: string,
+  knownRunIds: Set<string>,
+  metricsStore: MetricsStore,
+  onRecorded: (runId: string, inserted: boolean) => void,
+): ClassifiedTranscript | null {
+  const steps = readTranscriptSteps(filePath);
+  if (!steps) return null;
+  const classified = classifyTranscriptPrompt(String(steps[0]?.content || ""));
+  if (!classified || !knownRunIds.has(classified.runId)) return null;
+
+  const sessionStartMs = parseIsoMs(steps[0]?.created_at) ?? Date.now();
+  let sessionEndMs = sessionStartMs;
+  let totalParallelToolWallMs = 0;
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let resolvedModel = "";
+  let llmTurns = 0;
+  let lastStatus = "DONE";
+
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = steps[i];
+    if (!step) continue;
+    const stepTs = parseIsoMs(step.created_at);
+    if (stepTs !== null && stepTs > sessionEndMs) sessionEndMs = stepTs;
+    if (step.status) lastStatus = step.status;
+    if (step.type !== "PLANNER_RESPONSE") continue;
+
+    llmTurns += 1;
+    if (step.model) resolvedModel = step.model;
+    totalInputTokens += Math.max(0, Number(step.input_tokens || 0));
+    totalOutputTokens += Math.max(0, Number(step.output_tokens || 0));
+
+    const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+    if (calls.length === 0) continue;
+
+    const batch = recordTranscriptToolBatch({
+      convId,
+      stepIndex: i,
+      stepTs: stepTs ?? sessionStartMs,
+      calls,
+      steps,
+      classified,
+      metricsStore,
+      onRecorded,
+    });
+    totalParallelToolWallMs += batch.parallelWallMs;
+    if (batch.maxEndMs > sessionEndMs) sessionEndMs = batch.maxEndMs;
+  }
+
+  const totalSessionWallMs = Math.max(0, sessionEndMs - sessionStartMs);
+  const pureLlmDurationMs = Math.max(0, totalSessionWallMs - totalParallelToolWallMs);
+  const sessionSuccess = lastStatus !== "ERROR" && llmTurns > 0;
+
+  onRecorded(
+    classified.runId,
+    metricsStore.recordEvent({
+      id: `bf:tr:${convId}:llm`,
+      tsMs: sessionEndMs,
+      runId: classified.runId,
+      stage: classified.stage,
+      category: "llm",
+      name: classified.llmName,
+      role: classified.role,
+      model: resolvedModel || null,
+      harness: "agy_cli",
+      durationMs: pureLlmDurationMs,
+      success: sessionSuccess,
+      inputTokens: totalInputTokens,
+      outputTokens: totalOutputTokens,
+      totalTokens: totalInputTokens + totalOutputTokens,
+      source: "backfill",
+      meta: {
+        convId,
+        llmTurns,
+        wallDurationMs: totalSessionWallMs,
+        parallelToolWallMs: totalParallelToolWallMs,
+      },
+    }),
+  );
+
+  return classified;
+}
+
 function backfillFromAgyTranscripts(
   agyBrainDir: string,
   knownRunIds: Set<string>,
@@ -251,151 +431,424 @@ function backfillFromAgyTranscripts(
         : null;
     if (!filePath) continue;
 
-    let rawText: string;
-    try {
-      rawText = fs.readFileSync(filePath, "utf8");
-    } catch {
-      continue;
-    }
-    const rawLines = rawText.trim().split("\n");
-    if (rawLines.length === 0) continue;
-
-    let firstStep: TranscriptLine;
-    try {
-      firstStep = JSON.parse(rawLines[0] || "{}") as TranscriptLine;
-    } catch {
-      continue;
-    }
-
-    const classified = classifyTranscriptPrompt(String(firstStep.content || ""));
-    if (!classified || !knownRunIds.has(classified.runId)) continue;
-
-    const steps: TranscriptLine[] = [];
-    for (const line of rawLines) {
-      if (!line.trim()) continue;
-      try {
-        steps.push(JSON.parse(line) as TranscriptLine);
-      } catch {
-        // ignore malformed line
-      }
-    }
-    if (steps.length < 2) continue;
+    const classified = backfillSingleTranscript(
+      convId,
+      filePath,
+      knownRunIds,
+      metricsStore,
+      onRecorded,
+    );
+    if (!classified) continue;
 
     transcriptsMatched += 1;
     const roleSet = coveredRunRoles.get(classified.runId) ?? new Set<string>();
     roleSet.add(classified.role);
     coveredRunRoles.set(classified.runId, roleSet);
-
-    const sessionStartMs = parseIsoMs(steps[0]?.created_at) ?? Date.now();
-    let sessionEndMs = sessionStartMs;
-    let totalParallelToolWallMs = 0;
-    let totalInputTokens = 0;
-    let totalOutputTokens = 0;
-    let resolvedModel = "";
-    let llmTurns = 0;
-    let lastStatus = "DONE";
-
-    for (let i = 0; i < steps.length; i += 1) {
-      const step = steps[i];
-      if (!step) continue;
-      const stepTs = parseIsoMs(step.created_at);
-      if (stepTs !== null && stepTs > sessionEndMs) sessionEndMs = stepTs;
-      if (step.status) lastStatus = step.status;
-
-      if (step.type === "PLANNER_RESPONSE") {
-        llmTurns += 1;
-        if (step.model) resolvedModel = step.model;
-        totalInputTokens += Math.max(0, Number(step.input_tokens || 0));
-        totalOutputTokens += Math.max(0, Number(step.output_tokens || 0));
-
-        const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
-        if (calls.length > 0) {
-          let batchStartMin = Infinity;
-          let batchEndMax = 0;
-          for (let j = 0; j < calls.length; j += 1) {
-            const call = calls[j];
-            if (!call) continue;
-            const resultStep = steps[i + 1 + j];
-            const toolName = normalizeTranscriptToolName(call);
-            let toolDur = 0;
-            let toolOk = true;
-            let toolTs = stepTs ?? sessionStartMs;
-
-            if (resultStep && resultStep.type === "GENERIC") {
-              const bounds = parseGenericStepBounds(resultStep);
-              toolDur = bounds.durationMs;
-              if (bounds.startMs !== null && bounds.startMs < batchStartMin) {
-                batchStartMin = bounds.startMs;
-              }
-              if (bounds.endMs !== null && bounds.endMs > batchEndMax) {
-                batchEndMax = bounds.endMs;
-              }
-              if (bounds.endMs !== null) {
-                toolTs = bounds.endMs;
-                if (bounds.endMs > sessionEndMs) sessionEndMs = bounds.endMs;
-              }
-              toolOk =
-                resultStep.status !== "ERROR" &&
-                (resultStep.exit_code === undefined || resultStep.exit_code === 0);
-            }
-
-            onRecorded(
-              classified.runId,
-              metricsStore.recordEvent({
-                id: `bf:tr:${convId}:tool:${i}:${j}`,
-                tsMs: toolTs,
-                runId: classified.runId,
-                stage: classified.stage,
-                category: "tool",
-                name: toolName,
-                role: classified.role,
-                harness: "agy_cli",
-                durationMs: toolDur,
-                success: toolOk,
-                source: "backfill",
-              }),
-            );
-          }
-          if (batchEndMax > batchStartMin && Number.isFinite(batchStartMin)) {
-            totalParallelToolWallMs += batchEndMax - batchStartMin;
-          }
-        }
-      }
-    }
-
-    const totalSessionWallMs = Math.max(0, sessionEndMs - sessionStartMs);
-    const pureLlmDurationMs = Math.max(0, totalSessionWallMs - totalParallelToolWallMs);
-    const sessionSuccess = lastStatus !== "ERROR" && llmTurns > 0;
-
-    onRecorded(
-      classified.runId,
-      metricsStore.recordEvent({
-        id: `bf:tr:${convId}:llm`,
-        tsMs: sessionEndMs,
-        runId: classified.runId,
-        stage: classified.stage,
-        category: "llm",
-        name: classified.llmName,
-        role: classified.role,
-        model: resolvedModel || null,
-        harness: "agy_cli",
-        durationMs: pureLlmDurationMs,
-        success: sessionSuccess,
-        inputTokens: totalInputTokens,
-        outputTokens: totalOutputTokens,
-        totalTokens: totalInputTokens + totalOutputTokens,
-        source: "backfill",
-        meta: {
-          convId,
-          llmTurns,
-          wallDurationMs: totalSessionWallMs,
-          parallelToolWallMs: totalParallelToolWallMs,
-        },
-      }),
-    );
   }
 
   return { transcriptsMatched, coveredRunRoles };
+}
+
+interface RunBackfillContext {
+  mainDb: DatabaseSync;
+  metricsStore: MetricsStore;
+  workspaceRoot: string;
+  run: MainRunRow;
+  runCreatedMs: number | null;
+  coveredRoles: Set<string>;
+  allCommanderLedger: MainLedgerRow[];
+  usedCommanderLedger: Set<string>;
+  record: (runId: string, inserted: boolean) => void;
+}
+
+function backfillRunIntake(ctx: RunBackfillContext): void {
+  const { run, runCreatedMs } = ctx;
+  if (ctx.coveredRoles.has("commander") || !run.thread_a_root_msg_id || runCreatedMs === null) {
+    return;
+  }
+  const inboxRow = ctx.mainDb
+    .prepare("SELECT created_at FROM inbox_events WHERE message_id = ? LIMIT 1")
+    .get(run.thread_a_root_msg_id) as { created_at?: string } | undefined;
+  const inboxMs = parseIsoMs(inboxRow?.created_at);
+  if (inboxMs === null) return;
+
+  const intakeDur = runCreatedMs - inboxMs;
+  if (intakeDur <= 0 || intakeDur > 180_000) return;
+
+  const cmdLedger = claimNearestLedgerRow(
+    ctx.allCommanderLedger,
+    ctx.usedCommanderLedger,
+    "commander",
+    runCreatedMs,
+    15_000,
+  );
+  ctx.record(
+    run.run_id,
+    ctx.metricsStore.recordEvent({
+      id: `bf:${run.run_id}:intake:llm:commander:0`,
+      tsMs: runCreatedMs,
+      runId: run.run_id,
+      stage: "intake",
+      category: "llm",
+      name: "intake_understand",
+      role: "commander",
+      model: "gemini-4-hydrogen-medium",
+      harness: "agy_cli",
+      durationMs: intakeDur,
+      success: true,
+      inputTokens: cmdLedger?.input_tokens ?? 0,
+      outputTokens: cmdLedger?.output_tokens ?? 0,
+      totalTokens: cmdLedger?.total_tokens ?? 0,
+      source: "backfill",
+    }),
+  );
+}
+
+function backfillRunWorkerSetup(ctx: RunBackfillContext, outbox: MainOutboxRow[]): void {
+  if (ctx.runCreatedMs === null) return;
+  const firstDispatch = outbox.find((o) => o.idempotency_key.startsWith("dispatch_card:"));
+  const dispatchMs = parseIsoMs(firstDispatch?.created_at);
+  if (dispatchMs === null) return;
+
+  const setupDur = dispatchMs - ctx.runCreatedMs;
+  if (setupDur <= 0 || setupDur > 120_000) return;
+
+  ctx.record(
+    ctx.run.run_id,
+    ctx.metricsStore.recordEvent({
+      id: `bf:${ctx.run.run_id}:research:other:worker_group_setup:0`,
+      tsMs: dispatchMs,
+      runId: ctx.run.run_id,
+      stage: ctx.run.kind === "development" ? "development" : "research",
+      category: "other",
+      name: "worker_group_setup",
+      role: "commander",
+      durationMs: setupDur,
+      success: true,
+      source: "backfill",
+    }),
+  );
+}
+
+interface OutboxTimelineState {
+  ctx: RunBackfillContext;
+  runLedger: MainLedgerRow[];
+  usedRunLedger: Set<string>;
+  activePlannerStartMs: number | null;
+  activeReviewerStartMs: number | null;
+  lastReviewDoneMs: number | null;
+  plannerIdx: number;
+  reviewerIdx: number;
+  publishIdx: number;
+  foundAnyOutboxRound: boolean;
+}
+
+function boundedDurationMs(startMs: number | null, endMs: number): number {
+  return startMs !== null && endMs > startMs && endMs - startMs <= 3_600_000
+    ? endMs - startMs
+    : 0;
+}
+
+function handleOutboxPlannerSubmit(state: OutboxTimelineState, ts: number, text: string): void {
+  const { ctx } = state;
+  state.foundAnyOutboxRound = true;
+  state.plannerIdx += 1;
+  if (!ctx.coveredRoles.has("planner")) {
+    const ledger = claimNearestLedgerRow(state.runLedger, state.usedRunLedger, "planner", ts, 20_000);
+    ctx.record(
+      ctx.run.run_id,
+      ctx.metricsStore.recordEvent({
+        id: `bf:${ctx.run.run_id}:research:llm:planner:${state.plannerIdx}`,
+        tsMs: ts,
+        runId: ctx.run.run_id,
+        stage: "research",
+        category: "llm",
+        name: "research_plan",
+        role: "planner",
+        model: "gemini-4-neon-high",
+        harness: "agy_cli",
+        durationMs: boundedDurationMs(state.activePlannerStartMs, ts),
+        success: true,
+        inputTokens: ledger?.input_tokens ?? 0,
+        outputTokens: ledger?.output_tokens ?? 0,
+        totalTokens: ledger?.total_tokens ?? 0,
+        source: "backfill",
+      }),
+    );
+    const toolInfo = parseToolSummaryFromPlannerMsg(text);
+    if (toolInfo && toolInfo.count > 0) {
+      ctx.record(
+        ctx.run.run_id,
+        ctx.metricsStore.recordEvent({
+          id: `bf:${ctx.run.run_id}:research:tool:agg:${state.plannerIdx}`,
+          tsMs: ts,
+          runId: ctx.run.run_id,
+          stage: "research",
+          category: "tool",
+          name: "historical_tools_aggregate",
+          role: "planner",
+          durationMs: 0,
+          success: true,
+          count: toolInfo.count,
+          source: "backfill",
+          meta: { toolsUsed: toolInfo.toolsUsed, durationUnavailable: true },
+        }),
+      );
+    }
+  }
+  state.activePlannerStartMs = null;
+  state.activeReviewerStartMs = ts;
+}
+
+function handleOutboxReviewerOutcome(state: OutboxTimelineState, ts: number): void {
+  const { ctx } = state;
+  state.foundAnyOutboxRound = true;
+  state.reviewerIdx += 1;
+  if (!ctx.coveredRoles.has("plan_reviewer")) {
+    const ledger = claimNearestLedgerRow(
+      state.runLedger,
+      state.usedRunLedger,
+      "plan_reviewer",
+      ts,
+      20_000,
+    );
+    ctx.record(
+      ctx.run.run_id,
+      ctx.metricsStore.recordEvent({
+        id: `bf:${ctx.run.run_id}:research:llm:plan_reviewer:${state.reviewerIdx}`,
+        tsMs: ts,
+        runId: ctx.run.run_id,
+        stage: "research",
+        category: "llm",
+        name: "research_review",
+        role: "plan_reviewer",
+        model: "gemini-4-carbon-high",
+        harness: "agy_cli",
+        durationMs: boundedDurationMs(state.activeReviewerStartMs, ts),
+        success: true,
+        inputTokens: ledger?.input_tokens ?? 0,
+        outputTokens: ledger?.output_tokens ?? 0,
+        totalTokens: ledger?.total_tokens ?? 0,
+        source: "backfill",
+      }),
+    );
+  }
+  state.activeReviewerStartMs = null;
+  state.lastReviewDoneMs = ts;
+}
+
+function handleOutboxResearchFailure(state: OutboxTimelineState, ts: number, text: string): void {
+  const { ctx } = state;
+  if (state.activeReviewerStartMs !== null) {
+    state.reviewerIdx += 1;
+    ctx.record(
+      ctx.run.run_id,
+      ctx.metricsStore.recordEvent({
+        id: `bf:${ctx.run.run_id}:research:llm:plan_reviewer:fail:${state.reviewerIdx}`,
+        tsMs: ts,
+        runId: ctx.run.run_id,
+        stage: "research",
+        category: "llm",
+        name: "research_review",
+        role: "plan_reviewer",
+        model: "gemini-4-carbon-high",
+        harness: "agy_cli",
+        durationMs: Math.max(0, Math.min(3_600_000, ts - state.activeReviewerStartMs)),
+        success: false,
+        errorCode: text.slice(0, 180),
+        source: "backfill",
+      }),
+    );
+    state.activeReviewerStartMs = null;
+  } else if (state.activePlannerStartMs !== null) {
+    state.plannerIdx += 1;
+    ctx.record(
+      ctx.run.run_id,
+      ctx.metricsStore.recordEvent({
+        id: `bf:${ctx.run.run_id}:research:llm:planner:fail:${state.plannerIdx}`,
+        tsMs: ts,
+        runId: ctx.run.run_id,
+        stage: "research",
+        category: "llm",
+        name: "research_plan",
+        role: "planner",
+        model: "gemini-4-neon-high",
+        harness: "agy_cli",
+        durationMs: Math.max(0, Math.min(3_600_000, ts - state.activePlannerStartMs)),
+        success: false,
+        errorCode: text.slice(0, 180),
+        source: "backfill",
+      }),
+    );
+    state.activePlannerStartMs = null;
+  }
+}
+
+function backfillRunOutboxTimeline(
+  ctx: RunBackfillContext,
+  outbox: MainOutboxRow[],
+  runLedger: MainLedgerRow[],
+): boolean {
+  const state: OutboxTimelineState = {
+    ctx,
+    runLedger,
+    usedRunLedger: new Set<string>(),
+    activePlannerStartMs: null,
+    activeReviewerStartMs: null,
+    lastReviewDoneMs: null,
+    plannerIdx: 0,
+    reviewerIdx: 0,
+    publishIdx: 0,
+    foundAnyOutboxRound: false,
+  };
+
+  for (const row of outbox) {
+    const ts = parseIsoMs(row.created_at);
+    if (ts === null) continue;
+    const text = extractOutboxText(row.payload_json);
+
+    if (
+      row.bot_role === "planner" &&
+      /(?:收到指令，开始处理|接单开始调研|收到第\s*\d+\s*轮.*(?:修订|反馈)|启动第\s*\d+\s*轮修订)/.test(
+        text,
+      )
+    ) {
+      state.activePlannerStartMs = ts;
+      state.activeReviewerStartMs = null;
+      continue;
+    }
+
+    if (row.bot_role === "planner" && /(?:方案已提交|方案已经提交)/.test(text)) {
+      handleOutboxPlannerSubmit(state, ts, text);
+      continue;
+    }
+
+    if (row.bot_role === "plan_reviewer" && /(?:评审通过|评审打回|评审结果)/.test(text)) {
+      handleOutboxReviewerOutcome(state, ts);
+      continue;
+    }
+
+    if (
+      row.bot_role === "commander" &&
+      /❌\s*调研执行失败/.test(text) &&
+      !/shutting down/i.test(text)
+    ) {
+      handleOutboxResearchFailure(state, ts, text);
+      continue;
+    }
+
+    if (
+      state.lastReviewDoneMs !== null &&
+      (row.idempotency_key.startsWith("research_ready_card:") ||
+        row.idempotency_key.startsWith("research_ready:"))
+    ) {
+      const pubDur = ts - state.lastReviewDoneMs;
+      if (pubDur > 0 && pubDur <= 180_000) {
+        state.publishIdx += 1;
+        ctx.record(
+          ctx.run.run_id,
+          ctx.metricsStore.recordEvent({
+            id: `bf:${ctx.run.run_id}:research:other:feishu_doc_publish:${state.publishIdx}`,
+            tsMs: ts,
+            runId: ctx.run.run_id,
+            stage: "research",
+            category: "other",
+            name: "feishu_doc_publish",
+            role: "planner",
+            durationMs: pubDur,
+            success: true,
+            source: "backfill",
+          }),
+        );
+      }
+      state.lastReviewDoneMs = null;
+    }
+  }
+
+  return state.foundAnyOutboxRound;
+}
+
+function backfillRunWorkspaceFallback(ctx: RunBackfillContext): void {
+  const { run, runCreatedMs } = ctx;
+  if (ctx.coveredRoles.has("planner") || runCreatedMs === null) return;
+
+  const resDir = path.join(run.workspace_dir || path.join(ctx.workspaceRoot, run.run_id), "research");
+  const planPath = path.join(resDir, "round-1-plan.md");
+  if (!fs.existsSync(planPath)) return;
+
+  const planMtime = Math.floor(fs.statSync(planPath).mtimeMs);
+  const planDur =
+    planMtime > runCreatedMs && planMtime - runCreatedMs <= 3_600_000
+      ? planMtime - runCreatedMs
+      : 0;
+  ctx.record(
+    run.run_id,
+    ctx.metricsStore.recordEvent({
+      id: `bf:${run.run_id}:research:llm:planner:ws1`,
+      tsMs: planMtime,
+      runId: run.run_id,
+      stage: "research",
+      category: "llm",
+      name: "research_plan",
+      role: "planner",
+      model: "gemini-4-neon-high",
+      harness: "agy_cli",
+      durationMs: planDur,
+      success: true,
+      source: "backfill",
+    }),
+  );
+
+  const revPath = path.join(resDir, "round-1-review.json");
+  if (!fs.existsSync(revPath) || ctx.coveredRoles.has("plan_reviewer")) return;
+
+  const revMtime = Math.floor(fs.statSync(revPath).mtimeMs);
+  const revDur =
+    revMtime > planMtime && revMtime - planMtime <= 3_600_000 ? revMtime - planMtime : 0;
+  ctx.record(
+    run.run_id,
+    ctx.metricsStore.recordEvent({
+      id: `bf:${run.run_id}:research:llm:plan_reviewer:ws1`,
+      tsMs: revMtime,
+      runId: run.run_id,
+      stage: "research",
+      category: "llm",
+      name: "research_review",
+      role: "plan_reviewer",
+      model: "gemini-4-carbon-high",
+      harness: "agy_cli",
+      durationMs: revDur,
+      success: true,
+      source: "backfill",
+    }),
+  );
+
+  try {
+    const revJson = JSON.parse(fs.readFileSync(revPath, "utf8")) as {
+      toolTraceCount?: number;
+    };
+    if (typeof revJson.toolTraceCount === "number" && revJson.toolTraceCount > 0) {
+      ctx.record(
+        run.run_id,
+        ctx.metricsStore.recordEvent({
+          id: `bf:${run.run_id}:research:tool:agg:ws1`,
+          tsMs: planMtime,
+          runId: run.run_id,
+          stage: "research",
+          category: "tool",
+          name: "historical_tools_aggregate",
+          role: "planner",
+          durationMs: 0,
+          success: true,
+          count: revJson.toolTraceCount,
+          source: "backfill",
+          meta: { durationUnavailable: true },
+        }),
+      );
+    }
+  } catch {
+    // ignore malformed review json
+  }
 }
 
 /**
@@ -428,13 +881,12 @@ export function backfillHistoricalMetrics(
 
   const mainDb = new DatabaseSync(mainDbPath, { readOnly: true });
   try {
-    const runs = mainDb
-      .prepare(
-        `SELECT run_id, kind, status, created_at, updated_at, workspace_dir, thread_a_root_msg_id
-         FROM workflow_runs
-         ORDER BY created_at ASC`,
-      )
-      .all() as unknown as MainRunRow[];
+    const runs = queryAll<MainRunRow>(
+      mainDb,
+      `SELECT run_id, kind, status, created_at, updated_at, workspace_dir, thread_a_root_msg_id
+       FROM workflow_runs
+       ORDER BY created_at ASC`,
+    );
 
     const record = (runId: string, inserted: boolean) => {
       if (inserted) {
@@ -445,7 +897,6 @@ export function backfillHistoricalMetrics(
       }
     };
 
-    // Pass 1: Exact per-tool & per-LLM-subcall backfill from Antigravity CLI transcripts
     const knownRunIds = new Set(runs.map((r) => r.run_id));
     const brainDir =
       options.agyBrainDir === undefined
@@ -456,403 +907,52 @@ export function backfillHistoricalMetrics(
       : { transcriptsMatched: 0, coveredRunRoles: new Map<string, Set<string>>() };
     result.transcriptsMatched = transcriptStats.transcriptsMatched;
 
-    const allCommanderLedger = mainDb
-      .prepare(
-        `SELECT id, run_id, agent_role, input_tokens, output_tokens, total_tokens, created_at
-         FROM user_usage_ledger
-         WHERE agent_role = 'commander'
-         ORDER BY created_at ASC`,
-      )
-      .all() as unknown as MainLedgerRow[];
+    const allCommanderLedger = queryAll<MainLedgerRow>(
+      mainDb,
+      `SELECT id, run_id, agent_role, input_tokens, output_tokens, total_tokens, created_at
+       FROM user_usage_ledger
+       WHERE agent_role = 'commander'
+       ORDER BY created_at ASC`,
+    );
     const usedCommanderLedger = new Set<string>();
 
-    // Pass 2: System ops (`worker_group_setup`, `feishu_doc_publish`), intake commander calls,
-    // and fallback for any run/role not already covered by transcripts.
     for (const run of runs) {
       result.runsScanned += 1;
-      const runCreatedMs = parseIsoMs(run.created_at);
-      const coveredRoles = transcriptStats.coveredRunRoles.get(run.run_id) ?? new Set<string>();
+      const runCtx: RunBackfillContext = {
+        mainDb,
+        metricsStore,
+        workspaceRoot,
+        run,
+        runCreatedMs: parseIsoMs(run.created_at),
+        coveredRoles: transcriptStats.coveredRunRoles.get(run.run_id) ?? new Set<string>(),
+        allCommanderLedger,
+        usedCommanderLedger,
+        record,
+      };
 
-      // 1. Intake commander LLM call (inbox_events -> workflow_runs.created_at)
-      if (!coveredRoles.has("commander") && run.thread_a_root_msg_id && runCreatedMs !== null) {
-        const inboxRow = mainDb
-          .prepare("SELECT created_at FROM inbox_events WHERE message_id = ? LIMIT 1")
-          .get(run.thread_a_root_msg_id) as { created_at?: string } | undefined;
-        const inboxMs = parseIsoMs(inboxRow?.created_at);
-        if (inboxMs !== null) {
-          const intakeDur = runCreatedMs - inboxMs;
-          if (intakeDur > 0 && intakeDur <= 180_000) {
-            const cmdLedger = claimNearestLedgerRow(
-              allCommanderLedger,
-              usedCommanderLedger,
-              "commander",
-              runCreatedMs,
-              15_000,
-            );
-            record(
-              run.run_id,
-              metricsStore.recordEvent({
-                id: `bf:${run.run_id}:intake:llm:commander:0`,
-                tsMs: runCreatedMs,
-                runId: run.run_id,
-                stage: "intake",
-                category: "llm",
-                name: "intake_understand",
-                role: "commander",
-                model: "gemini-4-hydrogen-medium",
-                harness: "agy_cli",
-                durationMs: intakeDur,
-                success: true,
-                inputTokens: cmdLedger?.input_tokens ?? 0,
-                outputTokens: cmdLedger?.output_tokens ?? 0,
-                totalTokens: cmdLedger?.total_tokens ?? 0,
-                source: "backfill",
-              }),
-            );
-          }
-        }
-      }
+      backfillRunIntake(runCtx);
 
-      const outbox = mainDb
-        .prepare(
-          `SELECT id, bot_role, target_type, idempotency_key, payload_json, created_at
-           FROM outbox_messages
-           WHERE run_id = ?
-           ORDER BY created_at ASC`,
-        )
-        .all(run.run_id) as unknown as MainOutboxRow[];
-
-      const runLedger = mainDb
-        .prepare(
-          `SELECT id, run_id, agent_role, input_tokens, output_tokens, total_tokens, created_at
-           FROM user_usage_ledger
-           WHERE run_id = ?
-           ORDER BY created_at ASC`,
-        )
-        .all(run.run_id) as unknown as MainLedgerRow[];
-      const usedRunLedger = new Set<string>();
-
-      // 2. Worker group setup (`other: worker_group_setup`)
-      const firstDispatch = outbox.find((o) =>
-        o.idempotency_key.startsWith("dispatch_card:"),
+      const outbox = queryAll<MainOutboxRow>(
+        mainDb,
+        `SELECT id, bot_role, target_type, idempotency_key, payload_json, created_at
+         FROM outbox_messages
+         WHERE run_id = ?
+         ORDER BY created_at ASC`,
+        run.run_id,
       );
-      if (firstDispatch && runCreatedMs !== null) {
-        const dispatchMs = parseIsoMs(firstDispatch.created_at);
-        if (dispatchMs !== null) {
-          const setupDur = dispatchMs - runCreatedMs;
-          if (setupDur > 0 && setupDur <= 120_000) {
-            record(
-              run.run_id,
-              metricsStore.recordEvent({
-                id: `bf:${run.run_id}:research:other:worker_group_setup:0`,
-                tsMs: dispatchMs,
-                runId: run.run_id,
-                stage: run.kind === "development" ? "development" : "research",
-                category: "other",
-                name: "worker_group_setup",
-                role: "commander",
-                durationMs: setupDur,
-                success: true,
-                source: "backfill",
-              }),
-            );
-          }
-        }
-      }
+      const runLedger = queryAll<MainLedgerRow>(
+        mainDb,
+        `SELECT id, run_id, agent_role, input_tokens, output_tokens, total_tokens, created_at
+         FROM user_usage_ledger
+         WHERE run_id = ?
+         ORDER BY created_at ASC`,
+        run.run_id,
+      );
 
-      // 3. Reconstruct `feishu_doc_publish` + fallback LLM/tool rows for uncovered roles
-      let activePlannerStartMs: number | null = null;
-      let activeReviewerStartMs: number | null = null;
-      let lastReviewDoneMs: number | null = null;
-      let plannerIdx = 0;
-      let reviewerIdx = 0;
-      let publishIdx = 0;
-      let foundAnyOutboxRound = false;
-
-      for (const row of outbox) {
-        const ts = parseIsoMs(row.created_at);
-        if (ts === null) continue;
-        const text = extractOutboxText(row.payload_json);
-
-        if (
-          row.bot_role === "planner" &&
-          /(?:收到指令，开始处理|接单开始调研|收到第\s*\d+\s*轮.*(?:修订|反馈)|启动第\s*\d+\s*轮修订)/.test(
-            text,
-          )
-        ) {
-          activePlannerStartMs = ts;
-          activeReviewerStartMs = null;
-          continue;
-        }
-
-        if (row.bot_role === "planner" && /(?:方案已提交|方案已经提交)/.test(text)) {
-          foundAnyOutboxRound = true;
-          plannerIdx += 1;
-          if (!coveredRoles.has("planner")) {
-            const dur =
-              activePlannerStartMs !== null &&
-              ts > activePlannerStartMs &&
-              ts - activePlannerStartMs <= 3_600_000
-                ? ts - activePlannerStartMs
-                : 0;
-            const ledger = claimNearestLedgerRow(runLedger, usedRunLedger, "planner", ts, 20_000);
-            record(
-              run.run_id,
-              metricsStore.recordEvent({
-                id: `bf:${run.run_id}:research:llm:planner:${plannerIdx}`,
-                tsMs: ts,
-                runId: run.run_id,
-                stage: "research",
-                category: "llm",
-                name: "research_plan",
-                role: "planner",
-                model: "gemini-4-neon-high",
-                harness: "agy_cli",
-                durationMs: dur,
-                success: true,
-                inputTokens: ledger?.input_tokens ?? 0,
-                outputTokens: ledger?.output_tokens ?? 0,
-                totalTokens: ledger?.total_tokens ?? 0,
-                source: "backfill",
-              }),
-            );
-
-            const toolInfo = parseToolSummaryFromPlannerMsg(text);
-            if (toolInfo && toolInfo.count > 0) {
-              record(
-                run.run_id,
-                metricsStore.recordEvent({
-                  id: `bf:${run.run_id}:research:tool:agg:${plannerIdx}`,
-                  tsMs: ts,
-                  runId: run.run_id,
-                  stage: "research",
-                  category: "tool",
-                  name: "historical_tools_aggregate",
-                  role: "planner",
-                  durationMs: 0,
-                  success: true,
-                  count: toolInfo.count,
-                  source: "backfill",
-                  meta: {
-                    toolsUsed: toolInfo.toolsUsed,
-                    durationUnavailable: true,
-                  },
-                }),
-              );
-            }
-          }
-
-          activePlannerStartMs = null;
-          activeReviewerStartMs = ts;
-          continue;
-        }
-
-        if (
-          row.bot_role === "plan_reviewer" &&
-          /(?:评审通过|评审打回|评审结果)/.test(text)
-        ) {
-          foundAnyOutboxRound = true;
-          reviewerIdx += 1;
-          if (!coveredRoles.has("plan_reviewer")) {
-            const dur =
-              activeReviewerStartMs !== null &&
-              ts > activeReviewerStartMs &&
-              ts - activeReviewerStartMs <= 3_600_000
-                ? ts - activeReviewerStartMs
-                : 0;
-            const ledger = claimNearestLedgerRow(
-              runLedger,
-              usedRunLedger,
-              "plan_reviewer",
-              ts,
-              20_000,
-            );
-            record(
-              run.run_id,
-              metricsStore.recordEvent({
-                id: `bf:${run.run_id}:research:llm:plan_reviewer:${reviewerIdx}`,
-                tsMs: ts,
-                runId: run.run_id,
-                stage: "research",
-                category: "llm",
-                name: "research_review",
-                role: "plan_reviewer",
-                model: "gemini-4-carbon-high",
-                harness: "agy_cli",
-                durationMs: dur,
-                success: true,
-                inputTokens: ledger?.input_tokens ?? 0,
-                outputTokens: ledger?.output_tokens ?? 0,
-                totalTokens: ledger?.total_tokens ?? 0,
-                source: "backfill",
-              }),
-            );
-          }
-          activeReviewerStartMs = null;
-          lastReviewDoneMs = ts;
-          continue;
-        }
-
-        if (
-          row.bot_role === "commander" &&
-          /❌\s*调研执行失败/.test(text) &&
-          !/shutting down/i.test(text)
-        ) {
-          if (activeReviewerStartMs !== null) {
-            reviewerIdx += 1;
-            const dur = Math.max(0, Math.min(3_600_000, ts - activeReviewerStartMs));
-            record(
-              run.run_id,
-              metricsStore.recordEvent({
-                id: `bf:${run.run_id}:research:llm:plan_reviewer:fail:${reviewerIdx}`,
-                tsMs: ts,
-                runId: run.run_id,
-                stage: "research",
-                category: "llm",
-                name: "research_review",
-                role: "plan_reviewer",
-                model: "gemini-4-carbon-high",
-                harness: "agy_cli",
-                durationMs: dur,
-                success: false,
-                errorCode: text.slice(0, 180),
-                source: "backfill",
-              }),
-            );
-            activeReviewerStartMs = null;
-          } else if (activePlannerStartMs !== null) {
-            plannerIdx += 1;
-            const dur = Math.max(0, Math.min(3_600_000, ts - activePlannerStartMs));
-            record(
-              run.run_id,
-              metricsStore.recordEvent({
-                id: `bf:${run.run_id}:research:llm:planner:fail:${plannerIdx}`,
-                tsMs: ts,
-                runId: run.run_id,
-                stage: "research",
-                category: "llm",
-                name: "research_plan",
-                role: "planner",
-                model: "gemini-4-neon-high",
-                harness: "agy_cli",
-                durationMs: dur,
-                success: false,
-                errorCode: text.slice(0, 180),
-                source: "backfill",
-              }),
-            );
-            activePlannerStartMs = null;
-          }
-          continue;
-        }
-
-        if (
-          lastReviewDoneMs !== null &&
-          (row.idempotency_key.startsWith("research_ready_card:") ||
-            row.idempotency_key.startsWith("research_ready:"))
-        ) {
-          const pubDur = ts - lastReviewDoneMs;
-          if (pubDur > 0 && pubDur <= 180_000) {
-            publishIdx += 1;
-            record(
-              run.run_id,
-              metricsStore.recordEvent({
-                id: `bf:${run.run_id}:research:other:feishu_doc_publish:${publishIdx}`,
-                tsMs: ts,
-                runId: run.run_id,
-                stage: "research",
-                category: "other",
-                name: "feishu_doc_publish",
-                role: "planner",
-                durationMs: pubDur,
-                success: true,
-                source: "backfill",
-              }),
-            );
-          }
-          lastReviewDoneMs = null;
-        }
-      }
-
-      // 4. Fallback for earliest runs with zero outbox rows & no transcripts
-      if (!foundAnyOutboxRound && !coveredRoles.has("planner")) {
-        const resDir = path.join(run.workspace_dir || path.join(workspaceRoot, run.run_id), "research");
-        const planPath = path.join(resDir, "round-1-plan.md");
-        const revPath = path.join(resDir, "round-1-review.json");
-        if (fs.existsSync(planPath) && runCreatedMs !== null) {
-          const planMtime = Math.floor(fs.statSync(planPath).mtimeMs);
-          const planDur =
-            planMtime > runCreatedMs && planMtime - runCreatedMs <= 3_600_000
-              ? planMtime - runCreatedMs
-              : 0;
-          record(
-            run.run_id,
-            metricsStore.recordEvent({
-              id: `bf:${run.run_id}:research:llm:planner:ws1`,
-              tsMs: planMtime,
-              runId: run.run_id,
-              stage: "research",
-              category: "llm",
-              name: "research_plan",
-              role: "planner",
-              model: "gemini-4-neon-high",
-              harness: "agy_cli",
-              durationMs: planDur,
-              success: true,
-              source: "backfill",
-            }),
-          );
-          if (fs.existsSync(revPath) && !coveredRoles.has("plan_reviewer")) {
-            const revMtime = Math.floor(fs.statSync(revPath).mtimeMs);
-            const revDur =
-              revMtime > planMtime && revMtime - planMtime <= 3_600_000
-                ? revMtime - planMtime
-                : 0;
-            record(
-              run.run_id,
-              metricsStore.recordEvent({
-                id: `bf:${run.run_id}:research:llm:plan_reviewer:ws1`,
-                tsMs: revMtime,
-                runId: run.run_id,
-                stage: "research",
-                category: "llm",
-                name: "research_review",
-                role: "plan_reviewer",
-                model: "gemini-4-carbon-high",
-                harness: "agy_cli",
-                durationMs: revDur,
-                success: true,
-                source: "backfill",
-              }),
-            );
-            try {
-              const revJson = JSON.parse(fs.readFileSync(revPath, "utf8")) as {
-                toolTraceCount?: number;
-              };
-              if (typeof revJson.toolTraceCount === "number" && revJson.toolTraceCount > 0) {
-                record(
-                  run.run_id,
-                  metricsStore.recordEvent({
-                    id: `bf:${run.run_id}:research:tool:agg:ws1`,
-                    tsMs: planMtime,
-                    runId: run.run_id,
-                    stage: "research",
-                    category: "tool",
-                    name: "historical_tools_aggregate",
-                    role: "planner",
-                    durationMs: 0,
-                    success: true,
-                    count: revJson.toolTraceCount,
-                    source: "backfill",
-                    meta: { durationUnavailable: true },
-                  }),
-                );
-              }
-            } catch {
-              // ignore malformed review json
-            }
-          }
-        }
+      backfillRunWorkerSetup(runCtx, outbox);
+      const foundOutboxRounds = backfillRunOutboxTimeline(runCtx, outbox, runLedger);
+      if (!foundOutboxRounds) {
+        backfillRunWorkspaceFallback(runCtx);
       }
     }
   } finally {

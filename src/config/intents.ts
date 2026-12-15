@@ -78,6 +78,34 @@ export class IntentCatalog {
     return this.resolvedPath;
   }
 
+  private loadIntentsFromFile(): { defaultIntent: IntentProfile; intents: IntentProfile[] } {
+    let defaultIntent: IntentProfile = { ...FALLBACK_DEFAULT_INTENT };
+    const intents: IntentProfile[] = [];
+    if (!fs.existsSync(this.resolvedPath)) {
+      return { defaultIntent, intents };
+    }
+    try {
+      const parsed = asRecord(YAML.parse(fs.readFileSync(this.resolvedPath, "utf8")));
+      if (!parsed) return { defaultIntent, intents };
+      const parsedDefault = normalizeProfile(parsed.default_intent, true);
+      if (parsedDefault) defaultIntent = parsedDefault;
+      const rawList = Array.isArray(parsed.intents) ? parsed.intents : [];
+      const seen = new Set<string>([defaultIntent.id]);
+      for (const item of rawList) {
+        const prof = normalizeProfile(item, false);
+        if (prof && !seen.has(prof.id)) {
+          seen.add(prof.id);
+          intents.push(prof);
+        }
+      }
+    } catch (err) {
+      console.warn(
+        `[IntentCatalog] Failed to parse ${this.resolvedPath}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return { defaultIntent, intents };
+  }
+
   getConfig(): IntentWhitelistConfig {
     let mtimeMs = 0;
     try {
@@ -92,35 +120,7 @@ export class IntentCatalog {
       return this.cachedConfig;
     }
 
-    let defaultIntent: IntentProfile = { ...FALLBACK_DEFAULT_INTENT };
-    const intents: IntentProfile[] = [];
-
-    if (fs.existsSync(this.resolvedPath)) {
-      try {
-        const rawText = fs.readFileSync(this.resolvedPath, "utf8");
-        const parsed = asRecord(YAML.parse(rawText));
-        if (parsed) {
-          const parsedDefault = normalizeProfile(parsed.default_intent, true);
-          if (parsedDefault) {
-            defaultIntent = parsedDefault;
-          }
-          const rawList = Array.isArray(parsed.intents) ? parsed.intents : [];
-          const seen = new Set<string>([defaultIntent.id]);
-          for (const item of rawList) {
-            const prof = normalizeProfile(item, false);
-            if (prof && !seen.has(prof.id)) {
-              seen.add(prof.id);
-              intents.push(prof);
-            }
-          }
-        }
-      } catch (err) {
-        console.warn(
-          `[IntentCatalog] Failed to parse ${this.resolvedPath}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
-
+    const { defaultIntent, intents } = this.loadIntentsFromFile();
     this.cachedMtimeMs = mtimeMs;
     this.cachedConfig = {
       defaultIntent,

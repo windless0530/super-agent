@@ -59,7 +59,10 @@ test("E2E HTTP Server: dashboard, SVG asset fallback, skills API, workflows, rep
 
   try {
     // 1. Healthz
-    const hz = await fetch(`${baseUrl}/healthz`).then((r) => r.json() as Promise<any>);
+    const hz = (await fetch(`${baseUrl}/healthz`).then((r) => r.json())) as {
+      ok: boolean;
+      memory: { rssMb: number };
+    };
     assert.equal(hz.ok, true);
     assert.ok(hz.memory.rssMb > 0 && hz.memory.rssMb < 512);
 
@@ -93,13 +96,16 @@ test("E2E HTTP Server: dashboard, SVG asset fallback, skills API, workflows, rep
     assert.ok(/image\/(png|svg\+xml)/.test(favRes.headers.get("content-type") || ""));
 
     // 4. Skills API exposes host skills with realPath & updatedAt
-    const skillsRes = await fetch(`${baseUrl}/api/skills`).then((r) => r.json() as Promise<any>);
+    const skillsRes = (await fetch(`${baseUrl}/api/skills`).then((r) => r.json())) as {
+      count: number;
+      skills: Array<{ realPath?: string; updatedAt?: string }>;
+    };
     assert.ok(skillsRes.count > 0);
-    assert.ok(skillsRes.skills[0].realPath);
-    assert.ok(skillsRes.skills[0].updatedAt);
+    assert.ok(skillsRes.skills[0]?.realPath);
+    assert.ok(skillsRes.skills[0]?.updatedAt);
 
     // 5. Create workflow (autoStart=false for deterministic API test) & inspect dashboard projects
-    const createRes = await fetch(`${baseUrl}/api/workflows`, {
+    const createRes = (await fetch(`${baseUrl}/api/workflows`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -108,32 +114,32 @@ test("E2E HTTP Server: dashboard, SVG asset fallback, skills API, workflows, rep
         kind: "research",
         autoStart: false,
       }),
-    }).then((r) => r.json() as Promise<any>);
+    }).then((r) => r.json())) as { ok: boolean; workflow: { run_id: string } };
     assert.equal(createRes.ok, true);
-    const runId = createRes.workflow.run_id as string;
+    const runId = createRes.workflow.run_id;
     assert.match(runId, /^SA-\d{8}-\d{3}$/);
 
     // Simulate transitioning to awaiting acceptance & approve via Dashboard API
     app.store.updateWorkflowRun(runId, { status: "调研待验收" });
-    const projList = await fetch(
+    const projList = (await fetch(
       `${baseUrl}/api/dashboard/projects?status=${encodeURIComponent("调研待验收")}`,
-    ).then((r) => r.json() as Promise<any>);
+    ).then((r) => r.json())) as { projects: Array<{ canAccept: boolean }> };
     assert.equal(projList.projects.length, 1);
-    assert.equal(projList.projects[0].canAccept, true);
+    assert.equal(projList.projects[0]?.canAccept, true);
 
-    const decRes = await fetch(
+    const decRes = (await fetch(
       `${baseUrl}/api/dashboard/projects/${encodeURIComponent(runId)}/decision`,
       {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ decision: "approve", decidedBy: "e2e_owner" }),
       },
-    ).then((r) => r.json() as Promise<any>);
+    ).then((r) => r.json())) as { ok: boolean; project: { status: string } };
     assert.equal(decRes.ok, true);
     assert.equal(decRes.project.status, "调研成功");
 
     // 6. Feishu replay endpoint (greeting) + outbox inspection
-    const replayRes = await fetch(`${baseUrl}/api/feishu/replay`, {
+    const replayRes = (await fetch(`${baseUrl}/api/feishu/replay`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -143,29 +149,49 @@ test("E2E HTTP Server: dashboard, SVG asset fallback, skills API, workflows, rep
         messageId: "om_e2e_1",
         text: "你好",
       }),
-    }).then((r) => r.json() as Promise<any>);
+    }).then((r) => r.json())) as { accepted: boolean };
     assert.equal(replayRes.accepted, true);
 
-    const outboxRes = await fetch(`${baseUrl}/api/outbox`).then((r) => r.json() as Promise<any>);
+    const outboxRes = (await fetch(`${baseUrl}/api/outbox`).then((r) => r.json())) as {
+      messages: unknown[];
+    };
     assert.ok(outboxRes.messages.length >= 1);
 
     // 7. Arbitrations & comment-edits endpoints
-    const arbRes = await fetch(`${baseUrl}/api/arbitrations`).then((r) => r.json() as Promise<any>);
+    const arbRes = (await fetch(`${baseUrl}/api/arbitrations`).then((r) => r.json())) as {
+      arbitrations: unknown[];
+    };
     assert.ok(Array.isArray(arbRes.arbitrations));
-    const ceRes = await fetch(`${baseUrl}/api/feishu/comment-edits`).then((r) => r.json() as Promise<any>);
+    const ceRes = (await fetch(`${baseUrl}/api/feishu/comment-edits`).then((r) => r.json())) as {
+      tasks: unknown[];
+    };
     assert.ok(Array.isArray(ceRes.tasks));
 
     // 8. GET /api/agents exposes all 6 fixed-role singletons with snapshots
-    const agentsRes = await fetch(`${baseUrl}/api/agents`).then((r) => r.json() as Promise<any>);
+    interface AgentApiSnapshot {
+      id: string;
+      role: string;
+      status: string;
+      harness: string;
+      model: string;
+      activeSessionCount: number;
+      totalRuns: number;
+      failedRuns: number;
+      externalIdentity?: { feishuBot?: { appId?: string } };
+    }
+    const agentsRes = (await fetch(`${baseUrl}/api/agents`).then((r) => r.json())) as {
+      count: number;
+      agents: AgentApiSnapshot[];
+    };
     assert.equal(agentsRes.count, 6);
     assert.ok(Array.isArray(agentsRes.agents));
-    const plannerSnap = agentsRes.agents.find((a: any) => a.role === "planner");
-    const devSnap = agentsRes.agents.find((a: any) => a.role === "developer");
-    assert.equal(plannerSnap.status, "idle");
-    assert.equal(plannerSnap.harness, "agy_cli");
-    assert.equal(devSnap.harness, "claude_code");
-    assert.equal(devSnap.model, "glm-5.4");
-    assert.ok(plannerSnap.externalIdentity?.feishuBot?.appId);
+    const plannerSnap = agentsRes.agents.find((a) => a.role === "planner");
+    const devSnap = agentsRes.agents.find((a) => a.role === "developer");
+    assert.equal(plannerSnap?.status, "idle");
+    assert.equal(plannerSnap?.harness, "agy_cli");
+    assert.equal(devSnap?.harness, "claude_code");
+    assert.equal(devSnap?.model, "glm-5.4");
+    assert.ok(plannerSnap?.externalIdentity?.feishuBot?.appId);
 
     const singleRes = await fetch(`${baseUrl}/api/agents/planner`);
     assert.equal(singleRes.status, 200);
@@ -238,10 +264,12 @@ test("E2E Agent Control API: GET /api/agents reflects live busy/usage and POST /
     const run2Expect = assert.rejects(() => run2, /Aborted session e2e-sess-2/);
 
     // Verify GET /api/agents shows busy with 2 active sessions
-    const liveList = await fetch(`${baseUrl}/api/agents`).then((r) => r.json() as Promise<any>);
-    const livePlanner = liveList.agents.find((a: any) => a.id === "planner");
-    assert.equal(livePlanner.status, "busy");
-    assert.equal(livePlanner.activeSessionCount, 2);
+    const liveList = (await fetch(`${baseUrl}/api/agents`).then((r) => r.json())) as {
+      agents: Array<{ id: string; status: string; activeSessionCount: number }>;
+    };
+    const livePlanner = liveList.agents.find((a) => a.id === "planner");
+    assert.equal(livePlanner?.status, "busy");
+    assert.equal(livePlanner?.activeSessionCount, 2);
 
     // Abort ONLY e2e-sess-1 via POST /api/agents/planner/abort
     const abortOneRes = await fetch(`${baseUrl}/api/agents/planner/abort`, {
@@ -250,7 +278,7 @@ test("E2E Agent Control API: GET /api/agents reflects live busy/usage and POST /
       body: JSON.stringify({ sessionId: "e2e-sess-1", reason: "operator_cancel" }),
     });
     assert.equal(abortOneRes.status, 200);
-    const abortOneJson = (await abortOneRes.json()) as any;
+    const abortOneJson = (await abortOneRes.json()) as { ok: boolean; abortedSessionIds: string[] };
     assert.equal(abortOneJson.ok, true);
     assert.deepEqual(abortOneJson.abortedSessionIds, ["e2e-sess-1"]);
     await run1Expect;
@@ -270,7 +298,7 @@ test("E2E Agent Control API: GET /api/agents reflects live busy/usage and POST /
       body: JSON.stringify({}),
     });
     assert.equal(abortAllRes.status, 200);
-    const abortAllJson = (await abortAllRes.json()) as any;
+    const abortAllJson = (await abortAllRes.json()) as { ok: boolean; abortedSessionIds: string[] };
     assert.equal(abortAllJson.ok, true);
     assert.deepEqual(abortAllJson.abortedSessionIds, ["e2e-sess-2"]);
     await run2Expect;
@@ -284,7 +312,9 @@ test("E2E Agent Control API: GET /api/agents reflects live busy/usage and POST /
     assert.equal(unknownAbort.status, 404);
 
     // Final snapshot reflects idle and 2 failed runs
-    const finalSnap = await fetch(`${baseUrl}/api/agents/planner`).then((r) => r.json() as Promise<any>);
+    const finalSnap = (await fetch(`${baseUrl}/api/agents/planner`).then((r) => r.json())) as {
+      agent: { status: string; totalRuns: number; failedRuns: number };
+    };
     assert.equal(finalSnap.agent.status, "idle");
     assert.equal(finalSnap.agent.totalRuns, 2);
     assert.equal(finalSnap.agent.failedRuns, 2);

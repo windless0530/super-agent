@@ -159,12 +159,14 @@ export interface ToolPolicyFilter {
 export class ToolRegistry {
   private readonly tools = new Map<string, RegisteredTool>();
   private readonly allowedSet?: Set<string>;
+  private readonly skillCatalog?: HostSkillCatalog;
   private readonly deniedSet?: Set<string>;
 
   constructor(
-    private readonly skillCatalog?: HostSkillCatalog,
+    skillCatalog?: HostSkillCatalog,
     policy?: ToolPolicyFilter,
   ) {
+    this.skillCatalog = skillCatalog;
     if (policy?.allowedTools && policy.allowedTools.length > 0) {
       this.allowedSet = new Set(policy.allowedTools);
     }

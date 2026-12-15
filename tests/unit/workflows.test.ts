@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
+import type { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import {
+  AgyCliHarness,
   createAgentRegistryFromConfig,
   HarnessRegistry,
   type AgentHarness,
   type HarnessExecutionContext,
   type HarnessExecutionResult,
 } from "../../src/agents/index.js";
+import { Semaphore } from "../../src/runtime/semaphore.js";
 import { DevDeliveryGate } from "../../src/collaboration/dev-delivery.js";
 import {
   assertRoleWriteBoundary,
@@ -29,10 +34,16 @@ import { loadRuntimeConfig } from "../../src/config/loader.js";
 import { SqliteStore } from "../../src/store/sqlite-store.js";
 
 class MockHarness implements AgentHarness {
+  readonly kind: "agy_cli" | "claude_code" | "builtin_loop";
+  private readonly handler: (ctx: HarnessExecutionContext) => HarnessExecutionResult;
+
   constructor(
-    readonly kind: "agy_cli" | "claude_code" | "builtin_loop",
-    private readonly handler: (ctx: HarnessExecutionContext) => HarnessExecutionResult,
-  ) {}
+    kind: "agy_cli" | "claude_code" | "builtin_loop",
+    handler: (ctx: HarnessExecutionContext) => HarnessExecutionResult,
+  ) {
+    this.kind = kind;
+    this.handler = handler;
+  }
   async execute(ctx: HarnessExecutionContext): Promise<HarnessExecutionResult> {
     return this.handler(ctx);
   }
@@ -368,4 +379,171 @@ test("DevelopmentOrchestrator enforces role boundaries and SelfTestHandoff witho
     store.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("ResearchWorkflow saves mid-round checkpoint after planner and resumes directly at plan_reviewer on retry", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-res-resume-"));
+  const store = new SqliteStore(path.join(tmp, "sa.db"));
+  const config = loadRuntimeConfig();
+  let plannerCalls = 0;
+  let reviewerCalls = 0;
+
+  const mockHandler = (ctx: HarnessExecutionContext): HarnessExecutionResult => {
+    if (ctx.role === "planner") {
+      plannerCalls += 1;
+      return {
+        text: "<title>方案</title><h1 seq=\"auto\">核心结论</h1><p>证据内容</p>",
+        harness: "agy_cli",
+        model: "mock",
+        finishReason: "stop",
+        toolTrace: [
+          {
+            tool: "mcp:web_search_prime",
+            input: { search_query: "vibe coding" },
+            outputPreview: "verified",
+            timestamp: new Date().toISOString(),
+          },
+        ],
+        usage: { inputTokens: 100, outputTokens: 200, totalTokens: 300 },
+        durationMs: 20,
+      };
+    }
+    reviewerCalls += 1;
+    if (reviewerCalls === 1) {
+      throw new Error("agy_cli idle-timed out after 600000ms");
+    }
+    return {
+      text: '```json\n{"approved": true, "evidenceAuditPassed": true, "summary": "通过", "issues": []}\n```',
+      harness: "agy_cli",
+      model: "mock",
+      finishReason: "stop",
+      toolTrace: [],
+      usage: { inputTokens: 80, outputTokens: 40, totalTokens: 120 },
+      durationMs: 15,
+    };
+  };
+
+  const harnesses = new HarnessRegistry();
+  harnesses.register(new MockHarness("agy_cli", mockHandler));
+  harnesses.register(new MockHarness("claude_code", mockHandler));
+  const agents = createAgentRegistryFromConfig({ config, harnesses });
+  const wf = new ResearchWorkflow(config, store, agents);
+
+  try {
+    const runId = "SA-20261215-901";
+    const ws = path.join(tmp, runId);
+    fs.mkdirSync(ws, { recursive: true });
+    store.createWorkflowRun({
+      run_id: runId,
+      project_name: "断点恢复评审测试",
+      kind: "research",
+      status: "调研中",
+      phase: "research",
+      prompt: "调研断点恢复",
+      intent_contract: null,
+      workspace_dir: ws,
+      repo_url: null,
+      repo_dir: null,
+      branch_name: null,
+      preview_url: null,
+      preview_port: null,
+      research_doc_url: null,
+      spec_doc_url: null,
+      acceptance_doc_url: null,
+      thread_a_chat_id: null,
+      thread_a_root_msg_id: null,
+      worker_chat_id: null,
+      current_round: 0,
+      spec_sha256: null,
+      open_questions_json: null,
+      metadata_json: null,
+    });
+
+    // First run: planner succeeds, reviewer fails -> mid-round checkpoint persisted
+    await assert.rejects(
+      wf.run({ runId, prompt: "调研断点恢复", workspaceDir: ws }),
+      /idle-timed out/,
+    );
+    assert.equal(plannerCalls, 1);
+    assert.equal(reviewerCalls, 1);
+
+    // Second run (resume): MUST reuse round-1 draft without re-running planner
+    const resumed = await wf.run({ runId, prompt: "调研断点恢复", workspaceDir: ws });
+    assert.equal(plannerCalls, 1);
+    assert.equal(reviewerCalls, 2);
+    assert.equal(resumed.consensusReached, true);
+    assert.equal(resumed.roundsExecuted, 1);
+  } finally {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("AgyCliHarness retries automatically on idle timeout when maxTimeoutRetries >= 1", async () => {
+  let spawnCount = 0;
+  const fakeSpawn = (() => {
+    spawnCount += 1;
+    const child = new EventEmitter() as EventEmitter & {
+      pid: number;
+      stdin: PassThrough;
+      stdout: PassThrough;
+      stderr: PassThrough;
+      kill: () => boolean;
+    };
+    child.pid = 0; // avoid killing test runner process group
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => true;
+
+    if (spawnCount === 1) {
+      // Simulate silent hang -> idleTimer kills and triggers close(null)
+      setTimeout(() => child.emit("close", null), 120);
+    } else {
+      // Second attempt succeeds cleanly
+      setTimeout(() => {
+        child.stdout.write(
+          `${JSON.stringify({ event: "result", result: { status: "DONE", response: "recovered-ok" } })}\n`,
+        );
+        child.emit("close", 0);
+      }, 15);
+    }
+    return child;
+  }) as unknown as typeof spawn;
+
+  const harness = new AgyCliHarness(new Semaphore(2), { spawnImpl: fakeSpawn });
+  const ac = new AbortController();
+  const res = await harness.execute({
+    sessionId: "sess-retry-1",
+    agentId: "plan_reviewer",
+    role: "plan_reviewer",
+    displayName: "SA-方案-圣裁",
+    model: "gemini-4-carbon-high",
+    roleConfig: {
+      model: "gemini-4-carbon-high",
+      effort: "high",
+      max_turns: 15,
+      context_budget_tokens: 500000,
+      model_context_window: 1000000,
+    },
+    budgets: {
+      maxTurns: 15,
+      contextBudgetTokens: 500000,
+      modelContextWindow: 1000000,
+      idleTimeoutMs: 60,
+      hardTimeoutMs: 10_000,
+      maxTimeoutRetries: 1,
+      maxLengthContinuations: 1,
+    },
+    toolPolicy: { allowWrite: false, allowShell: true },
+    toolScope: { role: "plan_reviewer", workspaceDir: os.tmpdir(), allowWrite: false, allowShell: true },
+    defaultSkills: [],
+    workspaceRoot: os.tmpdir(),
+    systemPrompt: "sys",
+    messages: [{ role: "user", content: "hi" }],
+    signal: ac.signal,
+  } as unknown as HarnessExecutionContext);
+
+  assert.equal(spawnCount, 2);
+  assert.equal(res.text, "recovered-ok");
 });

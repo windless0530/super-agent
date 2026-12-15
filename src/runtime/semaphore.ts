@@ -1,8 +1,10 @@
 export class Semaphore {
   private current = 0;
   private readonly queue: Array<() => void> = [];
+  private readonly maxConcurrency: number;
 
-  constructor(private readonly maxConcurrency: number) {
+  constructor(maxConcurrency: number) {
+    this.maxConcurrency = maxConcurrency;
     if (maxConcurrency < 1) {
       throw new Error(`Semaphore maxConcurrency must be >= 1, got ${maxConcurrency}`);
     }

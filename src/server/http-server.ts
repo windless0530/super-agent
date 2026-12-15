@@ -145,6 +145,16 @@ function extractRequestToken(req: http.IncomingMessage): string {
   return "";
 }
 
+interface HttpRequestContext {
+  req: http.IncomingMessage;
+  res: http.ServerResponse;
+  method: string;
+  isReadMethod: boolean;
+  urlObj: URL;
+  routePath: string;
+  matchedBase: string;
+}
+
 export class SuperAgentHttpServer {
   private server: http.Server | null = null;
   private readonly startedAt = Date.now();
@@ -168,7 +178,10 @@ export class SuperAgentHttpServer {
     };
   } | null = null;
 
-  constructor(private readonly deps: HttpServerDeps) {
+  private readonly deps: HttpServerDeps;
+
+  constructor(deps: HttpServerDeps) {
+    this.deps = deps;
     this.apiToken = this.loadApiToken();
   }
 
@@ -412,7 +425,7 @@ export class SuperAgentHttpServer {
   private async dispatchToWorker(
     commandType: ControlCommandType,
     targetId: string | null,
-    payload: Record<string, unknown>,
+    payload: object,
     timeoutMs = 8000,
   ): Promise<
     | { ok: true; statusCode: number; body: unknown }
@@ -763,747 +776,44 @@ export class SuperAgentHttpServer {
     return { routePath: pathname, matchedBase: "" };
   }
 
+  private sendWorkerDispatchResult(
+    res: http.ServerResponse,
+    out:
+      | { ok: true; statusCode: number; body: unknown }
+      | { ok: false; statusCode: number; error: string },
+    notifyOnSuccess = false,
+  ): void {
+    if (!out.ok) {
+      this.sendJson(res, out.statusCode, { ok: false, error: out.error });
+      return;
+    }
+    if (notifyOnSuccess) this.notifyDashboardChanged();
+    this.sendJson(res, out.statusCode, out.body);
+  }
+
   private async handleRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse,
   ): Promise<void> {
     try {
       const method = (req.method || "GET").toUpperCase();
-      const isReadMethod = method === "GET" || method === "HEAD";
       const urlObj = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
       const { routePath, matchedBase } = this.stripBasePath(urlObj.pathname);
+      const ctx: HttpRequestContext = {
+        req,
+        res,
+        method,
+        isReadMethod: method === "GET" || method === "HEAD",
+        urlObj,
+        routePath,
+        matchedBase,
+      };
 
-      // Static assets with in-memory RAM cache, ETag/304 & graceful built-in SVG fallback
-      if (isReadMethod && (routePath === "/assets/banner.png" || routePath === "/assets/favicon.png")) {
-        this.serveAssetWithFallback(routePath, req, res, urlObj.searchParams.has("v"), method === "HEAD");
-        return;
-      }
-
-      // Dashboard HTML (SSR-hydrated with pre-compressed Brotli/Gzip + ETag cache)
-      if (isReadMethod && (routePath === "/" || routePath === "/dashboard")) {
-        const bp = matchedBase || this.detectHeaderBase(req);
-        const entry = this.getOrBuildDashboardHtmlEntry(bp, urlObj);
-        this.sendCompressedEntry(req, res, entry, "text/html; charset=utf-8", {
-          isHtml: true,
-          cacheControl: "no-cache",
-          isHead: method === "HEAD",
-        });
-        return;
-      }
-
-      // Cached User Avatar Static Route (/assets/avatars/<safe-file>)
-      const avatarMatch = routePath.match(/^\/assets\/avatars\/([a-zA-Z0-9_-]+\.(?:png|jpg|jpeg|webp))$/);
-      if (isReadMethod && avatarMatch?.[1]) {
-        const avatarPath = path.join(
-          this.deps.config.server.workspace_root,
-          "avatars",
-          avatarMatch[1],
-        );
-        const asset = this.loadCachedFileAsset(`avatar:${avatarMatch[1]}`, avatarPath);
-        if (asset) {
-          this.sendStaticAsset(req, res, asset, "public, max-age=86400", method === "HEAD");
-          return;
-        }
-        res.writeHead(404, this.baseSecurityHeaders(false));
-        res.end();
-        return;
-      }
-
-      // Real-time Dashboard state push via SSE (Server-Sent Events)
-      if (method === "GET" && routePath === "/api/dashboard/events") {
-        res.writeHead(200, {
-          ...this.baseSecurityHeaders(false),
-          "content-type": "text/event-stream; charset=utf-8",
-          "cache-control": "no-cache, no-transform",
-          connection: "keep-alive",
-          "x-accel-buffering": "no",
-        });
-        const initialFp = this.deps.store.getDashboardStateFingerprint();
-        res.write(`event: connected\ndata: ${JSON.stringify({ fp: initialFp, ts: Date.now() })}\n\n`);
-        this.sseClients.add(res);
-        this.ensureSseTimers();
-
-        const cleanup = () => {
-          this.sseClients.delete(res);
-          this.maybeStopSseTimers();
-        };
-        res.on("close", cleanup);
-        res.on("error", cleanup);
-        return;
-      }
-
-      // Healthz
-      if (isReadMethod && routePath === "/healthz") {
-        const mem = process.memoryUsage();
-        const rt = this.readWorkerTelemetry();
-        this.sendJson(res, 200, {
-          ok: true,
-          mode: rt.mode,
-          workerOnline: rt.workerOnline,
-          workerUpdatedAt: rt.workerUpdatedAt,
-          uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
-          memory: {
-            rssMb: Math.round((mem.rss / 1024 / 1024) * 10) / 10,
-            heapUsedMb: Math.round((mem.heapUsed / 1024 / 1024) * 10) / 10,
-            workerRssMb: rt.mode === "web" ? rt.telemetry.memory.rssMb : undefined,
-            limitMb: this.deps.config.server.memory_limit_mb,
-          },
-          concurrency: rt.telemetry.concurrency,
-          bots: rt.telemetry.bots,
-          agents: rt.telemetry.agents.map((a) => ({
-            id: a.id,
-            role: a.role,
-            displayName: a.displayName,
-            status: a.status,
-            harness: a.harness,
-            activeSessionCount: a.activeSessionCount,
-            totalRuns: a.totalRuns,
-            failedRuns: a.failedRuns,
-          })),
-        });
-        return;
-      }
-
-      // GET /api/intents (live hot-reloaded intent whitelist & doc-style prompts)
-      if (method === "GET" && routePath === "/api/intents") {
-        const cfg = this.deps.intentCatalog?.getConfig();
-        this.sendJson(res, 200, {
-          configPath: cfg?.configPath ?? null,
-          loadedAt: cfg?.loadedAt ?? null,
-          defaultIntent: cfg?.defaultIntent ?? null,
-          count: cfg?.intents.length ?? 0,
-          intents: cfg?.intents ?? [],
-        });
-        return;
-      }
-
-      // GET /api/agents (read-only AgentRegistry snapshots)
-      if (method === "GET" && routePath === "/api/agents") {
-        const rt = this.readWorkerTelemetry();
-        this.sendJson(res, 200, {
-          count: rt.telemetry.agents.length,
-          defaultHarness: rt.telemetry.defaultHarness,
-          workerOnline: rt.workerOnline,
-          agents: rt.telemetry.agents,
-        });
-        return;
-      }
-
-      // POST /api/agents/:id/abort (abort specific sessionId or all sessions for agent)
-      const agentAbortMatch = routePath.match(/^\/api\/agents\/([^/]+)\/abort$/);
-      if (method === "POST" && agentAbortMatch) {
-        if (!this.authorizeControlPlane(req, res, true)) return;
-        const agentId = decodeURIComponent(agentAbortMatch[1] ?? "");
-        const body = await readJsonBody(req).catch((): Record<string, unknown> => ({}));
-        const rawSessionId = body.sessionId ?? urlObj.searchParams.get("sessionId");
-        const sessionId =
-          typeof rawSessionId === "string" && rawSessionId.trim().length > 0
-            ? rawSessionId.trim()
-            : undefined;
-        const reason =
-          typeof body.reason === "string" && body.reason.trim().length > 0
-            ? body.reason.trim()
-            : undefined;
-
-        if (!this.deps.agentRegistry) {
-          const out = await this.dispatchToWorker("agent_abort", agentId, {
-            agentId,
-            sessionId,
-            reason,
-          });
-          if (!out.ok) {
-            this.sendJson(res, out.statusCode, { ok: false, error: out.error });
-            return;
-          }
-          this.sendJson(res, out.statusCode, out.body);
-          return;
-        }
-
-        const abortRes = this.deps.agentRegistry.abort(agentId, sessionId, reason);
-        if (!abortRes.found) {
-          this.sendJson(res, 404, {
-            ok: false,
-            error: `Agent not found: ${agentId}`,
-          });
-          return;
-        }
-        if (sessionId && !abortRes.aborted) {
-          this.sendJson(res, 404, {
-            ok: false,
-            agentId: abortRes.agentId,
-            role: abortRes.role,
-            aborted: false,
-            abortedSessionIds: [],
-            error: `Active session not found on agent ${abortRes.agentId}: ${sessionId}`,
-          });
-          return;
-        }
-        this.sendJson(res, 200, {
-          ok: true,
-          agentId: abortRes.agentId,
-          role: abortRes.role,
-          aborted: abortRes.aborted,
-          abortedSessionIds: abortRes.abortedSessionIds,
-          agent: this.deps.agentRegistry.getSnapshot(agentId),
-        });
-        return;
-      }
-
-      // GET /api/agents/:id (single agent read-only snapshot)
-      const agentGetMatch = routePath.match(/^\/api\/agents\/([^/]+)$/);
-      if (method === "GET" && agentGetMatch) {
-        const agentId = decodeURIComponent(agentGetMatch[1] ?? "");
-        const rt = this.readWorkerTelemetry();
-        const snapshot = rt.telemetry.agents.find(
-          (a) => a.id === agentId || a.role === agentId,
-        );
-        if (!snapshot) {
-          this.sendJson(res, 404, { error: `Agent not found: ${agentId}` });
-          return;
-        }
-        this.sendJson(res, 200, { agent: snapshot });
-        return;
-      }
-
-      // GET /api/skills
-      if (method === "GET" && routePath === "/api/skills") {
-        const force = urlObj.searchParams.get("reload") === "1";
-        const skills = this.deps.skillCatalog.listSkills(force);
-        this.sendJson(res, 200, {
-          count: skills.length,
-          defaultDocSkills: this.deps.config.skills.default_doc_skills,
-          skills,
-        });
-        return;
-      }
-
-      // GET /api/users (configured RBAC roles, users & live quota usage)
-      if (method === "GET" && routePath === "/api/users") {
-        const dayStart = new Date();
-        dayStart.setHours(0, 0, 0, 0);
-        const monthStart = new Date();
-        monthStart.setDate(1);
-        monthStart.setHours(0, 0, 0, 0);
-
-        const snap = this.deps.userDirectory?.getSnapshot();
-        const dbUsers = new Map(this.deps.store.listUsers().map((u) => [u.id, u]));
-        const users = (snap?.users ?? []).map((u) => {
-          const dbRow = dbUsers.get(u.id);
-          return {
-            id: u.id,
-            unionId: u.unionId,
-            openId: u.openId,
-            displayName: dbRow?.display_name || u.displayName,
-            avatarUrl: dbRow?.avatar_url ?? u.avatarUrl ?? null,
-            role: u.role,
-            status: u.status,
-            isExternal: u.isExternal,
-            workerDeliveryMode: u.workerDeliveryMode,
-            permissions: u.permissions,
-            quota: u.quota,
-            usage: {
-              dailyRuns: this.deps.store.countUserRunsSince(u.id, dayStart.toISOString()),
-              monthlyRuns: this.deps.store.countUserRunsSince(u.id, monthStart.toISOString()),
-              activeRuns: this.deps.store.countUserActiveRuns(u.id),
-              monthlyTokens: this.deps.store.sumUserTokensSince(u.id, monthStart.toISOString()),
-            },
-          };
-        });
-        this.sendJson(res, 200, {
-          externalIntakeChats: snap?.externalIntakeChats ?? [],
-          roles: snap?.roles ?? {},
-          count: users.length,
-          users,
-        });
-        return;
-      }
-
-      // GET /api/dashboard/projects (versioned pre-compressed cache + ETag/304)
-      if (method === "GET" && routePath === "/api/dashboard/projects") {
-        const entry = this.getOrBuildProjectsApiEntry(urlObj);
-        this.sendCompressedEntry(req, res, entry, "application/json; charset=utf-8", {
-          cacheControl: "no-cache",
-        });
-        return;
-      }
-
-      // GET /api/dashboard/metrics/summary (cross-task global & filtered execution timing aggregation)
-      if (method === "GET" && routePath === "/api/dashboard/metrics/summary") {
-        if (!this.deps.metricsStore) {
-          this.sendJson(res, 200, { metricsSummary: null });
-          return;
-        }
-        const daysRaw = urlObj.searchParams.get("days");
-        const days = daysRaw ? Number(daysRaw) : undefined;
-        const stage = urlObj.searchParams.get("stage") || undefined;
-        const dateParam = urlObj.searchParams.get("date") || undefined;
-        const qParam = urlObj.searchParams.get("q") || undefined;
-        const statusParam = urlObj.searchParams.get("status") || undefined;
-        const requesterParam = urlObj.searchParams.get("requester") || undefined;
-        const hasTaskFilter = Boolean(
-          dateParam || (Number.isFinite(days) && days) || qParam || statusParam || requesterParam,
-        );
-        const ver = `${this.deps.metricsStore.getVersionKey()}|${hasTaskFilter ? this.deps.store.getDashboardStateFingerprint() : "all"}`;
-        const cacheKey = `msum:${urlObj.search}`;
-        const hit = this.responseCache.get(cacheKey);
-        if (hit && hit.version === ver) {
-          this.sendCompressedEntry(req, res, hit.entry, "application/json; charset=utf-8", {
-            cacheControl: "no-cache",
-          });
-          return;
-        }
-        const runIds = hasTaskFilter
-          ? this.deps.store
-              .listWorkflowRuns({
-                date: dateParam,
-                days: Number.isFinite(days) ? days : undefined,
-                q: qParam,
-                status: statusParam,
-                requesterUserId: requesterParam,
-              })
-              .map((r) => r.run_id)
-          : undefined;
-        const summary = this.deps.metricsStore.getGlobalMetricsSummary({
-          runIds,
-          stage,
-        });
-        const entry = buildCompressedEntry(JSON.stringify({ ok: true, metricsSummary: summary }));
-        if (this.responseCache.size >= 64) this.responseCache.clear();
-        this.responseCache.set(cacheKey, { version: ver, entry });
-        this.sendCompressedEntry(req, res, entry, "application/json; charset=utf-8", {
-          cacheControl: "no-cache",
-        });
-        return;
-      }
-
-      // GET /api/dashboard/projects/:runId/metrics (single-task timing & tool breakdown)
-      const projMetricsMatch = routePath.match(
-        /^\/api\/dashboard\/projects\/([^/]+)\/metrics$/,
-      );
-      if (method === "GET" && projMetricsMatch) {
-        const runId = decodeURIComponent(projMetricsMatch[1] ?? "");
-        const run = this.deps.store.getWorkflowRun(runId);
-        if (!run) {
-          this.sendJson(res, 404, { ok: false, error: `Project not found: ${runId}` });
-          return;
-        }
-        if (!this.deps.metricsStore) {
-          this.sendJson(res, 200, { ok: true, metrics: null });
-          return;
-        }
-        const ver = this.deps.metricsStore.getVersionKey();
-        const cacheKey = `rmet:${runId}`;
-        const hit = this.responseCache.get(cacheKey);
-        if (hit && hit.version === ver) {
-          this.sendCompressedEntry(req, res, hit.entry, "application/json; charset=utf-8", {
-            cacheControl: "no-cache",
-          });
-          return;
-        }
-        const metrics = this.deps.metricsStore.getRunMetrics(runId);
-        const entry = buildCompressedEntry(JSON.stringify({ ok: true, metrics }));
-        if (this.responseCache.size >= 64) this.responseCache.clear();
-        this.responseCache.set(cacheKey, { version: ver, entry });
-        this.sendCompressedEntry(req, res, entry, "application/json; charset=utf-8", {
-          cacheControl: "no-cache",
-        });
-        return;
-      }
-
-      // POST /api/dashboard/projects/:runId/open-feishu (uses lark-cli to locate thread/group AppLink)
-      const openFeishuMatch = routePath.match(
-        /^\/api\/dashboard\/projects\/([^/]+)\/open-feishu$/,
-      );
-      if (method === "POST" && openFeishuMatch) {
-        const runId = decodeURIComponent(openFeishuMatch[1] ?? "");
-        const body = await readJsonBody(req);
-        const target = body.target === "group" ? "group" : "thread";
-        let resolved: { ok: boolean; url: string; source: string; diagnostic?: string };
-        if (this.deps.feishuChannel) {
-          resolved = await this.deps.feishuChannel.resolveFeishuDeepLink(runId, target);
-        } else {
-          const run = this.deps.store.getWorkflowRun(runId);
-          if (!run) {
-            resolved = { ok: false, url: "", source: "fallback", diagnostic: `Run not found: ${runId}` };
-          } else if (this.deps.larkCli) {
-            resolved = await this.deps.larkCli.resolveFeishuAppLink({
-              target,
-              chatId: target === "group" ? run.worker_chat_id : run.thread_a_chat_id,
-              rootMessageId: target === "thread" ? run.thread_a_root_msg_id : null,
-              cwd: run.workspace_dir || this.deps.config.server.workspace_root,
-            });
-          } else {
-            const chatId = target === "group" ? run.worker_chat_id : run.thread_a_chat_id;
-            resolved = chatId
-              ? {
-                  ok: true,
-                  url: `https://applink.feishu.cn/client/chat/open?openChatId=${encodeURIComponent(chatId)}`,
-                  source: "fallback",
-                }
-              : { ok: false, url: "", source: "fallback", diagnostic: "missing chatId" };
-          }
-        }
-        if (!resolved.ok || !resolved.url) {
-          this.sendJson(res, 404, {
-            ok: false,
-            error: resolved.diagnostic || `无法定位 ${runId} 的飞书会话`,
-          });
-          return;
-        }
-        this.sendJson(res, 200, resolved);
-        return;
-      }
-
-      // POST /api/dashboard/projects/:runId/decision
-      const decisionMatch = routePath.match(/^\/api\/dashboard\/projects\/([^/]+)\/decision$/);
-      if (method === "POST" && decisionMatch) {
-        if (!this.authorizeControlPlane(req, res, false)) return;
-        const runId = decodeURIComponent(decisionMatch[1] ?? "");
-        const body = await readJsonBody(req);
-        const decision = String(body.decision || "");
-        const allowedDecisions: StageDecisionKind[] = [
-          "approve",
-          "rework",
-          "fail",
-          "override_approve",
-          "reopen",
-          "start_dev",
-        ];
-        if (!allowedDecisions.includes(decision as StageDecisionKind)) {
-          this.sendJson(res, 400, {
-            error: `decision must be one of ${allowedDecisions.join("|")}`,
-          });
-          return;
-        }
-        const decisionPayload = {
-          runId,
-          decision: decision as StageDecisionKind,
-          feedback: body.feedback ? String(body.feedback) : undefined,
-          repoUrl: body.repoUrl ? String(body.repoUrl) : undefined,
-          decidedBy: String(body.decidedBy || "dashboard_owner"),
-        };
-
-        if (!this.deps.feishuChannel) {
-          const out = await this.dispatchToWorker(
-            "stage_decision",
-            runId,
-            decisionPayload,
-          );
-          if (!out.ok) {
-            this.sendJson(res, out.statusCode, { ok: false, error: out.error });
-            return;
-          }
-          this.notifyDashboardChanged();
-          this.sendJson(res, out.statusCode, out.body);
-          return;
-        }
-
-        const updated = await this.deps.feishuChannel.applyStageDecision({
-          ...decisionPayload,
-          triggerSource: "dashboard",
-        });
-        if (!updated) {
-          this.sendJson(res, 404, { error: `Run not found: ${runId}` });
-          return;
-        }
-        this.notifyDashboardChanged();
-        this.sendJson(res, 200, { ok: true, project: mapRunToDashboardDTO(updated) });
-        return;
-      }
-
-      // POST /api/chat
-      if (method === "POST" && routePath === "/api/chat") {
-        if (!this.authorizeControlPlane(req, res, true)) return;
-        const body = await readJsonBody(req);
-        const role = String(body.role || "commander");
-        const message = String(body.message || "").trim();
-        if (!message) {
-          this.sendJson(res, 400, { error: "message is required" });
-          return;
-        }
-        let confinedWorkspace = this.deps.config.server.workspace_root;
-        if (typeof body.workspaceDir === "string" && body.workspaceDir.trim()) {
-          try {
-            confinedWorkspace = resolveInsideWorkspace(
-              this.deps.config.server.workspace_root,
-              body.workspaceDir.trim(),
-            );
-          } catch (err) {
-            this.sendJson(res, 403, {
-              ok: false,
-              error: err instanceof Error ? err.message : "workspaceDir outside allowed root",
-            });
-            return;
-          }
-        }
-        if (!this.deps.agentRegistry) {
-          const out = await this.dispatchToWorker(
-            "chat",
-            role,
-            {
-              role,
-              message,
-              sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
-              systemPrompt: typeof body.systemPrompt === "string" ? body.systemPrompt : undefined,
-              workspaceDir: confinedWorkspace,
-            },
-            120_000,
-          );
-          if (!out.ok) {
-            this.sendJson(res, out.statusCode, { ok: false, error: out.error });
-            return;
-          }
-          this.sendJson(res, out.statusCode, out.body);
-          return;
-        }
-
-        const agent = this.deps.agentRegistry.get(role);
-        if (!agent) {
-          this.sendJson(res, 404, { error: `Agent not found: ${role}` });
-          return;
-        }
-        const result = await agent.run({
-          label: "http-chat",
-          sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
-          systemPrompt: String(
-            body.systemPrompt ||
-              `You are ${agent.displayName}. Reply concisely.`,
-          ),
-          messages: [{ role: "user", content: message }],
-          workspaceDir: confinedWorkspace,
-        });
-        this.sendJson(res, 200, { ok: true, result });
-        return;
-      }
-
-      // GET /api/workflows & POST /api/workflows
-      if (method === "GET" && routePath === "/api/workflows") {
-        this.sendJson(res, 200, { workflows: this.deps.store.listWorkflowRuns() });
-        return;
-      }
-      if (method === "POST" && routePath === "/api/workflows") {
-        if (!this.authorizeControlPlane(req, res, true)) return;
-        const body = await readJsonBody(req);
-        const prompt = String(body.prompt || "").trim();
-        if (!prompt) {
-          this.sendJson(res, 400, { error: "prompt is required" });
-          return;
-        }
-        const kind = (body.kind || "research") as WorkflowKind;
-        if (!this.deps.feishuChannel) {
-          const out = await this.dispatchToWorker("create_workflow", null, {
-            prompt,
-            projectName: body.projectName ? String(body.projectName) : undefined,
-            kind,
-            repoUrl: body.repoUrl ? String(body.repoUrl) : null,
-            autoStart: body.autoStart !== false,
-          });
-          if (!out.ok) {
-            this.sendJson(res, out.statusCode, { ok: false, error: out.error });
-            return;
-          }
-          this.notifyDashboardChanged();
-          this.sendJson(res, out.statusCode, out.body);
-          return;
-        }
-        const explicitProjectName = body.projectName
-          ? String(body.projectName).trim()
-          : await this.deps.feishuChannel.summarizeProjectTitle(prompt);
-        const run = this.deps.feishuChannel.createRunAndBindThread({
-          prompt,
-          projectName: explicitProjectName,
-          kind,
-          repoUrl: body.repoUrl ? String(body.repoUrl) : null,
-        });
-        this.notifyDashboardChanged();
-        if (body.autoStart !== false) {
-          void this.deps.feishuChannel.launchDispatchedRun(run.run_id);
-        }
-        this.sendJson(res, 201, { ok: true, workflow: run });
-        return;
-      }
-
-      // GET /api/workflows/:runId/transitions
-      const wfTransMatch = routePath.match(/^\/api\/workflows\/([^/]+)\/transitions$/);
-      if (method === "GET" && wfTransMatch) {
-        const runId = decodeURIComponent(wfTransMatch[1] ?? "");
-        this.sendJson(res, 200, {
-          runId,
-          transitions: this.deps.store.listStatusTransitions(runId, 200),
-        });
-        return;
-      }
-
-      // GET /api/workflows/:runId
-      const wfMatch = routePath.match(/^\/api\/workflows\/([^/]+)$/);
-      if (method === "GET" && wfMatch) {
-        const runId = decodeURIComponent(wfMatch[1] ?? "");
-        const run = this.deps.store.getWorkflowRun(runId);
-        if (!run) {
-          this.sendJson(res, 404, { error: `Workflow not found: ${runId}` });
-          return;
-        }
-        this.sendJson(res, 200, {
-          workflow: run,
-          arbitrations: this.deps.store
-            .listArbitrations()
-            .filter((a) => a.run_id === runId),
-          reviews: this.deps.store.listStageReviews(runId),
-          transitions: this.deps.store.listStatusTransitions(runId, 200),
-        });
-        return;
-      }
-
-      // GET /api/arbitrations & POST /api/arbitrations/:id/resolve
-      if (method === "GET" && routePath === "/api/arbitrations") {
-        const status = urlObj.searchParams.get("status") as
-          | "pending"
-          | "resolved"
-          | "cancelled"
-          | null;
-        this.sendJson(res, 200, {
-          arbitrations: this.deps.store.listArbitrations(status || undefined),
-        });
-        return;
-      }
-      const arbMatch = routePath.match(/^\/api\/arbitrations\/([^/]+)\/resolve$/);
-      if (method === "POST" && arbMatch) {
-        if (!this.authorizeControlPlane(req, res, true)) return;
-        const arbId = decodeURIComponent(arbMatch[1] ?? "");
-        const body = await readJsonBody(req);
-        const decision = String(body.decision || "").trim();
-        if (!decision) {
-          this.sendJson(res, 400, { error: "decision is required" });
-          return;
-        }
-        if (!this.deps.feishuChannel) {
-          const out = await this.dispatchToWorker("resolve_arbitration", arbId, {
-            arbId,
-            decision,
-            decidedBy: String(body.decidedBy || "http_api"),
-          });
-          if (!out.ok) {
-            this.sendJson(res, out.statusCode, { ok: false, error: out.error });
-            return;
-          }
-          this.notifyDashboardChanged();
-          this.sendJson(res, out.statusCode, out.body);
-          return;
-        }
-        const out = await this.deps.feishuChannel.resolveArbitration(
-          arbId,
-          decision,
-          String(body.decidedBy || "http_api"),
-          { triggerSource: "dashboard" },
-        );
-        if (!out.ok) {
-          this.sendJson(res, 404, { error: `Pending arbitration not found: ${arbId}` });
-          return;
-        }
-        this.notifyDashboardChanged();
-        this.sendJson(res, 200, out);
-        return;
-      }
-
-      // GET /api/feishu/comment-edits
-      if (method === "GET" && routePath === "/api/feishu/comment-edits") {
-        this.sendJson(res, 200, {
-          tasks: this.deps.store.listAllCommentEdits(100),
-        });
-        return;
-      }
-
-      // POST /api/feishu/documents/:fileToken/apply-comments
-      const docApplyMatch = routePath.match(
-        /^\/api\/feishu\/documents\/([^/]+)\/apply-comments$/,
-      );
-      if (method === "POST" && docApplyMatch) {
-        if (!this.authorizeControlPlane(req, res, true)) return;
-        const fileToken = decodeURIComponent(docApplyMatch[1] ?? "");
-        const body = await readJsonBody(req).catch((): Record<string, unknown> => ({}));
-        if (body.commentText) {
-          const binding = this.deps.store.getDocumentBinding(fileToken);
-          if (binding) {
-            this.deps.store.enqueueCommentEditTask({
-              id: `ce_manual_${Date.now()}`,
-              file_token: fileToken,
-              run_id: binding.run_id,
-              author_role: binding.author_role,
-              comment_id: String(body.commentId || `manual_${Date.now()}`),
-              comment_text: String(body.commentText),
-              requester_open_id: this.deps.config.feishu.owner_open_id,
-            });
-          }
-        }
-        if (!this.deps.commentService) {
-          const out = await this.dispatchToWorker(
-            "apply_comments",
-            fileToken,
-            { fileToken },
-            30_000,
-          );
-          if (!out.ok) {
-            this.sendJson(res, out.statusCode, { ok: false, error: out.error });
-            return;
-          }
-          this.sendJson(res, out.statusCode, out.body);
-          return;
-        }
-        const result = await this.deps.commentService.drainDocumentQueue(fileToken);
-        this.sendJson(res, 200, { ok: true, ...result });
-        return;
-      }
-
-      // GET /api/outbox
-      if (method === "GET" && routePath === "/api/outbox") {
-        this.sendJson(res, 200, { messages: this.deps.store.listOutbox(100) });
-        return;
-      }
-
-      // POST /api/feishu/replay
-      if (method === "POST" && routePath === "/api/feishu/replay") {
-        const allowReplay =
-          this.deps.config.server.allow_replay ?? process.env.NODE_ENV !== "production";
-        if (!allowReplay) {
-          this.sendJson(res, 403, {
-            ok: false,
-            error: "Forbidden: /api/feishu/replay is disabled in production",
-          });
-          return;
-        }
-        if (!this.authorizeControlPlane(req, res, true)) return;
-        const body = await readJsonBody(req);
-        const evt: FeishuInboundEvent = {
-          eventId: String(body.eventId || `replay_${Date.now()}`),
-          botRole: (body.botRole || "commander") as RoleName,
-          chatId: String(body.chatId || "oc_replay"),
-          messageId: String(body.messageId || `om_replay_${Date.now()}`),
-          rootId: body.rootId ? String(body.rootId) : null,
-          parentId: body.parentId ? String(body.parentId) : null,
-          senderOpenId: String(
-            body.senderOpenId || this.deps.config.feishu.owner_open_id,
-          ),
-          text: String(body.text || ""),
-          raw: body,
-        };
-        if (!this.deps.feishuChannel) {
-          const out = await this.dispatchToWorker(
-            "feishu_replay",
-            evt.eventId,
-            evt as unknown as Record<string, unknown>,
-            30_000,
-          );
-          if (!out.ok) {
-            this.sendJson(res, out.statusCode, { ok: false, error: out.error });
-            return;
-          }
-          this.sendJson(res, out.statusCode, out.body);
-          return;
-        }
-        const out = await this.deps.feishuChannel.handleInboundEvent(evt);
-        this.sendJson(res, 200, out);
-        return;
-      }
+      if (this.handleStaticAndSseRoutes(ctx)) return;
+      if (this.handleMetaRoutes(ctx)) return;
+      if (await this.handleAgentRoutes(ctx)) return;
+      if (await this.handleDashboardRoutes(ctx)) return;
+      if (await this.handleWorkflowAndFeishuRoutes(ctx)) return;
 
       this.sendJson(res, 404, { error: `Not Found: ${method} ${routePath}` });
     } catch (err) {
@@ -1511,6 +821,754 @@ export class SuperAgentHttpServer {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+
+  private handleStaticAndSseRoutes(ctx: HttpRequestContext): boolean {
+    const { req, res, method, isReadMethod, urlObj, routePath, matchedBase } = ctx;
+
+    // Static assets with in-memory RAM cache, ETag/304 & graceful built-in SVG fallback
+    if (isReadMethod && (routePath === "/assets/banner.png" || routePath === "/assets/favicon.png")) {
+      this.serveAssetWithFallback(routePath, req, res, urlObj.searchParams.has("v"), method === "HEAD");
+      return true;
+    }
+
+    // Dashboard HTML (SSR-hydrated with pre-compressed Brotli/Gzip + ETag cache)
+    if (isReadMethod && (routePath === "/" || routePath === "/dashboard")) {
+      const bp = matchedBase || this.detectHeaderBase(req);
+      const entry = this.getOrBuildDashboardHtmlEntry(bp, urlObj);
+      this.sendCompressedEntry(req, res, entry, "text/html; charset=utf-8", {
+        isHtml: true,
+        cacheControl: "no-cache",
+        isHead: method === "HEAD",
+      });
+      return true;
+    }
+
+    // Cached User Avatar Static Route (/assets/avatars/<safe-file>)
+    const avatarMatch = routePath.match(/^\/assets\/avatars\/([a-zA-Z0-9_-]+\.(?:png|jpg|jpeg|webp))$/);
+    if (isReadMethod && avatarMatch?.[1]) {
+      const avatarPath = path.join(
+        this.deps.config.server.workspace_root,
+        "avatars",
+        avatarMatch[1],
+      );
+      const asset = this.loadCachedFileAsset(`avatar:${avatarMatch[1]}`, avatarPath);
+      if (asset) {
+        this.sendStaticAsset(req, res, asset, "public, max-age=86400", method === "HEAD");
+        return true;
+      }
+      res.writeHead(404, this.baseSecurityHeaders(false));
+      res.end();
+      return true;
+    }
+
+    // Real-time Dashboard state push via SSE (Server-Sent Events)
+    if (method === "GET" && routePath === "/api/dashboard/events") {
+      res.writeHead(200, {
+        ...this.baseSecurityHeaders(false),
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+        "x-accel-buffering": "no",
+      });
+      const initialFp = this.deps.store.getDashboardStateFingerprint();
+      res.write(`event: connected\ndata: ${JSON.stringify({ fp: initialFp, ts: Date.now() })}\n\n`);
+      this.sseClients.add(res);
+      this.ensureSseTimers();
+
+      const cleanup = () => {
+        this.sseClients.delete(res);
+        this.maybeStopSseTimers();
+      };
+      res.on("close", cleanup);
+      res.on("error", cleanup);
+      return true;
+    }
+
+    return false;
+  }
+
+  private handleMetaRoutes(ctx: HttpRequestContext): boolean {
+    const { res, method, isReadMethod, urlObj, routePath } = ctx;
+
+    if (isReadMethod && routePath === "/healthz") {
+      const mem = process.memoryUsage();
+      const rt = this.readWorkerTelemetry();
+      this.sendJson(res, 200, {
+        ok: true,
+        mode: rt.mode,
+        workerOnline: rt.workerOnline,
+        workerUpdatedAt: rt.workerUpdatedAt,
+        uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
+        memory: {
+          rssMb: Math.round((mem.rss / 1024 / 1024) * 10) / 10,
+          heapUsedMb: Math.round((mem.heapUsed / 1024 / 1024) * 10) / 10,
+          workerRssMb: rt.mode === "web" ? rt.telemetry.memory.rssMb : undefined,
+          limitMb: this.deps.config.server.memory_limit_mb,
+        },
+        concurrency: rt.telemetry.concurrency,
+        bots: rt.telemetry.bots,
+        agents: rt.telemetry.agents.map((a) => ({
+          id: a.id,
+          role: a.role,
+          displayName: a.displayName,
+          status: a.status,
+          harness: a.harness,
+          activeSessionCount: a.activeSessionCount,
+          totalRuns: a.totalRuns,
+          failedRuns: a.failedRuns,
+        })),
+      });
+      return true;
+    }
+
+    if (method === "GET" && routePath === "/api/intents") {
+      const cfg = this.deps.intentCatalog?.getConfig();
+      this.sendJson(res, 200, {
+        configPath: cfg?.configPath ?? null,
+        loadedAt: cfg?.loadedAt ?? null,
+        defaultIntent: cfg?.defaultIntent ?? null,
+        count: cfg?.intents.length ?? 0,
+        intents: cfg?.intents ?? [],
+      });
+      return true;
+    }
+
+    if (method === "GET" && routePath === "/api/skills") {
+      const force = urlObj.searchParams.get("reload") === "1";
+      const skills = this.deps.skillCatalog.listSkills(force);
+      this.sendJson(res, 200, {
+        count: skills.length,
+        defaultDocSkills: this.deps.config.skills.default_doc_skills,
+        skills,
+      });
+      return true;
+    }
+
+    if (method === "GET" && routePath === "/api/users") {
+      this.sendUsersSnapshot(res);
+      return true;
+    }
+
+    if (method === "GET" && routePath === "/api/outbox") {
+      this.sendJson(res, 200, { messages: this.deps.store.listOutbox(100) });
+      return true;
+    }
+
+    return false;
+  }
+
+  private sendUsersSnapshot(res: http.ServerResponse): void {
+    const dayStart = new Date();
+    dayStart.setHours(0, 0, 0, 0);
+    const monthStart = new Date();
+    monthStart.setDate(1);
+    monthStart.setHours(0, 0, 0, 0);
+
+    const snap = this.deps.userDirectory?.getSnapshot();
+    const dbUsers = new Map(this.deps.store.listUsers().map((u) => [u.id, u]));
+    const users = (snap?.users ?? []).map((u) => {
+      const dbRow = dbUsers.get(u.id);
+      return {
+        id: u.id,
+        unionId: u.unionId,
+        openId: u.openId,
+        displayName: dbRow?.display_name || u.displayName,
+        avatarUrl: dbRow?.avatar_url ?? u.avatarUrl ?? null,
+        role: u.role,
+        status: u.status,
+        isExternal: u.isExternal,
+        workerDeliveryMode: u.workerDeliveryMode,
+        permissions: u.permissions,
+        quota: u.quota,
+        usage: {
+          dailyRuns: this.deps.store.countUserRunsSince(u.id, dayStart.toISOString()),
+          monthlyRuns: this.deps.store.countUserRunsSince(u.id, monthStart.toISOString()),
+          activeRuns: this.deps.store.countUserActiveRuns(u.id),
+          monthlyTokens: this.deps.store.sumUserTokensSince(u.id, monthStart.toISOString()),
+        },
+      };
+    });
+    this.sendJson(res, 200, {
+      externalIntakeChats: snap?.externalIntakeChats ?? [],
+      roles: snap?.roles ?? {},
+      count: users.length,
+      users,
+    });
+  }
+
+  private async handleAgentRoutes(ctx: HttpRequestContext): Promise<boolean> {
+    const { req, res, method, urlObj, routePath } = ctx;
+
+    if (method === "GET" && routePath === "/api/agents") {
+      const rt = this.readWorkerTelemetry();
+      this.sendJson(res, 200, {
+        count: rt.telemetry.agents.length,
+        defaultHarness: rt.telemetry.defaultHarness,
+        workerOnline: rt.workerOnline,
+        agents: rt.telemetry.agents,
+      });
+      return true;
+    }
+
+    const agentAbortMatch = routePath.match(/^\/api\/agents\/([^/]+)\/abort$/);
+    if (method === "POST" && agentAbortMatch) {
+      await this.handleAgentAbort(ctx, decodeURIComponent(agentAbortMatch[1] ?? ""));
+      return true;
+    }
+
+    const agentGetMatch = routePath.match(/^\/api\/agents\/([^/]+)$/);
+    if (method === "GET" && agentGetMatch) {
+      const agentId = decodeURIComponent(agentGetMatch[1] ?? "");
+      const rt = this.readWorkerTelemetry();
+      const snapshot = rt.telemetry.agents.find((a) => a.id === agentId || a.role === agentId);
+      if (!snapshot) {
+        this.sendJson(res, 404, { error: `Agent not found: ${agentId}` });
+        return true;
+      }
+      this.sendJson(res, 200, { agent: snapshot });
+      return true;
+    }
+
+    if (method === "POST" && routePath === "/api/chat") {
+      await this.handleApiChat(req, res);
+      return true;
+    }
+
+    void urlObj;
+    return false;
+  }
+
+  private async handleAgentAbort(ctx: HttpRequestContext, agentId: string): Promise<void> {
+    const { req, res, urlObj } = ctx;
+    if (!this.authorizeControlPlane(req, res, true)) return;
+    const body = await readJsonBody(req).catch((): Record<string, unknown> => ({}));
+    const rawSessionId = body.sessionId ?? urlObj.searchParams.get("sessionId");
+    const sessionId =
+      typeof rawSessionId === "string" && rawSessionId.trim().length > 0
+        ? rawSessionId.trim()
+        : undefined;
+    const reason =
+      typeof body.reason === "string" && body.reason.trim().length > 0
+        ? body.reason.trim()
+        : undefined;
+
+    if (!this.deps.agentRegistry) {
+      const out = await this.dispatchToWorker("agent_abort", agentId, {
+        agentId,
+        sessionId,
+        reason,
+      });
+      this.sendWorkerDispatchResult(res, out);
+      return;
+    }
+
+    const abortRes = this.deps.agentRegistry.abort(agentId, sessionId, reason);
+    if (!abortRes.found) {
+      this.sendJson(res, 404, { ok: false, error: `Agent not found: ${agentId}` });
+      return;
+    }
+    if (sessionId && !abortRes.aborted) {
+      this.sendJson(res, 404, {
+        ok: false,
+        agentId: abortRes.agentId,
+        role: abortRes.role,
+        aborted: false,
+        abortedSessionIds: [],
+        error: `Active session not found on agent ${abortRes.agentId}: ${sessionId}`,
+      });
+      return;
+    }
+    this.sendJson(res, 200, {
+      ok: true,
+      agentId: abortRes.agentId,
+      role: abortRes.role,
+      aborted: abortRes.aborted,
+      abortedSessionIds: abortRes.abortedSessionIds,
+      agent: this.deps.agentRegistry.getSnapshot(agentId),
+    });
+  }
+
+  private async handleApiChat(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    if (!this.authorizeControlPlane(req, res, true)) return;
+    const body = await readJsonBody(req);
+    const role = String(body.role || "commander");
+    const message = String(body.message || "").trim();
+    if (!message) {
+      this.sendJson(res, 400, { error: "message is required" });
+      return;
+    }
+    let confinedWorkspace = this.deps.config.server.workspace_root;
+    if (typeof body.workspaceDir === "string" && body.workspaceDir.trim()) {
+      try {
+        confinedWorkspace = resolveInsideWorkspace(
+          this.deps.config.server.workspace_root,
+          body.workspaceDir.trim(),
+        );
+      } catch (err) {
+        this.sendJson(res, 403, {
+          ok: false,
+          error: err instanceof Error ? err.message : "workspaceDir outside allowed root",
+        });
+        return;
+      }
+    }
+    if (!this.deps.agentRegistry) {
+      const out = await this.dispatchToWorker(
+        "chat",
+        role,
+        {
+          role,
+          message,
+          sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
+          systemPrompt: typeof body.systemPrompt === "string" ? body.systemPrompt : undefined,
+          workspaceDir: confinedWorkspace,
+        },
+        120_000,
+      );
+      this.sendWorkerDispatchResult(res, out);
+      return;
+    }
+
+    const agent = this.deps.agentRegistry.get(role);
+    if (!agent) {
+      this.sendJson(res, 404, { error: `Agent not found: ${role}` });
+      return;
+    }
+    const result = await agent.run({
+      label: "http-chat",
+      sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
+      systemPrompt: String(body.systemPrompt || `You are ${agent.displayName}. Reply concisely.`),
+      messages: [{ role: "user", content: message }],
+      workspaceDir: confinedWorkspace,
+    });
+    this.sendJson(res, 200, { ok: true, result });
+  }
+
+  private async handleDashboardRoutes(ctx: HttpRequestContext): Promise<boolean> {
+    const { req, res, method, urlObj, routePath } = ctx;
+
+    if (method === "GET" && routePath === "/api/dashboard/projects") {
+      const entry = this.getOrBuildProjectsApiEntry(urlObj);
+      this.sendCompressedEntry(req, res, entry, "application/json; charset=utf-8", {
+        cacheControl: "no-cache",
+      });
+      return true;
+    }
+
+    if (method === "GET" && routePath === "/api/dashboard/metrics/summary") {
+      this.handleDashboardMetricsSummary(req, res, urlObj);
+      return true;
+    }
+
+    const projMetricsMatch = routePath.match(/^\/api\/dashboard\/projects\/([^/]+)\/metrics$/);
+    if (method === "GET" && projMetricsMatch) {
+      this.handleProjectMetrics(req, res, decodeURIComponent(projMetricsMatch[1] ?? ""));
+      return true;
+    }
+
+    const openFeishuMatch = routePath.match(/^\/api\/dashboard\/projects\/([^/]+)\/open-feishu$/);
+    if (method === "POST" && openFeishuMatch) {
+      await this.handleOpenFeishuDeepLink(req, res, decodeURIComponent(openFeishuMatch[1] ?? ""));
+      return true;
+    }
+
+    const decisionMatch = routePath.match(/^\/api\/dashboard\/projects\/([^/]+)\/decision$/);
+    if (method === "POST" && decisionMatch) {
+      await this.handleProjectDecision(req, res, decodeURIComponent(decisionMatch[1] ?? ""));
+      return true;
+    }
+
+    return false;
+  }
+
+  private handleDashboardMetricsSummary(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    urlObj: URL,
+  ): void {
+    if (!this.deps.metricsStore) {
+      this.sendJson(res, 200, { metricsSummary: null });
+      return;
+    }
+    const daysRaw = urlObj.searchParams.get("days");
+    const days = daysRaw ? Number(daysRaw) : undefined;
+    const stage = urlObj.searchParams.get("stage") || undefined;
+    const dateParam = urlObj.searchParams.get("date") || undefined;
+    const qParam = urlObj.searchParams.get("q") || undefined;
+    const statusParam = urlObj.searchParams.get("status") || undefined;
+    const requesterParam = urlObj.searchParams.get("requester") || undefined;
+    const hasTaskFilter = Boolean(
+      dateParam || (Number.isFinite(days) && days) || qParam || statusParam || requesterParam,
+    );
+    const ver = `${this.deps.metricsStore.getVersionKey()}|${hasTaskFilter ? this.deps.store.getDashboardStateFingerprint() : "all"}`;
+    const cacheKey = `msum:${urlObj.search}`;
+    const hit = this.responseCache.get(cacheKey);
+    if (hit && hit.version === ver) {
+      this.sendCompressedEntry(req, res, hit.entry, "application/json; charset=utf-8", {
+        cacheControl: "no-cache",
+      });
+      return;
+    }
+    const runIds = hasTaskFilter
+      ? this.deps.store
+          .listWorkflowRuns({
+            date: dateParam,
+            days: Number.isFinite(days) ? days : undefined,
+            q: qParam,
+            status: statusParam,
+            requesterUserId: requesterParam,
+          })
+          .map((r) => r.run_id)
+      : undefined;
+    const summary = this.deps.metricsStore.getGlobalMetricsSummary({ runIds, stage });
+    const entry = buildCompressedEntry(JSON.stringify({ ok: true, metricsSummary: summary }));
+    if (this.responseCache.size >= 64) this.responseCache.clear();
+    this.responseCache.set(cacheKey, { version: ver, entry });
+    this.sendCompressedEntry(req, res, entry, "application/json; charset=utf-8", {
+      cacheControl: "no-cache",
+    });
+  }
+
+  private handleProjectMetrics(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    runId: string,
+  ): void {
+    const run = this.deps.store.getWorkflowRun(runId);
+    if (!run) {
+      this.sendJson(res, 404, { ok: false, error: `Project not found: ${runId}` });
+      return;
+    }
+    if (!this.deps.metricsStore) {
+      this.sendJson(res, 200, { ok: true, metrics: null });
+      return;
+    }
+    const ver = this.deps.metricsStore.getVersionKey();
+    const cacheKey = `rmet:${runId}`;
+    const hit = this.responseCache.get(cacheKey);
+    if (hit && hit.version === ver) {
+      this.sendCompressedEntry(req, res, hit.entry, "application/json; charset=utf-8", {
+        cacheControl: "no-cache",
+      });
+      return;
+    }
+    const metrics = this.deps.metricsStore.getRunMetrics(runId);
+    const entry = buildCompressedEntry(JSON.stringify({ ok: true, metrics }));
+    if (this.responseCache.size >= 64) this.responseCache.clear();
+    this.responseCache.set(cacheKey, { version: ver, entry });
+    this.sendCompressedEntry(req, res, entry, "application/json; charset=utf-8", {
+      cacheControl: "no-cache",
+    });
+  }
+
+  private async handleOpenFeishuDeepLink(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    runId: string,
+  ): Promise<void> {
+    const body = await readJsonBody(req);
+    const target = body.target === "group" ? "group" : "thread";
+    const resolved = await this.resolveDeepLinkForRun(runId, target);
+    if (!resolved.ok || !resolved.url) {
+      this.sendJson(res, 404, {
+        ok: false,
+        error: resolved.diagnostic || `无法定位 ${runId} 的飞书会话`,
+      });
+      return;
+    }
+    this.sendJson(res, 200, resolved);
+  }
+
+  private async resolveDeepLinkForRun(
+    runId: string,
+    target: "group" | "thread",
+  ): Promise<{ ok: boolean; url: string; source: string; diagnostic?: string }> {
+    if (this.deps.feishuChannel) {
+      return this.deps.feishuChannel.resolveFeishuDeepLink(runId, target);
+    }
+    const run = this.deps.store.getWorkflowRun(runId);
+    if (!run) {
+      return { ok: false, url: "", source: "fallback", diagnostic: `Run not found: ${runId}` };
+    }
+    const chatId = target === "group" ? run.worker_chat_id : run.thread_a_chat_id;
+    if (this.deps.larkCli) {
+      return this.deps.larkCli.resolveFeishuAppLink({
+        target,
+        chatId,
+        rootMessageId: target === "thread" ? run.thread_a_root_msg_id : null,
+        cwd: run.workspace_dir || this.deps.config.server.workspace_root,
+      });
+    }
+    return chatId
+      ? {
+          ok: true,
+          url: `https://applink.feishu.cn/client/chat/open?openChatId=${encodeURIComponent(chatId)}`,
+          source: "fallback",
+        }
+      : { ok: false, url: "", source: "fallback", diagnostic: "missing chatId" };
+  }
+
+  private async handleProjectDecision(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    runId: string,
+  ): Promise<void> {
+    if (!this.authorizeControlPlane(req, res, false)) return;
+    const body = await readJsonBody(req);
+    const decision = String(body.decision || "");
+    const allowedDecisions: StageDecisionKind[] = [
+      "approve",
+      "rework",
+      "fail",
+      "override_approve",
+      "reopen",
+      "start_dev",
+    ];
+    if (!allowedDecisions.includes(decision as StageDecisionKind)) {
+      this.sendJson(res, 400, {
+        error: `decision must be one of ${allowedDecisions.join("|")}`,
+      });
+      return;
+    }
+    const decisionPayload = {
+      runId,
+      decision: decision as StageDecisionKind,
+      feedback: body.feedback ? String(body.feedback) : undefined,
+      repoUrl: body.repoUrl ? String(body.repoUrl) : undefined,
+      decidedBy: String(body.decidedBy || "dashboard_owner"),
+    };
+
+    if (!this.deps.feishuChannel) {
+      const out = await this.dispatchToWorker("stage_decision", runId, decisionPayload);
+      this.sendWorkerDispatchResult(res, out, true);
+      return;
+    }
+
+    const updated = await this.deps.feishuChannel.applyStageDecision({
+      ...decisionPayload,
+      triggerSource: "dashboard",
+    });
+    if (!updated) {
+      this.sendJson(res, 404, { error: `Run not found: ${runId}` });
+      return;
+    }
+    this.notifyDashboardChanged();
+    this.sendJson(res, 200, { ok: true, project: mapRunToDashboardDTO(updated) });
+  }
+
+  private async handleWorkflowAndFeishuRoutes(ctx: HttpRequestContext): Promise<boolean> {
+    const { req, res, method, urlObj, routePath } = ctx;
+
+    if (method === "GET" && routePath === "/api/workflows") {
+      this.sendJson(res, 200, { workflows: this.deps.store.listWorkflowRuns() });
+      return true;
+    }
+    if (method === "POST" && routePath === "/api/workflows") {
+      await this.handleCreateWorkflow(req, res);
+      return true;
+    }
+
+    const wfTransMatch = routePath.match(/^\/api\/workflows\/([^/]+)\/transitions$/);
+    if (method === "GET" && wfTransMatch) {
+      const runId = decodeURIComponent(wfTransMatch[1] ?? "");
+      this.sendJson(res, 200, {
+        runId,
+        transitions: this.deps.store.listStatusTransitions(runId, 200),
+      });
+      return true;
+    }
+
+    const wfMatch = routePath.match(/^\/api\/workflows\/([^/]+)$/);
+    if (method === "GET" && wfMatch) {
+      const runId = decodeURIComponent(wfMatch[1] ?? "");
+      const run = this.deps.store.getWorkflowRun(runId);
+      if (!run) {
+        this.sendJson(res, 404, { error: `Workflow not found: ${runId}` });
+        return true;
+      }
+      this.sendJson(res, 200, {
+        workflow: run,
+        arbitrations: this.deps.store.listArbitrations().filter((a) => a.run_id === runId),
+        reviews: this.deps.store.listStageReviews(runId),
+        transitions: this.deps.store.listStatusTransitions(runId, 200),
+      });
+      return true;
+    }
+
+    if (method === "GET" && routePath === "/api/arbitrations") {
+      const status = urlObj.searchParams.get("status") as "pending" | "resolved" | "cancelled" | null;
+      this.sendJson(res, 200, {
+        arbitrations: this.deps.store.listArbitrations(status || undefined),
+      });
+      return true;
+    }
+
+    const arbMatch = routePath.match(/^\/api\/arbitrations\/([^/]+)\/resolve$/);
+    if (method === "POST" && arbMatch) {
+      await this.handleResolveArbitration(req, res, decodeURIComponent(arbMatch[1] ?? ""));
+      return true;
+    }
+
+    if (method === "GET" && routePath === "/api/feishu/comment-edits") {
+      this.sendJson(res, 200, { tasks: this.deps.store.listAllCommentEdits(100) });
+      return true;
+    }
+
+    const docApplyMatch = routePath.match(/^\/api\/feishu\/documents\/([^/]+)\/apply-comments$/);
+    if (method === "POST" && docApplyMatch) {
+      await this.handleApplyDocComments(req, res, decodeURIComponent(docApplyMatch[1] ?? ""));
+      return true;
+    }
+
+    if (method === "POST" && routePath === "/api/feishu/replay") {
+      await this.handleFeishuReplay(req, res);
+      return true;
+    }
+
+    return false;
+  }
+
+  private async handleCreateWorkflow(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    if (!this.authorizeControlPlane(req, res, true)) return;
+    const body = await readJsonBody(req);
+    const prompt = String(body.prompt || "").trim();
+    if (!prompt) {
+      this.sendJson(res, 400, { error: "prompt is required" });
+      return;
+    }
+    const kind = (body.kind || "research") as WorkflowKind;
+    if (!this.deps.feishuChannel) {
+      const out = await this.dispatchToWorker("create_workflow", null, {
+        prompt,
+        projectName: body.projectName ? String(body.projectName) : undefined,
+        kind,
+        repoUrl: body.repoUrl ? String(body.repoUrl) : null,
+        autoStart: body.autoStart !== false,
+      });
+      this.sendWorkerDispatchResult(res, out, true);
+      return;
+    }
+    const explicitProjectName = body.projectName
+      ? String(body.projectName).trim()
+      : await this.deps.feishuChannel.summarizeProjectTitle(prompt);
+    const run = this.deps.feishuChannel.createRunAndBindThread({
+      prompt,
+      projectName: explicitProjectName,
+      kind,
+      repoUrl: body.repoUrl ? String(body.repoUrl) : null,
+    });
+    this.notifyDashboardChanged();
+    if (body.autoStart !== false) {
+      void this.deps.feishuChannel.launchDispatchedRun(run.run_id);
+    }
+    this.sendJson(res, 201, { ok: true, workflow: run });
+  }
+
+  private async handleResolveArbitration(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    arbId: string,
+  ): Promise<void> {
+    if (!this.authorizeControlPlane(req, res, true)) return;
+    const body = await readJsonBody(req);
+    const decision = String(body.decision || "").trim();
+    if (!decision) {
+      this.sendJson(res, 400, { error: "decision is required" });
+      return;
+    }
+    if (!this.deps.feishuChannel) {
+      const out = await this.dispatchToWorker("resolve_arbitration", arbId, {
+        arbId,
+        decision,
+        decidedBy: String(body.decidedBy || "http_api"),
+      });
+      this.sendWorkerDispatchResult(res, out, true);
+      return;
+    }
+    const out = await this.deps.feishuChannel.resolveArbitration(
+      arbId,
+      decision,
+      String(body.decidedBy || "http_api"),
+      { triggerSource: "dashboard" },
+    );
+    if (!out.ok) {
+      this.sendJson(res, 404, { error: `Pending arbitration not found: ${arbId}` });
+      return;
+    }
+    this.notifyDashboardChanged();
+    this.sendJson(res, 200, out);
+  }
+
+  private async handleApplyDocComments(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    fileToken: string,
+  ): Promise<void> {
+    if (!this.authorizeControlPlane(req, res, true)) return;
+    const body = await readJsonBody(req).catch((): Record<string, unknown> => ({}));
+    if (body.commentText) {
+      const binding = this.deps.store.getDocumentBinding(fileToken);
+      if (binding) {
+        this.deps.store.enqueueCommentEditTask({
+          id: `ce_manual_${Date.now()}`,
+          file_token: fileToken,
+          run_id: binding.run_id,
+          author_role: binding.author_role,
+          comment_id: String(body.commentId || `manual_${Date.now()}`),
+          comment_text: String(body.commentText),
+          requester_open_id: this.deps.config.feishu.owner_open_id,
+        });
+      }
+    }
+    if (!this.deps.commentService) {
+      const out = await this.dispatchToWorker("apply_comments", fileToken, { fileToken }, 30_000);
+      this.sendWorkerDispatchResult(res, out);
+      return;
+    }
+    const result = await this.deps.commentService.drainDocumentQueue(fileToken);
+    this.sendJson(res, 200, { ok: true, ...result });
+  }
+
+  private async handleFeishuReplay(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    const allowReplay =
+      this.deps.config.server.allow_replay ?? process.env.NODE_ENV !== "production";
+    if (!allowReplay) {
+      this.sendJson(res, 403, {
+        ok: false,
+        error: "Forbidden: /api/feishu/replay is disabled in production",
+      });
+      return;
+    }
+    if (!this.authorizeControlPlane(req, res, true)) return;
+    const body = await readJsonBody(req);
+    const evt: FeishuInboundEvent = {
+      eventId: String(body.eventId || `replay_${Date.now()}`),
+      botRole: (body.botRole || "commander") as RoleName,
+      chatId: String(body.chatId || "oc_replay"),
+      messageId: String(body.messageId || `om_replay_${Date.now()}`),
+      rootId: body.rootId ? String(body.rootId) : null,
+      parentId: body.parentId ? String(body.parentId) : null,
+      senderOpenId: String(body.senderOpenId || this.deps.config.feishu.owner_open_id),
+      text: String(body.text || ""),
+      raw: body,
+    };
+    if (!this.deps.feishuChannel) {
+      const out = await this.dispatchToWorker("feishu_replay", evt.eventId, evt, 30_000);
+      this.sendWorkerDispatchResult(res, out);
+      return;
+    }
+    const out = await this.deps.feishuChannel.handleInboundEvent(evt);
+    this.sendJson(res, 200, out);
   }
 
   private detectHeaderBase(req: http.IncomingMessage): string {

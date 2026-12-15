@@ -55,7 +55,11 @@ class StreamIdleTimeoutError extends Error {
 }
 
 export class DirectHttpLLMClient implements LLMClient {
-  constructor(private readonly fetchImpl: typeof fetch = globalThis.fetch) {}
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(fetchImpl: typeof fetch = globalThis.fetch) {
+    this.fetchImpl = fetchImpl;
+  }
 
   async completeTurn(req: LLMTurnRequest): Promise<LLMTurnOutcome> {
     if (!req.roleConfig.settings_file) {
@@ -91,6 +95,16 @@ export class DirectHttpLLMClient implements LLMClient {
     creds: ProviderCredentials,
     req: LLMTurnRequest,
   ): Promise<LLMTurnOutcome> {
+    if (req.signal.aborted) {
+      const err = new Error(
+        req.signal.reason instanceof Error
+          ? req.signal.reason.message
+          : String(req.signal.reason || "Aborted"),
+      );
+      err.name = "AbortError";
+      throw err;
+    }
+
     const attemptController = new AbortController();
     let idleExpired = false;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -105,183 +119,12 @@ export class DirectHttpLLMClient implements LLMClient {
     };
 
     const onExternalAbort = () => attemptController.abort(req.signal.reason);
-    if (req.signal.aborted) {
-      const err = new Error(
-        req.signal.reason instanceof Error
-          ? req.signal.reason.message
-          : String(req.signal.reason || "Aborted"),
-      );
-      err.name = "AbortError";
-      throw err;
-    }
     req.signal.addEventListener("abort", onExternalAbort, { once: true });
     resetIdle();
 
     try {
-      const { url, headers, body } =
-        creds.protocol === "anthropic"
-          ? buildAnthropicPayload(creds, req)
-          : buildOpenAIPayload(creds, req);
-
-      const response = await this.fetchImpl(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: attemptController.signal,
-      });
-
-      if (!response.ok) {
-        const errBody = await response.text().catch(() => "");
-        throw new Error(
-          `DirectHttpLLMClient ${creds.protocol} HTTP ${response.status}: ${errBody.slice(0, 500)}`,
-        );
-      }
-
-      if (!response.body) {
-        throw new Error("DirectHttpLLMClient response has no readable stream body");
-      }
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let buffer = "";
-      let text = "";
-      let finishReason: LLMTurnOutcome["finishReason"] = "stop";
-      const usage: TokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-
-      const anthropicToolBlocks = new Map<
-        number,
-        { id: string; name: string; jsonBuf: string }
-      >();
-      const openaiToolBlocks = new Map<
-        number,
-        { id: string; name: string; jsonBuf: string }
-      >();
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        resetIdle();
-        buffer += decoder.decode(value, { stream: true });
-
-        let nlIdx: number;
-        while ((nlIdx = buffer.indexOf("\n")) !== -1) {
-          const line = buffer.slice(0, nlIdx).trim();
-          buffer = buffer.slice(nlIdx + 1);
-          if (!line.startsWith("data:")) continue;
-          const payload = line.slice(5).trim();
-          if (!payload || payload === "[DONE]") continue;
-
-          let parsedEvt: unknown;
-          try {
-            parsedEvt = JSON.parse(payload);
-          } catch {
-            continue;
-          }
-          const evt = asRecord(parsedEvt);
-          if (!evt) continue;
-
-          if (creds.protocol === "anthropic") {
-            const msgObj = asRecord(evt.message);
-            const msgUsage = asRecord(msgObj?.usage);
-            const contentBlk = asRecord(evt.content_block);
-            const deltaObj = asRecord(evt.delta);
-            const evtUsage = asRecord(evt.usage);
-
-            if (evt.type === "message_start" && msgUsage) {
-              usage.inputTokens += Number(msgUsage.input_tokens || 0);
-            } else if (
-              evt.type === "content_block_start" &&
-              contentBlk?.type === "tool_use"
-            ) {
-              anthropicToolBlocks.set(Number(evt.index ?? 0), {
-                id: String(contentBlk.id || `tool_${Date.now()}`),
-                name: String(contentBlk.name || ""),
-                jsonBuf: "",
-              });
-            } else if (evt.type === "content_block_delta") {
-              if (deltaObj?.type === "text_delta" && deltaObj.text) {
-                const delta = String(deltaObj.text);
-                text += delta;
-                req.onTextDelta?.(delta);
-              } else if (
-                deltaObj?.type === "input_json_delta" &&
-                deltaObj.partial_json
-              ) {
-                const blk = anthropicToolBlocks.get(Number(evt.index ?? 0));
-                if (blk) blk.jsonBuf += String(deltaObj.partial_json);
-              }
-            } else if (evt.type === "message_delta") {
-              if (evtUsage?.output_tokens) {
-                usage.outputTokens = Number(evtUsage.output_tokens);
-              }
-              if (deltaObj?.stop_reason === "max_tokens") {
-                finishReason = "length";
-              } else if (deltaObj?.stop_reason === "tool_use") {
-                finishReason = "tool_use";
-              }
-            }
-          } else {
-            const choices = Array.isArray(evt.choices) ? evt.choices : [];
-            const choice = asRecord(choices[0]);
-            const choiceDelta = asRecord(choice?.delta);
-            if (choiceDelta?.content) {
-              const delta = String(choiceDelta.content);
-              text += delta;
-              req.onTextDelta?.(delta);
-            }
-            if (Array.isArray(choiceDelta?.tool_calls)) {
-              for (const tcRaw of choiceDelta.tool_calls) {
-                const tc = asRecord(tcRaw);
-                if (!tc) continue;
-                const fnObj = asRecord(tc.function);
-                const idx = Number(tc.index ?? 0);
-                const cur = openaiToolBlocks.get(idx) ?? {
-                  id: String(tc.id || `call_${idx}`),
-                  name: "",
-                  jsonBuf: "",
-                };
-                if (tc.id) cur.id = String(tc.id);
-                if (fnObj?.name) cur.name += String(fnObj.name);
-                if (fnObj?.arguments) {
-                  cur.jsonBuf += String(fnObj.arguments);
-                }
-                openaiToolBlocks.set(idx, cur);
-              }
-            }
-            if (choice?.finish_reason === "length") {
-              finishReason = "length";
-            } else if (choice?.finish_reason === "tool_calls") {
-              finishReason = "tool_use";
-            }
-            const evtUsage = asRecord(evt.usage);
-            if (evtUsage) {
-              usage.inputTokens = Number(evtUsage.prompt_tokens || 0);
-              usage.outputTokens = Number(evtUsage.completion_tokens || 0);
-            }
-          }
-        }
-      }
-
-      usage.totalTokens = usage.inputTokens + usage.outputTokens;
-      const rawToolMap =
-        creds.protocol === "anthropic" ? anthropicToolBlocks : openaiToolBlocks;
-      const toolCalls: LLMToolCall[] = Array.from(rawToolMap.values()).map((blk) => {
-        let parsedInput: Record<string, unknown> = {};
-        try {
-          parsedInput = blk.jsonBuf ? JSON.parse(blk.jsonBuf) : {};
-        } catch {
-          parsedInput = { raw: blk.jsonBuf };
-        }
-        return { id: blk.id, name: blk.name, input: parsedInput };
-      });
-
-      return {
-        text,
-        model: creds.model,
-        finishReason,
-        toolCalls,
-        usage,
-      };
+      const response = await this.openStreamResponse(creds, req, attemptController.signal);
+      return await consumeSseStream(response, creds, req, resetIdle);
     } catch (err) {
       if (idleExpired) {
         throw new StreamIdleTimeoutError(req.idleTimeoutMs);
@@ -292,6 +135,209 @@ export class DirectHttpLLMClient implements LLMClient {
       req.signal.removeEventListener("abort", onExternalAbort);
     }
   }
+
+  private async openStreamResponse(
+    creds: ProviderCredentials,
+    req: LLMTurnRequest,
+    signal: AbortSignal,
+  ): Promise<ReadableStream<Uint8Array>> {
+    const { url, headers, body } =
+      creds.protocol === "anthropic"
+        ? buildAnthropicPayload(creds, req)
+        : buildOpenAIPayload(creds, req);
+
+    const response = await this.fetchImpl(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!response.ok) {
+      const errBody = await response.text().catch(() => "");
+      throw new Error(
+        `DirectHttpLLMClient ${creds.protocol} HTTP ${response.status}: ${errBody.slice(0, 500)}`,
+      );
+    }
+    if (!response.body) {
+      throw new Error("DirectHttpLLMClient response has no readable stream body");
+    }
+    return response.body;
+  }
+}
+
+interface StreamAccumulator {
+  text: string;
+  finishReason: LLMTurnOutcome["finishReason"];
+  usage: TokenUsage;
+  toolBlocks: Map<number, { id: string; name: string; jsonBuf: string }>;
+}
+
+function parseSseDataEvent(line: string): Record<string, unknown> | null {
+  if (!line.startsWith("data:")) return null;
+  const payload = line.slice(5).trim();
+  if (!payload || payload === "[DONE]") return null;
+  try {
+    return asRecord(JSON.parse(payload));
+  } catch {
+    return null;
+  }
+}
+
+function applyAnthropicSseEvent(
+  evt: Record<string, unknown>,
+  acc: StreamAccumulator,
+  onTextDelta?: (delta: string) => void,
+): void {
+  const msgUsage = asRecord(asRecord(evt.message)?.usage);
+  if (evt.type === "message_start" && msgUsage) {
+    acc.usage.inputTokens += Number(msgUsage.input_tokens || 0);
+    return;
+  }
+
+  const contentBlk = asRecord(evt.content_block);
+  if (evt.type === "content_block_start" && contentBlk?.type === "tool_use") {
+    acc.toolBlocks.set(Number(evt.index ?? 0), {
+      id: String(contentBlk.id || `tool_${Date.now()}`),
+      name: String(contentBlk.name || ""),
+      jsonBuf: "",
+    });
+    return;
+  }
+
+  const deltaObj = asRecord(evt.delta);
+  if (evt.type === "content_block_delta") {
+    if (deltaObj?.type === "text_delta" && deltaObj.text) {
+      const delta = String(deltaObj.text);
+      acc.text += delta;
+      onTextDelta?.(delta);
+    } else if (deltaObj?.type === "input_json_delta" && deltaObj.partial_json) {
+      const blk = acc.toolBlocks.get(Number(evt.index ?? 0));
+      if (blk) blk.jsonBuf += String(deltaObj.partial_json);
+    }
+    return;
+  }
+
+  if (evt.type === "message_delta") {
+    const evtUsage = asRecord(evt.usage);
+    if (evtUsage?.output_tokens) {
+      acc.usage.outputTokens = Number(evtUsage.output_tokens);
+    }
+    if (deltaObj?.stop_reason === "max_tokens") {
+      acc.finishReason = "length";
+    } else if (deltaObj?.stop_reason === "tool_use") {
+      acc.finishReason = "tool_use";
+    }
+  }
+}
+
+function applyOpenAiToolCallDeltas(
+  rawToolCalls: unknown[],
+  toolBlocks: StreamAccumulator["toolBlocks"],
+): void {
+  for (const tcRaw of rawToolCalls) {
+    const tc = asRecord(tcRaw);
+    if (!tc) continue;
+    const fnObj = asRecord(tc.function);
+    const idx = Number(tc.index ?? 0);
+    const cur = toolBlocks.get(idx) ?? {
+      id: String(tc.id || `call_${idx}`),
+      name: "",
+      jsonBuf: "",
+    };
+    if (tc.id) cur.id = String(tc.id);
+    if (fnObj?.name) cur.name += String(fnObj.name);
+    if (fnObj?.arguments) cur.jsonBuf += String(fnObj.arguments);
+    toolBlocks.set(idx, cur);
+  }
+}
+
+function applyOpenAiSseEvent(
+  evt: Record<string, unknown>,
+  acc: StreamAccumulator,
+  onTextDelta?: (delta: string) => void,
+): void {
+  const choices = Array.isArray(evt.choices) ? evt.choices : [];
+  const choice = asRecord(choices[0]);
+  const choiceDelta = asRecord(choice?.delta);
+
+  if (choiceDelta?.content) {
+    const delta = String(choiceDelta.content);
+    acc.text += delta;
+    onTextDelta?.(delta);
+  }
+  if (Array.isArray(choiceDelta?.tool_calls)) {
+    applyOpenAiToolCallDeltas(choiceDelta.tool_calls, acc.toolBlocks);
+  }
+  if (choice?.finish_reason === "length") {
+    acc.finishReason = "length";
+  } else if (choice?.finish_reason === "tool_calls") {
+    acc.finishReason = "tool_use";
+  }
+  const evtUsage = asRecord(evt.usage);
+  if (evtUsage) {
+    acc.usage.inputTokens = Number(evtUsage.prompt_tokens || 0);
+    acc.usage.outputTokens = Number(evtUsage.completion_tokens || 0);
+  }
+}
+
+function parseAccumulatedToolCalls(
+  toolBlocks: StreamAccumulator["toolBlocks"],
+): LLMToolCall[] {
+  return Array.from(toolBlocks.values()).map((blk) => {
+    let parsedInput: Record<string, unknown> = {};
+    try {
+      parsedInput = blk.jsonBuf ? (JSON.parse(blk.jsonBuf) as Record<string, unknown>) : {};
+    } catch {
+      parsedInput = { raw: blk.jsonBuf };
+    }
+    return { id: blk.id, name: blk.name, input: parsedInput };
+  });
+}
+
+async function consumeSseStream(
+  body: ReadableStream<Uint8Array>,
+  creds: ProviderCredentials,
+  req: LLMTurnRequest,
+  resetIdle: () => void,
+): Promise<LLMTurnOutcome> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  const acc: StreamAccumulator = {
+    text: "",
+    finishReason: "stop",
+    usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    toolBlocks: new Map(),
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    resetIdle();
+    buffer += decoder.decode(value, { stream: true });
+
+    let nlIdx: number;
+    while ((nlIdx = buffer.indexOf("\n")) !== -1) {
+      const line = buffer.slice(0, nlIdx).trim();
+      buffer = buffer.slice(nlIdx + 1);
+      const evt = parseSseDataEvent(line);
+      if (!evt) continue;
+      if (creds.protocol === "anthropic") {
+        applyAnthropicSseEvent(evt, acc, req.onTextDelta);
+      } else {
+        applyOpenAiSseEvent(evt, acc, req.onTextDelta);
+      }
+    }
+  }
+
+  acc.usage.totalTokens = acc.usage.inputTokens + acc.usage.outputTokens;
+  return {
+    text: acc.text,
+    model: creds.model,
+    finishReason: acc.finishReason,
+    toolCalls: parseAccumulatedToolCalls(acc.toolBlocks),
+    usage: acc.usage,
+  };
 }
 
 function buildAnthropicPayload(creds: ProviderCredentials, req: LLMTurnRequest) {

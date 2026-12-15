@@ -24,14 +24,23 @@ export interface DeliveryEvidence {
 }
 
 export class DevDeliveryGate {
+  private readonly config: RuntimeConfig;
+  private readonly gitRunner: (
+    args: string[],
+    cwd: string,
+  ) => Promise<{ stdout: string; stderr: string }>;
+
   constructor(
-    private readonly config: RuntimeConfig,
-    private readonly gitRunner: (
+    config: RuntimeConfig,
+    gitRunner: (
       args: string[],
       cwd: string,
     ) => Promise<{ stdout: string; stderr: string }> = async (args, cwd) =>
       execFileAsync("git", args, { cwd, timeout: 120_000 }),
-  ) {}
+  ) {
+    this.config = config;
+    this.gitRunner = gitRunner;
+  }
 
   async commitAndPushBeforeAcceptance(params: {
     runId: string;

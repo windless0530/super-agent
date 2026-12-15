@@ -218,12 +218,14 @@ export class CodexCliHarness implements AgentHarness {
   readonly kind = "codex_cli" as const;
   private readonly binaryPath: string;
   private readonly spawnImpl: typeof spawn;
+  private readonly cliSemaphore: Semaphore;
   private readonly extraArgs: readonly string[];
 
   constructor(
-    private readonly cliSemaphore: Semaphore,
+    cliSemaphore: Semaphore,
     options: CodexCliHarnessOptions = {},
   ) {
+    this.cliSemaphore = cliSemaphore;
     this.binaryPath = options.binaryPath ?? "codex";
     this.spawnImpl = options.spawnImpl ?? spawn;
     this.extraArgs = options.extraArgs ?? [];

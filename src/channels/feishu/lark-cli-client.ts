@@ -111,14 +111,18 @@ async function defaultLarkCliRunner(
 export class LarkCliClient {
   private readonly monthFolderCache = new Map<string, CacheEntry<string>>();
   private readonly feedGroupIdCache = new Map<string, CacheEntry<string>>();
+  private readonly config: RuntimeConfig;
+  private readonly store: SqliteStore;
   private readonly runner: CliRunner;
 
   constructor(
-    private readonly config: RuntimeConfig,
-    private readonly store: SqliteStore,
+    config: RuntimeConfig,
+    store: SqliteStore,
     rawRunner: CliRunner = defaultLarkCliRunner,
     cliSemaphore?: Semaphore,
   ) {
+    this.config = config;
+    this.store = store;
     this.runner = cliSemaphore
       ? (args, cwd) => cliSemaphore.run(() => rawRunner(args, cwd))
       : rawRunner;

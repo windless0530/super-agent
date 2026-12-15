@@ -185,12 +185,14 @@ export class ClaudeCodeHarness implements AgentHarness {
   readonly kind = "claude_code" as const;
   private readonly binaryPath: string;
   private readonly spawnImpl: typeof spawn;
+  private readonly cliSemaphore: Semaphore;
   private readonly dangerouslySkipPermissions: boolean;
 
   constructor(
-    private readonly cliSemaphore: Semaphore,
+    cliSemaphore: Semaphore,
     options: ClaudeCodeHarnessOptions = {},
   ) {
+    this.cliSemaphore = cliSemaphore;
     this.binaryPath = options.binaryPath ?? "claude";
     this.spawnImpl = options.spawnImpl ?? spawn;
     this.dangerouslySkipPermissions = options.dangerouslySkipPermissions ?? true;

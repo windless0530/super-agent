@@ -97,9 +97,9 @@ test("IntentRouter guards write authorization, defaults substantive requests to 
 });
 
 test("IntentRouter bound-thread gives explicit commands highest priority over arbitration/revision", () => {
-  const dummyRun: any = {
+  const dummyRun = {
     run_id: "SA-20261211-001",
-    status: "调研待验收",
+    status: "调研待验收" as const,
     phase: "research_awaiting_acceptance",
   };
   const cmd = routeBoundThreadMessage({
@@ -129,9 +129,9 @@ test("IntentRouter bound-thread gives explicit commands highest priority over ar
   }
 
   // Development stage awaiting rework input unconditionally routes even without revision keywords
-  const devDummyRun: any = {
+  const devDummyRun = {
     run_id: "SA-20261211-002",
-    status: "研发待验收",
+    status: "研发待验收" as const,
     phase: "dev_awaiting_rework_input",
   };
   const devRework = routeBoundThreadMessage({
@@ -2574,6 +2574,276 @@ test("Bound-thread single-call LLM router & doc-comment LLM judge: eliminates al
     assert.equal(publishedDocs.length, 1); // ONLY c_edit_2 modified the doc; c_ack_1 returned NO_CHANGE!
     assert.ok(commentReplies.find((r) => r.commentId === "c_ack_1")?.text.includes("感谢认可"));
     assert.ok(commentReplies.find((r) => r.commentId === "c_edit_2")?.text.includes("补齐第二段核心指标数据"));
+  } finally {
+    await app.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Chat-driven document revision works seamlessly via SA-先知 (bound & doc-link ref) and SA-方案-导师 (worker group @mention & P2P), mirroring local draft", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sa-chat-doc-edit-"));
+  const cfg = loadRuntimeConfig();
+  cfg.server.host = "127.0.0.1";
+  cfg.server.port = 0;
+  cfg.server.db_path = path.join(tmp, "sa.db");
+  cfg.server.workspace_root = path.join(tmp, "ws");
+  cfg.models.default_harness = "builtin_loop";
+  delete cfg.models.roles.developer.harness;
+  fs.mkdirSync(cfg.server.workspace_root, { recursive: true });
+
+  const publishedUpdates: Array<{ runId: string; content: string }> = [];
+  let plannerCalls = 0;
+
+  const { HarnessRegistry } = await import("../../src/agents/index.js");
+  const mockHarnesses = new HarnessRegistry().register({
+    kind: "builtin_loop",
+    async execute(ctx) {
+      const userText = ctx.messages.map((m) => String(m.content)).join("\n");
+      if (ctx.role === "commander") {
+        if (ctx.systemPrompt.includes("已绑定任务话题统一语义路由")) {
+          if (userText.includes("参考") && userText.includes("新课题")) {
+            return {
+              text: JSON.stringify({ action: "new_task" }),
+              harness: "builtin_loop",
+              model: ctx.model,
+              finishReason: "stop",
+              toolTrace: [],
+              usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+              durationMs: 10,
+              sessionId: ctx.sessionId,
+            };
+          }
+          return {
+            text: JSON.stringify({ action: "edit_doc", docType: "research" }),
+            harness: "builtin_loop",
+            model: ctx.model,
+            finishReason: "stop",
+            toolTrace: [],
+            usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+            durationMs: 10,
+            sessionId: ctx.sessionId,
+          };
+        }
+        // New task intake when action === "new_task" falls through
+        return {
+          text: JSON.stringify({
+            action: "greeting",
+            replyHint: "收到新课题请求",
+          }),
+          harness: "builtin_loop",
+          model: ctx.model,
+          finishReason: "stop",
+          toolTrace: [],
+          usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+          durationMs: 10,
+          sessionId: ctx.sessionId,
+        };
+      }
+
+      if (ctx.role === "planner") {
+        plannerCalls += 1;
+        if (userText.includes("为什么第二章选了方案A")) {
+          return {
+            text: "NO_CHANGE: 因为方案 A 成本更低且延迟满足 SLA。",
+            harness: "builtin_loop",
+            model: ctx.model,
+            finishReason: "stop",
+            toolTrace: [],
+            usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+            durationMs: 10,
+            sessionId: ctx.sessionId,
+          };
+        }
+        return {
+          text: `<title>修订版-${plannerCalls}</title><h1 seq="auto">整体重构</h1><p>更新次数=${plannerCalls}</p>\nSUMMARY: 第${plannerCalls}次按对话要求整体重构文档`,
+          harness: "builtin_loop",
+          model: ctx.model,
+          finishReason: "stop",
+          toolTrace: [],
+          usage: { inputTokens: 20, outputTokens: 30, totalTokens: 50 },
+          durationMs: 15,
+          sessionId: ctx.sessionId,
+        };
+      }
+
+      return {
+        text: "ok",
+        harness: "builtin_loop",
+        model: ctx.model,
+        finishReason: "stop",
+        toolTrace: [],
+        usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+        durationMs: 5,
+        sessionId: ctx.sessionId,
+      };
+    },
+  });
+
+  const app = createSuperAgentApp(cfg, {
+    enableFeishu: false,
+    enableCommentPolling: false,
+    harnesses: mockHarnesses,
+  });
+
+  // Stub larkCli fetch/publish on the shared larkCli instance used by commentService
+  const larkCliAny = (app.commentService as unknown as {
+    larkCli: {
+      fetchDocumentContent: () => Promise<string>;
+      publishOrUpdateTaskDocument: (p: { runId: string; content: string }) => Promise<{
+        documentId: string;
+        url: string;
+        title: string;
+        docFormat: "xml";
+        usedUserFallback: boolean;
+        ownerPermissionGranted: boolean;
+      }>;
+    };
+  }).larkCli;
+  larkCliAny.fetchDocumentContent = async () => "<title>在线旧版</title><p>原始内容</p>";
+  larkCliAny.publishOrUpdateTaskDocument = async (p: { runId: string; content: string }) => {
+    publishedUpdates.push({ runId: p.runId, content: p.content });
+    return {
+      documentId: "doxcnChatEdit01",
+      url: "https://my.feishu.cn/docx/doxcnChatEdit01",
+      title: "VibeCoding发展史",
+      docFormat: "xml",
+      usedUserFallback: false,
+      ownerPermissionGranted: true,
+    };
+  };
+
+  try {
+    const run = app.feishuChannel.createRunAndBindThread({
+      prompt: "调研 VibeCoding 发展史",
+      projectName: "VibeCoding发展史",
+      kind: "research",
+      chatId: "oc_thread_a_chat_edit",
+      rootMessageId: "om_thread_a_root_edit",
+    });
+    app.store.updateWorkflowRun(run.run_id, {
+      status: "调研待验收",
+      phase: "research_awaiting_acceptance",
+      worker_chat_id: "oc_worker_grp_chat_edit",
+      research_doc_url: "https://my.feishu.cn/docx/doxcnChatEdit01",
+    });
+    app.store.bindChannel({
+      id: "cb_chat_edit_wg",
+      run_id: run.run_id,
+      binding_type: "worker_group",
+      chat_id: "oc_worker_grp_chat_edit",
+      root_message_id: null,
+    });
+    app.store.upsertDocumentBinding({
+      file_token: "doxcnChatEdit01",
+      run_id: run.run_id,
+      doc_type: "research",
+      author_role: "planner",
+      title: `${run.run_id} | 方案 | VibeCoding发展史`,
+      url: "https://my.feishu.cn/docx/doxcnChatEdit01",
+    });
+
+    const waitForUpdates = async (expectedCount: number) => {
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline && publishedUpdates.length < expectedCount) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+
+    // 1. Bound Thread A with SA-先知 -> edit_doc -> updates live doc in-place & mirrors local final-plan.md
+    await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_chat_doc_1",
+      botRole: "commander",
+      chatId: "oc_thread_a_chat_edit",
+      rootId: "om_thread_a_root_edit",
+      messageId: "om_chat_doc_1",
+      senderOpenId: cfg.feishu.owner_open_id,
+      text: "帮我把这篇调研文档整体精简 30%，把时间轴移到最前面",
+    });
+    await waitForUpdates(1);
+    assert.equal(publishedUpdates.length, 1);
+    assert.ok(publishedUpdates[0]?.content.includes("整体重构"));
+    const mirrored = fs.readFileSync(path.join(run.workspace_dir, "research", "final-plan.md"), "utf8");
+    assert.ok(mirrored.includes("整体重构"));
+
+    // 2. Worker Group @SA-方案-导师 -> direct Q&A returns NO_CHANGE (1 LLM call, no doc overwrite!)
+    const plannerOpenId = cfg.feishu.bots.planner.open_id;
+    await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_chat_doc_2",
+      botRole: "planner",
+      chatId: "oc_worker_grp_chat_edit",
+      chatType: "group",
+      messageId: "om_chat_doc_2",
+      senderOpenId: cfg.feishu.owner_open_id,
+      mentions: [{ openId: plannerOpenId, name: "SA-方案-导师" }],
+      text: "@SA-方案-导师 为什么第二章选了方案A？",
+    });
+    const waitForOutboxTarget = async (msgId: string) => {
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline && !app.store.listOutbox(50).some((m) => m.target_id === msgId)) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+    await waitForOutboxTarget("om_chat_doc_2");
+    assert.equal(publishedUpdates.length, 1); // Unchanged!
+    const qaReply = app.store.listOutbox(50).find((m) => m.target_id === "om_chat_doc_2");
+    assert.ok(qaReply?.payload_json.includes("成本更低"));
+
+    // 3. Worker Group @SA-方案-导师 -> direct overall doc modification!
+    await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_chat_doc_3",
+      botRole: "planner",
+      chatId: "oc_worker_grp_chat_edit",
+      chatType: "group",
+      messageId: "om_chat_doc_3",
+      senderOpenId: cfg.feishu.owner_open_id,
+      mentions: [{ openId: plannerOpenId, name: "SA-方案-导师" }],
+      text: "@SA-方案-导师 帮我把文档整体语气改得更通俗，并补一节商业化对比",
+    });
+    await waitForUpdates(2);
+    assert.equal(publishedUpdates.length, 2);
+
+    // 4. Unbound P2P chat directly with SA-方案-导师 (auto-resolves latest published research doc!)
+    await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_chat_doc_4",
+      botRole: "planner",
+      chatId: "oc_p2p_planner_direct",
+      chatType: "p2p",
+      messageId: "om_chat_doc_4",
+      senderOpenId: cfg.feishu.owner_open_id,
+      text: "把刚才那篇调研文档的结论总结重写得更犀利一点",
+    });
+    await waitForUpdates(3);
+    assert.equal(publishedUpdates.length, 3);
+
+    // 5. Unbound chat with SA-先知 pasting the bound doc URL -> routes to edit_doc without creating a duplicate run!
+    const runsBefore = app.store.listWorkflowRuns().length;
+    await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_chat_doc_5",
+      botRole: "commander",
+      chatId: "oc_p2p_commander_fresh",
+      chatType: "p2p",
+      messageId: "om_chat_doc_5",
+      senderOpenId: cfg.feishu.owner_open_id,
+      text: "帮我把 https://my.feishu.cn/docx/doxcnChatEdit01 这篇文档整体加一节风险与演进展望",
+    });
+    await waitForUpdates(4);
+    assert.equal(publishedUpdates.length, 4);
+    assert.equal(app.store.listWorkflowRuns().length, runsBefore); // Zero duplicate run created!
+
+    // 6. Unbound chat with SA-先知 citing old run ID as reference for a NEW topic -> action=new_task falls through cleanly!
+    await app.feishuChannel.handleInboundEvent({
+      eventId: "evt_chat_doc_6",
+      botRole: "commander",
+      chatId: "oc_p2p_commander_fresh2",
+      chatType: "p2p",
+      messageId: "om_chat_doc_6",
+      senderOpenId: cfg.feishu.owner_open_id,
+      text: `参考 ${run.run_id} 的结构，帮我调研一个新课题`,
+    });
+    await waitForOutboxTarget("om_chat_doc_6");
+    assert.equal(publishedUpdates.length, 4); // Did NOT touch old doc!
+    const newTaskReply = app.store.listOutbox(50).find((m) => m.target_id === "om_chat_doc_6");
+    assert.ok(newTaskReply?.payload_json.includes("收到新课题请求"));
   } finally {
     await app.stop();
     fs.rmSync(tmp, { recursive: true, force: true });

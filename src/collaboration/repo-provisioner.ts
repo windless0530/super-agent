@@ -93,7 +93,11 @@ export function extractRepoHintFromText(text: string): string | null {
 }
 
 export class RepoProvisioner {
-  constructor(private readonly config: RuntimeConfig) {}
+  private readonly config: RuntimeConfig;
+
+  constructor(config: RuntimeConfig) {
+    this.config = config;
+  }
 
   getTaskWorkspaceDir(runId: string): string {
     const dir = path.join(this.config.server.workspace_root, runId);

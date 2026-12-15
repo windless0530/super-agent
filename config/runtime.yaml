@@ -93,7 +93,7 @@ models:
   default_harness: "agy_cli"
   defaults:
     model_context_window: 1000000
-    sse_idle_timeout_ms: 300000
+    sse_idle_timeout_ms: 600000
     hard_timeout_ms: 1800000
     max_timeout_retries: 1
     max_length_continuations: 3

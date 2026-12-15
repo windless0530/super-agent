@@ -57,6 +57,28 @@ function sanitizeFileSegment(raw: string, fallback: string): string {
   return cleaned.slice(0, 64) || fallback;
 }
 
+function parseJsonRecord(rawContent: string): Record<string, unknown> | null {
+  try {
+    return asRecord(JSON.parse(rawContent || "{}"));
+  } catch {
+    return null;
+  }
+}
+
+function extractPostImageRefs(content: unknown[], messageId: string): InboundAttachmentRef[] {
+  const refs: InboundAttachmentRef[] = [];
+  for (const line of content) {
+    if (!Array.isArray(line)) continue;
+    for (const elRaw of line) {
+      const el = asRecord(elRaw);
+      if (el?.tag === "img" && typeof el.image_key === "string" && el.image_key.trim()) {
+        refs.push({ messageId, kind: "image", fileKey: el.image_key.trim() });
+      }
+    }
+  }
+  return refs;
+}
+
 /**
  * Extracts all multimodal attachment references (images + post-embedded images + files such as PDF/TXT/MD/DOCX)
  * from a single Feishu message payload.
@@ -66,53 +88,29 @@ export function extractFeishuAttachmentRefs(
   rawContent: string,
   messageId: string,
 ): InboundAttachmentRef[] {
-  const refs: InboundAttachmentRef[] = [];
-  try {
-    const obj = asRecord(JSON.parse(rawContent || "{}"));
-    if (!obj) return refs;
+  const obj = parseJsonRecord(rawContent);
+  if (!obj) return [];
 
-    if (msgType === "image" && typeof obj.image_key === "string" && obj.image_key.trim()) {
-      refs.push({
-        messageId,
-        kind: "image",
-        fileKey: obj.image_key.trim(),
-      });
-      return refs;
-    }
+  if (msgType === "image" && typeof obj.image_key === "string" && obj.image_key.trim()) {
+    return [{ messageId, kind: "image", fileKey: obj.image_key.trim() }];
+  }
 
-    if (msgType === "file" && typeof obj.file_key === "string" && obj.file_key.trim()) {
-      refs.push({
+  if (msgType === "file" && typeof obj.file_key === "string" && obj.file_key.trim()) {
+    return [
+      {
         messageId,
         kind: "file",
         fileKey: obj.file_key.trim(),
         fileName: typeof obj.file_name === "string" ? obj.file_name.trim() : undefined,
-      });
-      return refs;
-    }
-
-    if (msgType === "post" && Array.isArray(obj.content)) {
-      for (const line of obj.content) {
-        if (!Array.isArray(line)) continue;
-        for (const elRaw of line) {
-          const el = asRecord(elRaw);
-          if (
-            el?.tag === "img" &&
-            typeof el.image_key === "string" &&
-            el.image_key.trim()
-          ) {
-            refs.push({
-              messageId,
-              kind: "image",
-              fileKey: el.image_key.trim(),
-            });
-          }
-        }
-      }
-    }
-  } catch {
-    // ignore malformed content JSON
+      },
+    ];
   }
-  return refs;
+
+  if (msgType === "post" && Array.isArray(obj.content)) {
+    return extractPostImageRefs(obj.content, messageId);
+  }
+
+  return [];
 }
 
 /**

@@ -183,15 +183,21 @@ export class UserDirectory {
   private readonly filePath: string;
   private cachedMtimeMs = -1;
   private cachedSnapshot: UsersConfigSnapshot;
+  private readonly fallbackOwner: {
+    openId?: string;
+    unionId?: string;
+    displayName?: string;
+  };
 
   constructor(
     configFile: string | undefined,
-    private readonly fallbackOwner: {
+    fallbackOwner: {
       openId?: string;
       unionId?: string;
       displayName?: string;
     } = {},
   ) {
+    this.fallbackOwner = fallbackOwner;
     this.filePath = path.resolve(configFile || "config/users.yaml");
     this.cachedSnapshot = this.buildFallbackSnapshot();
     this.reloadIfChanged();

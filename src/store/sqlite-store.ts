@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { queryAll, queryGet } from "./sqlite-helpers.js";
 
 export type DashboardStatus =
   | "等待澄清"
@@ -562,7 +563,11 @@ export class SqliteStore {
     `);
 
     // Idempotent column migrations
+    const SAFE_SQL_IDENT_RE = /^[a-z_][a-z0-9_]*$/;
     const addColumnIfMissing = (table: string, col: string, defSql: string) => {
+      if (!SAFE_SQL_IDENT_RE.test(table) || !SAFE_SQL_IDENT_RE.test(col)) {
+        throw new Error(`Invalid SQLite identifier: ${table}.${col}`);
+      }
       const cols = this.db
         .prepare(`PRAGMA table_info(${table})`)
         .all() as Array<{ name: string }>;
@@ -683,7 +688,9 @@ export class SqliteStore {
       reason: audit?.reason ?? `创建任务 (${run.kind})`,
       metadata_json: audit?.metadata ? JSON.stringify(audit.metadata) : null,
     });
-    return this.getWorkflowRun(run.run_id)!;
+    const created = this.getWorkflowRun(run.run_id);
+    if (!created) throw new Error(`Failed to reload workflow_run ${run.run_id}`);
+    return created;
   }
 
   getWorkflowRun(runId: string): WorkflowRunRow | undefined {
@@ -738,9 +745,11 @@ export class SqliteStore {
       params.push(like, like, like);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    return this.db
-      .prepare(`SELECT * FROM workflow_runs ${where} ORDER BY created_at DESC`)
-      .all(...params) as unknown as WorkflowRunRow[];
+    return queryAll<WorkflowRunRow>(
+      this.db,
+      `SELECT * FROM workflow_runs ${where} ORDER BY created_at DESC`,
+      ...params,
+    );
   }
 
   private static readonly UPDATABLE_WORKFLOW_COLUMNS = new Set<string>([
@@ -849,17 +858,18 @@ export class SqliteStore {
 
   listStatusTransitions(runId?: string, limit = 100): WorkflowStatusTransitionRow[] {
     if (runId) {
-      return this.db
-        .prepare(
-          "SELECT * FROM workflow_status_transitions WHERE run_id = ? ORDER BY created_at ASC LIMIT ?",
-        )
-        .all(runId, limit) as unknown as WorkflowStatusTransitionRow[];
+      return queryAll<WorkflowStatusTransitionRow>(
+        this.db,
+        "SELECT * FROM workflow_status_transitions WHERE run_id = ? ORDER BY created_at ASC LIMIT ?",
+        runId,
+        limit,
+      );
     }
-    return this.db
-      .prepare(
-        "SELECT * FROM workflow_status_transitions ORDER BY created_at DESC LIMIT ?",
-      )
-      .all(limit) as unknown as WorkflowStatusTransitionRow[];
+    return queryAll<WorkflowStatusTransitionRow>(
+      this.db,
+      "SELECT * FROM workflow_status_transitions ORDER BY created_at DESC LIMIT ?",
+      limit,
+    );
   }
 
   /**
@@ -905,9 +915,12 @@ export class SqliteStore {
         evt.raw_json,
         now,
       );
-    const row = this.db
-      .prepare("SELECT * FROM inbox_events WHERE event_id = ?")
-      .get(evt.event_id) as unknown as InboxEventRow;
+    const row = queryGet<InboxEventRow>(
+      this.db,
+      "SELECT * FROM inbox_events WHERE event_id = ?",
+      evt.event_id,
+    );
+    if (!row) throw new Error(`Failed to reload inbox_event ${evt.event_id}`);
     return { inserted: Number(res.changes) > 0, row };
   }
 
@@ -918,13 +931,15 @@ export class SqliteStore {
   }
 
   getThreadInboxHistory(chatId: string, rootMessageId: string): InboxEventRow[] {
-    return this.db
-      .prepare(
-        `SELECT * FROM inbox_events
-         WHERE chat_id = ? AND (message_id = ? OR root_id = ?)
-         ORDER BY created_at ASC`,
-      )
-      .all(chatId, rootMessageId, rootMessageId) as unknown as InboxEventRow[];
+    return queryAll<InboxEventRow>(
+      this.db,
+      `SELECT * FROM inbox_events
+       WHERE chat_id = ? AND (message_id = ? OR root_id = ?)
+       ORDER BY created_at ASC`,
+      chatId,
+      rootMessageId,
+      rootMessageId,
+    );
   }
 
   // ---- outbox_messages ----
@@ -965,28 +980,31 @@ export class SqliteStore {
 
   listReadyOutbox(limit = 20): OutboxMessageRow[] {
     const nowIso = new Date().toISOString();
-    return this.db
-      .prepare(
-        `SELECT o.* FROM outbox_messages o
-         WHERE o.status = 'pending'
-           AND (o.next_retry_at IS NULL OR o.next_retry_at <= ?)
-           AND (
-             o.depends_on_id IS NULL
-             OR EXISTS (
-               SELECT 1 FROM outbox_messages dep
-               WHERE dep.id = o.depends_on_id AND dep.status = 'sent'
-             )
+    return queryAll<OutboxMessageRow>(
+      this.db,
+      `SELECT o.* FROM outbox_messages o
+       WHERE o.status = 'pending'
+         AND (o.next_retry_at IS NULL OR o.next_retry_at <= ?)
+         AND (
+           o.depends_on_id IS NULL
+           OR EXISTS (
+             SELECT 1 FROM outbox_messages dep
+             WHERE dep.id = o.depends_on_id AND dep.status = 'sent'
            )
-         ORDER BY o.priority ASC, o.created_at ASC
-         LIMIT ?`,
-      )
-      .all(nowIso, limit) as unknown as OutboxMessageRow[];
+         )
+       ORDER BY o.priority ASC, o.created_at ASC
+       LIMIT ?`,
+      nowIso,
+      limit,
+    );
   }
 
   listOutbox(limit = 100): OutboxMessageRow[] {
-    return this.db
-      .prepare("SELECT * FROM outbox_messages ORDER BY created_at DESC LIMIT ?")
-      .all(limit) as unknown as OutboxMessageRow[];
+    return queryAll<OutboxMessageRow>(
+      this.db,
+      "SELECT * FROM outbox_messages ORDER BY created_at DESC LIMIT ?",
+      limit,
+    );
   }
 
   markOutboxSent(id: string): void {
@@ -1028,7 +1046,8 @@ export class SqliteStore {
   private cascadeFailDependentOutbox(failedId: string, reason: string): void {
     const queue = [failedId];
     while (queue.length > 0) {
-      const parentId = queue.shift()!;
+      const parentId = queue.shift();
+      if (parentId === undefined) continue;
       const children = this.db
         .prepare(
           "SELECT id FROM outbox_messages WHERE depends_on_id = ? AND status = 'pending'",
@@ -1124,10 +1143,56 @@ export class SqliteStore {
       .get(runId, docType) as DocumentBindingRow | undefined;
   }
 
+  listDocumentBindingsForRun(runId: string): DocumentBindingRow[] {
+    return queryAll<DocumentBindingRow>(
+      this.db,
+      "SELECT * FROM document_bindings WHERE run_id = ? ORDER BY updated_at DESC",
+      runId,
+    );
+  }
+
+  findLatestDocumentBindingForActor(params: {
+    actorUserId?: string | null;
+    actorOpenId?: string | null;
+    isAdmin?: boolean;
+    docType?: DocumentBindingRow["doc_type"];
+  }): { binding: DocumentBindingRow; run: WorkflowRunRow } | undefined {
+    const where: string[] = [];
+    const args: string[] = [];
+    if (params.docType) {
+      where.push("d.doc_type = ?");
+      args.push(params.docType);
+    }
+    if (!params.isAdmin) {
+      const ownerClauses: string[] = [];
+      if (params.actorUserId) {
+        ownerClauses.push("w.requester_user_id = ?");
+        args.push(params.actorUserId);
+      }
+      if (params.actorOpenId) {
+        ownerClauses.push("w.requester_open_id = ?");
+        args.push(params.actorOpenId);
+      }
+      if (ownerClauses.length === 0) return undefined;
+      where.push(`(${ownerClauses.join(" OR ")})`);
+    }
+    const sql =
+      `SELECT d.* FROM document_bindings d
+       INNER JOIN workflow_runs w ON w.run_id = d.run_id` +
+      (where.length > 0 ? ` WHERE ${where.join(" AND ")}` : "") +
+      " ORDER BY d.updated_at DESC, w.updated_at DESC LIMIT 1";
+    const binding = this.db.prepare(sql).get(...args) as DocumentBindingRow | undefined;
+    if (!binding) return undefined;
+    const run = this.getWorkflowRun(binding.run_id);
+    if (!run) return undefined;
+    return { binding, run };
+  }
+
   listDocumentBindings(): DocumentBindingRow[] {
-    return this.db
-      .prepare("SELECT * FROM document_bindings ORDER BY updated_at DESC")
-      .all() as unknown as DocumentBindingRow[];
+    return queryAll<DocumentBindingRow>(
+      this.db,
+      "SELECT * FROM document_bindings ORDER BY updated_at DESC",
+    );
   }
 
   /**
@@ -1138,17 +1203,18 @@ export class SqliteStore {
     const cutoffIso = new Date(
       Date.now() - Math.max(1, recentDays) * 24 * 60 * 60 * 1000,
     ).toISOString();
-    return this.db
-      .prepare(
-        `SELECT d.* FROM document_bindings d
-         LEFT JOIN workflow_runs w ON w.run_id = d.run_id
-         WHERE w.run_id IS NULL
-            OR w.status NOT IN ('调研成功', '研发成功', '调研失败', '研发失败')
-            OR w.updated_at >= ?
-            OR d.updated_at >= ?
-         ORDER BY d.updated_at DESC`,
-      )
-      .all(cutoffIso, cutoffIso) as unknown as DocumentBindingRow[];
+    return queryAll<DocumentBindingRow>(
+      this.db,
+      `SELECT d.* FROM document_bindings d
+       LEFT JOIN workflow_runs w ON w.run_id = d.run_id
+       WHERE w.run_id IS NULL
+          OR w.status NOT IN ('调研成功', '研发成功', '调研失败', '研发失败')
+          OR w.updated_at >= ?
+          OR d.updated_at >= ?
+       ORDER BY d.updated_at DESC`,
+      cutoffIso,
+      cutoffIso,
+    );
   }
 
   touchDocumentPollTime(fileToken: string): void {
@@ -1207,23 +1273,24 @@ export class SqliteStore {
 
   listQueuedCommentEdits(fileToken?: string): CommentEditTaskRow[] {
     if (fileToken) {
-      return this.db
-        .prepare(
-          "SELECT * FROM comment_edit_tasks WHERE file_token = ? AND status IN ('queued','running') ORDER BY created_at ASC",
-        )
-        .all(fileToken) as unknown as CommentEditTaskRow[];
+      return queryAll<CommentEditTaskRow>(
+        this.db,
+        "SELECT * FROM comment_edit_tasks WHERE file_token = ? AND status IN ('queued','running') ORDER BY created_at ASC",
+        fileToken,
+      );
     }
-    return this.db
-      .prepare(
-        "SELECT * FROM comment_edit_tasks WHERE status IN ('queued','running') ORDER BY created_at ASC",
-      )
-      .all() as unknown as CommentEditTaskRow[];
+    return queryAll<CommentEditTaskRow>(
+      this.db,
+      "SELECT * FROM comment_edit_tasks WHERE status IN ('queued','running') ORDER BY created_at ASC",
+    );
   }
 
   listAllCommentEdits(limit = 100): CommentEditTaskRow[] {
-    return this.db
-      .prepare("SELECT * FROM comment_edit_tasks ORDER BY created_at DESC LIMIT ?")
-      .all(limit) as unknown as CommentEditTaskRow[];
+    return queryAll<CommentEditTaskRow>(
+      this.db,
+      "SELECT * FROM comment_edit_tasks ORDER BY created_at DESC LIMIT ?",
+      limit,
+    );
   }
 
   resetRunningCommentEditsToQueued(): number {
@@ -1258,7 +1325,9 @@ export class SqliteStore {
          VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`,
       )
       .run(arb.id, arb.run_id, arb.phase, arb.round, arb.summary, arb.options_json, now);
-    return this.getArbitration(arb.id)!;
+    const created = this.getArbitration(arb.id);
+    if (!created) throw new Error(`Failed to reload arbitration ${arb.id}`);
+    return created;
   }
 
   getArbitration(id: string): ArbitrationRow | undefined {
@@ -1269,13 +1338,16 @@ export class SqliteStore {
 
   listArbitrations(status?: ArbitrationRow["status"]): ArbitrationRow[] {
     if (status) {
-      return this.db
-        .prepare("SELECT * FROM arbitrations WHERE status = ? ORDER BY created_at DESC")
-        .all(status) as unknown as ArbitrationRow[];
+      return queryAll<ArbitrationRow>(
+        this.db,
+        "SELECT * FROM arbitrations WHERE status = ? ORDER BY created_at DESC",
+        status,
+      );
     }
-    return this.db
-      .prepare("SELECT * FROM arbitrations ORDER BY created_at DESC")
-      .all() as unknown as ArbitrationRow[];
+    return queryAll<ArbitrationRow>(
+      this.db,
+      "SELECT * FROM arbitrations ORDER BY created_at DESC",
+    );
   }
 
   findPendingArbitrationForRun(runId: string): ArbitrationRow | undefined {
@@ -1379,9 +1451,11 @@ export class SqliteStore {
   }
 
   listStageReviews(runId: string): ProjectStageReviewRow[] {
-    return this.db
-      .prepare("SELECT * FROM project_stage_reviews WHERE run_id = ? ORDER BY created_at DESC")
-      .all(runId) as unknown as ProjectStageReviewRow[];
+    return queryAll<ProjectStageReviewRow>(
+      this.db,
+      "SELECT * FROM project_stage_reviews WHERE run_id = ? ORDER BY created_at DESC",
+      runId,
+    );
   }
 
   // ---- pending_clarifications ----
@@ -1486,7 +1560,9 @@ export class SqliteStore {
         now,
         now,
       );
-    return this.getControlCommand(cmd.id)!;
+    const created = this.getControlCommand(cmd.id);
+    if (!created) throw new Error(`Failed to reload control_command ${cmd.id}`);
+    return created;
   }
 
   getControlCommand(id: string): ControlCommandRow | undefined {
@@ -1497,14 +1573,14 @@ export class SqliteStore {
 
   claimPendingControlCommands(limit = 20): ControlCommandRow[] {
     return this.transaction(() => {
-      const rows = this.db
-        .prepare(
-          `SELECT * FROM control_commands
-           WHERE status = 'pending'
-           ORDER BY created_at ASC
-           LIMIT ?`,
-        )
-        .all(limit) as unknown as ControlCommandRow[];
+      const rows = queryAll<ControlCommandRow>(
+        this.db,
+        `SELECT * FROM control_commands
+         WHERE status = 'pending'
+         ORDER BY created_at ASC
+         LIMIT ?`,
+        limit,
+      );
       const now = new Date().toISOString();
       const upd = this.db.prepare(
         "UPDATE control_commands SET status = 'processing', updated_at = ? WHERE id = ?",
@@ -1584,7 +1660,9 @@ export class SqliteStore {
           now,
           existing.id,
         );
-      return this.getUserById(existing.id)!;
+      const updated = this.getUserById(existing.id);
+      if (!updated) throw new Error(`Failed to reload user ${existing.id}`);
+      return updated;
     }
 
     this.db
@@ -1607,7 +1685,9 @@ export class SqliteStore {
         now,
         now,
       );
-    return this.getUserById(user.id)!;
+    const created = this.getUserById(user.id);
+    if (!created) throw new Error(`Failed to reload user ${user.id}`);
+    return created;
   }
 
   getUserById(id: string): UserRow | undefined {
@@ -1636,11 +1716,10 @@ export class SqliteStore {
   }
 
   listUsers(): UserRow[] {
-    return this.db
-      .prepare(
-        "SELECT * FROM users ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'developer' THEN 1 ELSE 2 END, created_at ASC",
-      )
-      .all() as unknown as UserRow[];
+    return queryAll<UserRow>(
+      this.db,
+      "SELECT * FROM users ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'developer' THEN 1 ELSE 2 END, created_at ASC",
+    );
   }
 
   updateUserProfile(
@@ -1765,11 +1844,10 @@ export class SqliteStore {
       .prepare("UPDATE comment_edit_tasks SET status = 'queued' WHERE status = 'running'")
       .run();
 
-    const interruptedRuns = this.db
-      .prepare(
-        "SELECT * FROM workflow_runs WHERE status IN ('调研中', '研发中') ORDER BY updated_at ASC",
-      )
-      .all() as unknown as WorkflowRunRow[];
+    const interruptedRuns = queryAll<WorkflowRunRow>(
+      this.db,
+      "SELECT * FROM workflow_runs WHERE status IN ('调研中', '研发中') ORDER BY updated_at ASC",
+    );
     const pendingArbitrations = this.listArbitrations("pending");
     const unfinishedCommentEdits = this.listQueuedCommentEdits();
     const readyOutbox = this.listReadyOutbox(100);

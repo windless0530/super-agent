@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { queryAll } from "./sqlite-helpers.js";
 
 export type MetricCategory = "llm" | "tool" | "other";
 export type MetricStage = "intake" | "research" | "development" | "comment_edit" | "system";
@@ -192,6 +193,7 @@ export const LLM_CALL_LABELS: Record<string, string> = {
   dev_coding: "代码开发与自测",
   dev_code_review: "Git Diff 代码评审",
   doc_comment_edit: "飞书文档评论改稿",
+  doc_chat_edit: "对话整体修改文档",
   commander: "需求前置理解与分流",
   planner: "方案调研与撰写",
   plan_reviewer: "方案硬证据与规范评审",
@@ -243,6 +245,7 @@ export function normalizeLlmCallName(label?: string | null, role?: string | null
   if (l.startsWith("dev-phase2-review:")) return "dev_code_review";
   if (l.startsWith("dev-phase2:")) return "dev_coding";
   if (l.startsWith("comment-edit:")) return "doc_comment_edit";
+  if (l.startsWith("chat-doc-edit:")) return "doc_chat_edit";
   switch (role) {
     case "commander":
       return "intake_understand";
@@ -297,7 +300,7 @@ export function inferStageFromContext(
   if (l.startsWith("dev-") || l.startsWith("development:")) {
     return "development";
   }
-  if (l.startsWith("comment-edit:")) {
+  if (l.startsWith("comment-edit:") || l.startsWith("chat-doc-edit:")) {
     return "comment_edit";
   }
   if (role === "planner" || role === "plan_reviewer") return "research";
@@ -331,6 +334,122 @@ function makeEmptyCategory(includeTokens = false): CategoryMetricSummary {
     sharePct: 0,
     ...(includeTokens ? { totalTokens: 0 } : {}),
   };
+}
+
+interface MetricEventSample {
+  count: number;
+  ok: number;
+  fail: number;
+  durationMs: number;
+  tokens: number;
+  stageKey: string;
+}
+
+interface ToolAccEntry {
+  count: number;
+  successCount: number;
+  failCount: number;
+  durationMs: number;
+  isHistoricalAggregate: boolean;
+  toolsUsed: Set<string>;
+  durationUnavailable: boolean;
+}
+
+interface LlmAccEntry {
+  name: string;
+  role: string;
+  model: string;
+  stage: string;
+  count: number;
+  successCount: number;
+  failCount: number;
+  durationMs: number;
+  totalTokens: number;
+}
+
+interface SimpleAccEntry {
+  count: number;
+  successCount: number;
+  failCount: number;
+  durationMs: number;
+}
+
+function parseMetaJson(raw: string | null): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function accumulateToolEvent(
+  toolMap: Map<string, ToolAccEntry>,
+  ev: MetricEventRow,
+  sample: MetricEventSample,
+): void {
+  const meta = parseMetaJson(ev.meta_json);
+  const entry = toolMap.get(ev.name) ?? {
+    count: 0,
+    successCount: 0,
+    failCount: 0,
+    durationMs: 0,
+    isHistoricalAggregate: ev.name === "historical_tools_aggregate",
+    toolsUsed: new Set<string>(),
+    durationUnavailable: false,
+  };
+  entry.count += sample.count;
+  entry.successCount += sample.ok;
+  entry.failCount += sample.fail;
+  entry.durationMs += sample.durationMs;
+  if (meta?.durationUnavailable) entry.durationUnavailable = true;
+  if (Array.isArray(meta?.toolsUsed)) {
+    for (const t of meta.toolsUsed) {
+      if (typeof t === "string" && t.trim()) entry.toolsUsed.add(t.trim());
+    }
+  }
+  toolMap.set(ev.name, entry);
+}
+
+function accumulateLlmEvent(
+  llmMap: Map<string, LlmAccEntry>,
+  ev: MetricEventRow,
+  sample: MetricEventSample,
+): void {
+  const name = ev.name || ev.role || "unknown";
+  const role = ev.role || ev.name || "unknown";
+  const model = ev.model || "-";
+  const key = `${name}::${role}::${model}::${sample.stageKey}`;
+  const entry = llmMap.get(key) ?? {
+    name,
+    role,
+    model,
+    stage: sample.stageKey,
+    count: 0,
+    successCount: 0,
+    failCount: 0,
+    durationMs: 0,
+    totalTokens: 0,
+  };
+  entry.count += sample.count;
+  entry.successCount += sample.ok;
+  entry.failCount += sample.fail;
+  entry.durationMs += sample.durationMs;
+  entry.totalTokens += sample.tokens;
+  llmMap.set(key, entry);
+}
+
+function accumulateSimpleEvent(
+  map: Map<string, SimpleAccEntry>,
+  key: string,
+  sample: MetricEventSample,
+): void {
+  const entry = map.get(key) ?? { count: 0, successCount: 0, failCount: 0, durationMs: 0 };
+  entry.count += sample.count;
+  entry.successCount += sample.ok;
+  entry.failCount += sample.fail;
+  entry.durationMs += sample.durationMs;
+  map.set(key, entry);
 }
 
 /**
@@ -421,13 +540,19 @@ export class MetricsStore {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.previewsCache.clear();
+    this.runMetricsCache.clear();
+    this.globalSummaryCache.clear();
     this.db.close();
   }
 
   recordEvent(input: RecordMetricEventInput): boolean {
     if (this.closed) return false;
     const id = input.id || `me_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
-    const tsMs = Number.isFinite(input.tsMs) ? Math.floor(input.tsMs!) : Date.now();
+    const tsMs =
+      typeof input.tsMs === "number" && Number.isFinite(input.tsMs)
+        ? Math.floor(input.tsMs)
+        : Date.now();
     const durationMs = Math.max(0, Math.round(Number(input.durationMs) || 0));
     const count = Math.max(1, Math.floor(Number(input.count ?? 1) || 1));
     const successInt = input.success ? 1 : 0;
@@ -499,9 +624,11 @@ export class MetricsStore {
 
   listRunEvents(runId: string): MetricEventRow[] {
     if (this.closed) return [];
-    return this.db
-      .prepare("SELECT * FROM metric_events WHERE run_id = ? ORDER BY ts_ms ASC")
-      .all(runId) as unknown as MetricEventRow[];
+    return queryAll<MetricEventRow>(
+      this.db,
+      "SELECT * FROM metric_events WHERE run_id = ? ORDER BY ts_ms ASC",
+      runId,
+    );
   }
 
   getRunPreviews(runIds?: string[]): Map<string, TaskMetricsPreviewDTO> {
@@ -639,13 +766,13 @@ export class MetricsStore {
     if (missing.length === 0) return out;
 
     const placeholders = missing.map(() => "?").join(",");
-    const rows = this.db
-      .prepare(
-        `SELECT ts_ms, run_id, stage, category, name, role, model, duration_ms, success, count, total_tokens, source, meta_json
-         FROM metric_events
-         WHERE run_id IN (${placeholders})`,
-      )
-      .all(...missing) as unknown as MetricEventRow[];
+    const rows = queryAll<MetricEventRow>(
+      this.db,
+      `SELECT ts_ms, run_id, stage, category, name, role, model, duration_ms, success, count, total_tokens, source, meta_json
+       FROM metric_events
+       WHERE run_id IN (${placeholders})`,
+      ...missing,
+    );
 
     const byRun = new Map<string, MetricEventRow[]>();
     for (const r of rows) {
@@ -767,7 +894,7 @@ export class MetricsStore {
       "SELECT ts_ms, run_id, stage, category, name, role, model, duration_ms, success, count, total_tokens, source, meta_json FROM metric_events" +
       (where.length > 0 ? ` WHERE ${where.join(" AND ")}` : "");
 
-    const events = this.db.prepare(sql).all(...params) as unknown as MetricEventRow[];
+    const events = queryAll<MetricEventRow>(this.db, sql, ...params);
     const agg = this.aggregateEvents(events);
     const runSet = new Set<string>();
     const dailyMap = new Map<string, DailyMetricPoint>();
@@ -840,40 +967,10 @@ export class MetricsStore {
     let hasLiveData = false;
     let hasBackfillData = false;
 
-    const toolMap = new Map<
-      string,
-      {
-        count: number;
-        successCount: number;
-        failCount: number;
-        durationMs: number;
-        isHistoricalAggregate: boolean;
-        toolsUsed: Set<string>;
-        durationUnavailable: boolean;
-      }
-    >();
-    const otherMap = new Map<
-      string,
-      { count: number; successCount: number; failCount: number; durationMs: number }
-    >();
-    const llmMap = new Map<
-      string,
-      {
-        name: string;
-        role: string;
-        model: string;
-        stage: string;
-        count: number;
-        successCount: number;
-        failCount: number;
-        durationMs: number;
-        totalTokens: number;
-      }
-    >();
-    const stageMap = new Map<
-      string,
-      { count: number; successCount: number; failCount: number; durationMs: number }
-    >();
+    const toolMap = new Map<string, ToolAccEntry>();
+    const otherMap = new Map<string, SimpleAccEntry>();
+    const llmMap = new Map<string, LlmAccEntry>();
+    const stageMap = new Map<string, SimpleAccEntry>();
 
     for (const ev of events) {
       const c = Math.max(1, Number(ev.count || 1));
@@ -881,6 +978,14 @@ export class MetricsStore {
       const ok = ev.success === 1 ? c : 0;
       const fail = ev.success === 1 ? 0 : c;
       const tok = Math.max(0, Number(ev.total_tokens || 0));
+      const sample: MetricEventSample = {
+        count: c,
+        ok,
+        fail,
+        durationMs: d,
+        tokens: tok,
+        stageKey: ev.stage || "system",
+      };
 
       if (ev.source === "backfill") hasBackfillData = true;
       else hasLiveData = true;
@@ -902,78 +1007,14 @@ export class MetricsStore {
         cat.totalTokens = (cat.totalTokens ?? 0) + tok;
       }
 
-      // Stage breakdown
-      const stKey = ev.stage || "system";
-      const st = stageMap.get(stKey) ?? { count: 0, successCount: 0, failCount: 0, durationMs: 0 };
-      st.count += c;
-      st.successCount += ok;
-      st.failCount += fail;
-      st.durationMs += d;
-      stageMap.set(stKey, st);
+      accumulateSimpleEvent(stageMap, sample.stageKey, sample);
 
       if (catKey === "tool") {
-        let meta: Record<string, unknown> | null = null;
-        if (ev.meta_json) {
-          try {
-            meta = JSON.parse(ev.meta_json) as Record<string, unknown>;
-          } catch {
-            meta = null;
-          }
-        }
-        const entry = toolMap.get(ev.name) ?? {
-          count: 0,
-          successCount: 0,
-          failCount: 0,
-          durationMs: 0,
-          isHistoricalAggregate: ev.name === "historical_tools_aggregate",
-          toolsUsed: new Set<string>(),
-          durationUnavailable: false,
-        };
-        entry.count += c;
-        entry.successCount += ok;
-        entry.failCount += fail;
-        entry.durationMs += d;
-        if (meta?.durationUnavailable) entry.durationUnavailable = true;
-        if (Array.isArray(meta?.toolsUsed)) {
-          for (const t of meta.toolsUsed) {
-            if (typeof t === "string" && t.trim()) entry.toolsUsed.add(t.trim());
-          }
-        }
-        toolMap.set(ev.name, entry);
+        accumulateToolEvent(toolMap, ev, sample);
       } else if (catKey === "llm") {
-        const name = ev.name || ev.role || "unknown";
-        const role = ev.role || ev.name || "unknown";
-        const model = ev.model || "-";
-        const key = `${name}::${role}::${model}::${stKey}`;
-        const entry = llmMap.get(key) ?? {
-          name,
-          role,
-          model,
-          stage: stKey,
-          count: 0,
-          successCount: 0,
-          failCount: 0,
-          durationMs: 0,
-          totalTokens: 0,
-        };
-        entry.count += c;
-        entry.successCount += ok;
-        entry.failCount += fail;
-        entry.durationMs += d;
-        entry.totalTokens += tok;
-        llmMap.set(key, entry);
+        accumulateLlmEvent(llmMap, ev, sample);
       } else {
-        const entry = otherMap.get(ev.name) ?? {
-          count: 0,
-          successCount: 0,
-          failCount: 0,
-          durationMs: 0,
-        };
-        entry.count += c;
-        entry.successCount += ok;
-        entry.failCount += fail;
-        entry.durationMs += d;
-        otherMap.set(ev.name, entry);
+        accumulateSimpleEvent(otherMap, ev.name, sample);
       }
     }
 

@@ -8,14 +8,83 @@ import {
   type ToolTraceEntry,
 } from "../agents/types.js";
 import { estimateTextTokens, trimConversationHistory } from "./context-budget.js";
-import type { LLMClient } from "./llm-client.js";
+import type { LLMClient, LLMToolCall } from "./llm-client.js";
+
+function buildToolOutputPreview(output: string | ContentPart[]): string {
+  if (typeof output === "string") return output.slice(0, 400);
+  return output
+    .map((p) => (p.type === "text" ? p.text.slice(0, 200) : `[image:${p.mediaType}]`))
+    .join(" ");
+}
+
+function appendToolResultParts(
+  target: ContentPart[],
+  call: LLMToolCall,
+  output: string | ContentPart[],
+): void {
+  if (typeof output === "string") {
+    target.push({
+      type: "text",
+      text: `<tool_result name="${call.name}" id="${call.id}">\n${output}\n</tool_result>`,
+    });
+    return;
+  }
+  target.push({ type: "text", text: `<tool_result name="${call.name}" id="${call.id}">` });
+  target.push(...output);
+  target.push({ type: "text", text: "</tool_result>" });
+}
 
 /**
  * In-process multi-turn agentic execution loop driven by a pluggable LLMClient
  * and the session's isolated ToolRegistry + AbortSignal.
  */
 export class AgentLoop {
-  constructor(private readonly llmClient: LLMClient) {}
+  private readonly llmClient: LLMClient;
+
+  constructor(llmClient: LLMClient) {
+    this.llmClient = llmClient;
+  }
+
+  private async executeToolBatch(
+    ctx: HarnessExecutionContext,
+    toolCalls: LLMToolCall[],
+    hardSignal: AbortSignal,
+    toolTrace: ToolTraceEntry[],
+  ): Promise<ContentPart[]> {
+    const toolResultParts: ContentPart[] = [];
+
+    for (const call of toolCalls) {
+      if (hardSignal.aborted) {
+        throw ctx.signal.aborted
+          ? new AgentAbortError(String(ctx.signal.reason || "Session aborted"))
+          : new Error("Hard timeout exceeded during tool execution");
+      }
+
+      const t0 = Date.now();
+      let output: string | ContentPart[];
+      let isError = false;
+      try {
+        output = await ctx.toolRegistry.execute(call.name, call.input, ctx.toolScope, hardSignal);
+      } catch (err) {
+        isError = true;
+        output = `Tool error (${call.name}): ${err instanceof Error ? err.message : String(err)}`;
+      }
+
+      const entry: ToolTraceEntry = {
+        tool: call.name,
+        input: call.input,
+        outputPreview: buildToolOutputPreview(output),
+        isError,
+        timestamp: new Date().toISOString(),
+        durationMs: Date.now() - t0,
+      };
+      toolTrace.push(entry);
+      ctx.onToolTrace?.(entry);
+      appendToolResultParts(toolResultParts, call, output);
+    }
+
+    return toolResultParts;
+  }
 
   async execute(ctx: HarnessExecutionContext): Promise<HarnessExecutionResult> {
     const startedAt = Date.now();
@@ -106,67 +175,12 @@ export class AgentLoop {
 
         if (outcome.toolCalls.length > 0) {
           messages.push({ role: "assistant", content: outcome.text || "[tool_use]" });
-          const toolResultParts: ContentPart[] = [];
-
-          for (const call of outcome.toolCalls) {
-            if (hardController.signal.aborted) {
-              throw ctx.signal.aborted
-                ? new AgentAbortError(String(ctx.signal.reason || "Session aborted"))
-                : new Error("Hard timeout exceeded during tool execution");
-            }
-
-            const t0 = Date.now();
-            let output: string | ContentPart[];
-            let isError = false;
-            try {
-              output = await ctx.toolRegistry.execute(
-                call.name,
-                call.input,
-                ctx.toolScope,
-                hardController.signal,
-              );
-            } catch (err) {
-              isError = true;
-              output = `Tool error (${call.name}): ${err instanceof Error ? err.message : String(err)}`;
-            }
-
-            const preview =
-              typeof output === "string"
-                ? output.slice(0, 400)
-                : output
-                    .map((p) =>
-                      p.type === "text"
-                        ? p.text.slice(0, 200)
-                        : `[image:${p.mediaType}]`,
-                    )
-                    .join(" ");
-
-            const entry: ToolTraceEntry = {
-              tool: call.name,
-              input: call.input,
-              outputPreview: preview,
-              isError,
-              timestamp: new Date().toISOString(),
-              durationMs: Date.now() - t0,
-            };
-            toolTrace.push(entry);
-            ctx.onToolTrace?.(entry);
-
-            if (typeof output === "string") {
-              toolResultParts.push({
-                type: "text",
-                text: `<tool_result name="${call.name}" id="${call.id}">\n${output}\n</tool_result>`,
-              });
-            } else {
-              toolResultParts.push({
-                type: "text",
-                text: `<tool_result name="${call.name}" id="${call.id}">`,
-              });
-              toolResultParts.push(...output);
-              toolResultParts.push({ type: "text", text: "</tool_result>" });
-            }
-          }
-
+          const toolResultParts = await this.executeToolBatch(
+            ctx,
+            outcome.toolCalls,
+            hardController.signal,
+            toolTrace,
+          );
           messages.push({ role: "user", content: toolResultParts });
           finishReason = "tool_use";
           continue;

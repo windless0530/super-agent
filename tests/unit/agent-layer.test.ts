@@ -26,6 +26,7 @@ import { loadRuntimeConfig } from "../../src/config/loader.js";
 import { ALL_ROLES, resolveRoleHarnessKind } from "../../src/config/schema.js";
 import type { LLMClient, LLMTurnOutcome, LLMTurnRequest } from "../../src/runtime/llm-client.js";
 import { Semaphore } from "../../src/runtime/semaphore.js";
+import { ToolRegistry } from "../../src/runtime/tool-registry.js";
 
 test("Config harness resolution supports default_harness, per-role roles.<role>.harness override, and legacy backend fallback", () => {
   const cfg = loadRuntimeConfig();
@@ -460,7 +461,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"CLAUDE_O
         budgets: dev.budgets,
         toolPolicy: dev.toolPolicy,
         toolScope: { role: "developer", workspaceDir: tmpDir, allowWrite: true, allowShell: true },
-        toolRegistry: {} as any,
+        toolRegistry: new ToolRegistry(),
         defaultSkills: [],
         workspaceRoot: tmpDir,
         systemPrompt: "sys",
@@ -493,7 +494,10 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"CLAUDE_O
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(dev.status, "busy");
     assert.equal(dev.abort("claude-slow"), true);
-    await assert.rejects(() => slowRun, (err: any) => err.name === "AbortError");
+    await assert.rejects(
+      () => slowRun,
+      (err: unknown) => err instanceof Error && err.name === "AbortError",
+    );
     assert.equal(dev.status, "idle");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -569,7 +573,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":15,"output_tokens":10}}
         budgets: planner.budgets,
         toolPolicy: planner.toolPolicy,
         toolScope: { role: "planner", workspaceDir: tmpDir, allowWrite: false, allowShell: false },
-        toolRegistry: {} as any,
+        toolRegistry: new ToolRegistry(),
         defaultSkills: [],
         workspaceRoot: tmpDir,
         systemPrompt: "sys",
@@ -592,7 +596,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":15,"output_tokens":10}}
         budgets: dev.budgets,
         toolPolicy: dev.toolPolicy,
         toolScope: { role: "developer", workspaceDir: tmpDir, allowWrite: true, allowShell: true },
-        toolRegistry: {} as any,
+        toolRegistry: new ToolRegistry(),
         defaultSkills: [],
         workspaceRoot: tmpDir,
         systemPrompt: "sys",
@@ -638,9 +642,9 @@ test("CloudRunnerHarness reserves remote extension point and dispatches when end
   );
 
   // Configured HTTP endpoint dispatches cleanly
-  let receivedBody: any = null;
+  const captured: { body: Record<string, unknown> | null } = { body: null };
   const mockFetch: typeof fetch = async (_url, init) => {
-    receivedBody = JSON.parse(String(init?.body || "{}"));
+    captured.body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
     return new Response(
       JSON.stringify({
         text: "CLOUD_OK",
@@ -671,6 +675,6 @@ test("CloudRunnerHarness reserves remote extension point and dispatches when end
   assert.equal(res.harness, "cloud_runner");
   assert.equal(res.text, "CLOUD_OK");
   assert.equal(res.usage.totalTokens, 100);
-  assert.equal(receivedBody.sessionId, "cloud-s1");
-  assert.equal(receivedBody.role, "planner");
+  assert.equal(captured.body?.sessionId, "cloud-s1");
+  assert.equal(captured.body?.role, "planner");
 });

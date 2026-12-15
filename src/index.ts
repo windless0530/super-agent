@@ -1,5 +1,5 @@
 import {
-  AgentRegistry,
+  type AgentRegistry,
   createAgentRegistryFromConfig,
   createDefaultHarnessRegistry,
   type HarnessRegistry,
@@ -17,7 +17,7 @@ import { RepoProvisioner } from "./collaboration/repo-provisioner.js";
 import { ResearchWorkflow } from "./collaboration/research-workflow.js";
 import { IntentCatalog } from "./config/intents.js";
 import { loadRuntimeConfig } from "./config/loader.js";
-import type { RuntimeConfig } from "./config/schema.js";
+import { ALL_ROLES, type RoleName, type RuntimeConfig } from "./config/schema.js";
 import { UserDirectory } from "./config/users.js";
 import { runDetached } from "./runtime/detached.js";
 import { Semaphore } from "./runtime/semaphore.js";
@@ -396,6 +396,7 @@ export function createWorkerApp(
     },
     metricsStore,
   );
+  feishuChannel.setDocCommentService(commentService);
 
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let commandTimer: ReturnType<typeof setInterval> | null = null;
@@ -556,9 +557,24 @@ export function createWorkerApp(
           break;
         }
         case "feishu_replay": {
-          const out = await feishuChannel.handleInboundEvent(
-            p as unknown as FeishuInboundEvent,
-          );
+          const rawRole = typeof p.botRole === "string" ? p.botRole : "commander";
+          const botRole: RoleName = (ALL_ROLES as readonly string[]).includes(rawRole)
+            ? (rawRole as RoleName)
+            : "commander";
+          const replayEvt: FeishuInboundEvent = {
+            eventId: String(p.eventId || `replay_${Date.now()}`),
+            botRole,
+            chatId: String(p.chatId || "oc_replay"),
+            chatType: typeof p.chatType === "string" ? p.chatType : undefined,
+            messageId: String(p.messageId || `om_replay_${Date.now()}`),
+            rootId: typeof p.rootId === "string" ? p.rootId : null,
+            parentId: typeof p.parentId === "string" ? p.parentId : null,
+            senderOpenId: String(p.senderOpenId || config.feishu.owner_open_id),
+            senderUnionId: typeof p.senderUnionId === "string" ? p.senderUnionId : undefined,
+            text: String(p.text || ""),
+            raw: p.raw ?? p,
+          };
+          const out = await feishuChannel.handleInboundEvent(replayEvt);
           body = out;
           break;
         }
@@ -793,6 +809,7 @@ export function createSuperAgentApp(
     },
     metricsStore,
   );
+  feishuChannel.setDocCommentService(commentService);
 
   const httpServer = new SuperAgentHttpServer({
     config,

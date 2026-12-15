@@ -186,7 +186,7 @@ export function routeNewIntent(
  */
 export function routeBoundThreadMessage(params: {
   rawText: string;
-  run: WorkflowRunRow;
+  run: Pick<WorkflowRunRow, "status" | "phase">;
   pendingArbitrationId?: string;
   pendingClarificationId?: string;
   hasPendingDevSetup?: boolean;
